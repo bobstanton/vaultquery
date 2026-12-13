@@ -1,4 +1,5 @@
 import type { Database } from 'sql.js';
+import { textValue } from './QueryValues';
 import { generateDynamicPropertiesView, generateNotePropertiesView, generateDynamicTableViews } from './DatabaseSchema';
 import { SQL_QUERIES, getViewColumnsPragma, processTableStructureResults } from './SchemaQueries';
 import { hashString } from '../utils/StringUtils';
@@ -22,7 +23,7 @@ export class DatabaseSchemaManager {
         return [];
       }
 
-      return result[0].values.map(row => row[columnIndex] as string);
+      return result[0].values.map(row => textValue(row[columnIndex]));
     } catch (error) {
       logger.error('Database schema query failed', { sql, columnIndex }, error);
 
@@ -63,21 +64,7 @@ export class DatabaseSchemaManager {
   }
 
   discoverTableStructures(): TableStructure[] {
-    try {
-      const result = this.db.exec(SQL_QUERIES.DISCOVER_TABLE_STRUCTURES);
-
-      if (result.length === 0 || result[0].values.length === 0) {
-        return [];
-      }
-
-      return processTableStructureResults(result[0].values);
-    }
-
-    catch (error) {
-      logger.error('Error discovering table structures', error);
-
-      return [];
-    }
+    return processTableStructureResults(this.db.exec(SQL_QUERIES.DISCOVER_TABLE_STRUCTURES)[0]);
   }
 
   rebuildTableViews(enableDynamicTableViews: boolean): boolean {

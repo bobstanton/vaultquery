@@ -9,7 +9,6 @@ import { WriteCodeBlockProcessor } from './WriteCodeBlockProcessor';
 import { SQL_PROMPT_VERSION } from '../LLM/PromptBuilder';
 import { EndpointProvider } from '../LLM/EndpointProvider';
 import { generateAndRun, SqlGenerationError } from '../LLM/LlmService';
-import { isSelectOnly, isWriteOnly } from '../utils/SQLParsingUtils';
 import { GeneratedSqlCache } from '../LLM/GeneratedSqlCache';
 import { LatestRuns } from '../LLM/LatestRuns';
 import { outputFenceLanguage, READ_OUTPUT_KINDS, resolveOutput } from '../LLM/LlmTypes';
@@ -23,6 +22,7 @@ import type { MarkdownPostProcessorContext } from 'obsidian';
 import type { GeneratedVaultQuery, LlmProvider, LlmProviderConfig, LlmReadOutputKind } from '../LLM/LlmTypes';
 import type { ParsedQuery } from '../types';
 import type { VaultQueryAPI, QueryResult } from '../VaultQueryAPI';
+import { isOneOf } from '../Database/QueryValues';
 
 const logger = rootLogger.scope('LlmBlocks');
 
@@ -38,22 +38,18 @@ interface QuestionBlock {
 }
 
 function parseQuestionBlock(source: string, defaultShowSql: boolean): QuestionBlock {
-  const sections = splitQuerySections(source);
-
-  if (sections.templateConfigText !== null) {
-    throw new Error('Natural language blocks use config: rather than template:.');
-  }
+  const sections = splitQuerySections(source, 'vaultquery-nl');
 
   const config = parseKeyValueLines(sections.configSection);
   const outputValue = config.output?.trim().toLowerCase();
   let requestedOutput: LlmReadOutputKind | undefined;
 
   if (outputValue && outputValue !== 'auto') {
-    if (!READ_OUTPUT_KINDS.has(outputValue as LlmReadOutputKind)) {
+    if (!isOneOf([...READ_OUTPUT_KINDS], outputValue)) {
       throw new Error('Natural language output must be auto, table, markdown, chart, or calendar.');
     }
 
-    requestedOutput = outputValue as LlmReadOutputKind;
+    requestedOutput = outputValue;
   }
 
   const showSql = parseBooleanOption(config.showsql) ?? defaultShowSql;
@@ -107,6 +103,7 @@ function formatGeneratedOutputConfig(generated: GeneratedVaultQuery, request: Qu
 }
 
 export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
+  protected readonly language = 'vaultquery-nl';
   private readonly cache = new GeneratedSqlCache(this.app);
   private readonly writeProcessor = new WriteCodeBlockProcessor(this.app, this.plugin);
   private readonly generations = new LatestRuns<GeneratedVaultQuery>((key, generated) => this.cache.set(key, generated));
@@ -119,6 +116,7 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
 
   public async process(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
     await processQueryBlock(source, el, ctx, {
+      language: this.language,
       app: this.app,
       plugin: this.plugin,
       prepare: container => {
@@ -276,19 +274,6 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
   private async renderGeneratedQuery(container: HTMLElement, generated: GeneratedVaultQuery, request: QuestionBlock, ctx: MarkdownPostProcessorContext, version: number, onRegenerate: () => Promise<void>): Promise<void> {
     if (!this.generationGuard.isCurrent(container, version)) {
       return;
-    }
-
-    if (generated.statementKind === 'write') {
-      if (!this.plugin.settings.llm.allowWriteOperations || !this.plugin.settings.allowWriteOperations) {
-        throw new Error('Natural-language write operations are disabled. The generated statement was not run.');
-      }
-
-      if (!isWriteOnly(generated.sql)) {
-        throw new Error('The saved query is not a supported INSERT, UPDATE, or DELETE statement. It was not run.');
-      }
-    }
-    else if (!isSelectOnly(generated.sql)) {
-      throw new Error('The saved query is not a single SELECT statement. It was not run.');
     }
 
     if (request.showSql && generated.statementKind !== 'write') {

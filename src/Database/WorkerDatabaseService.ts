@@ -1,21 +1,22 @@
+import type { IndexBatchMode } from './IndexingOperations';
 import { persistDatabase } from './DatabasePersistence';
 import { runDatabaseTransaction } from './DatabaseTransactions';
-import type { SqlParameter } from './QueryValues';
+import type { QueryRow, SqlParameter } from './QueryValues';
 import { loadWasmBinary, cacheWasmBinaryIfNeeded } from './WasmLoader';
 import { getDatabasePath } from '../Settings/Settings';
-import type { WorkerRequestBody, WorkerResponse } from './worker-types';
+import type { WorkerCall, WorkerMessage, WorkerRequestType, WorkerResponse, WorkerResults } from './worker-types';
 import type { IndexNoteData } from '../types';
-import type { EnabledFeatures, TableStructure } from './DatabaseSchema';
-import type { ISchemaManager, VaultFileAdapter } from './DatabaseInterface';
-import type { TriggerFunctions } from '../Triggers/TriggerFunctions';
+import type { EnabledFeatures } from './DatabaseSchema';
+import type { VaultFileAdapter } from './DatabaseInterface';
 import type { WasmSettings } from '../Settings/Settings';
 import type { DatabaseHealth } from '../VaultQueryAPI';
 import { DatabaseLock } from './DatabaseCore';
 import { iterateQueryCursor, QueryIterationInvalidatedError, throwIfQueryAborted } from './QueryIteration';
-import type { QueryBatch, QueryIterationOptions } from './QueryIteration';
+import type { QueryIterationOptions } from './QueryIteration';
 import type { SqlStatement } from './SqlHelpers';
 import type { UserViewRow, UserFunctionRow, UserTriggerRow } from './DatabaseCore';
 import { logger as rootLogger } from '../utils/logger';
+import { elapsedMs } from '../utils/LoadTiming';
 import { getErrorMessage } from '../utils/ErrorMessages';
 // @ts-expect-error - inline worker import
 import DatabaseWorkerImport from './database.worker';
@@ -23,48 +24,52 @@ import { sleep } from '../utils/SerialQueue';
 
 const logger = rootLogger.scope('WorkerDatabase');
 
-// The inline-worker import has no static type; give it a concrete constructor
-// type so its construction site is type-safe rather than `any`.
-const DatabaseWorker = DatabaseWorkerImport as { new (): Worker };
+const DatabaseWorker: unknown = DatabaseWorkerImport;
 
 const HEALTH_CHECK_RETRY_DELAY_MS = 250;
 const HEALTH_CHECK_RETRY_TIMEOUT_MS = 2_000;
 const WORKER_SETUP_TIMEOUT_MS = 30_000;
 
+async function readStoredDatabase(fileAdapter: VaultFileAdapter | null, useMemoryStorage: boolean, path: string): Promise<ArrayBuffer | null> {
+  if (useMemoryStorage || !fileAdapter || !await fileAdapter.exists(path)) return null;
+
+  return fileAdapter.readBinary(path);
+}
+
 export class WorkerUnavailableError extends Error {}
 class WorkerTimeoutError extends WorkerUnavailableError {}
 
-class WorkerSchemaProxy implements ISchemaManager {
-  constructor(private callWorker: <T = unknown>(message: WorkerRequestBody) => Promise<T>) {}
+function isWorkerConstructor(value: unknown): value is new () => Worker {
+  return typeof value === 'function';
+}
+
+class WorkerSchemaProxy {
+  constructor(private callWorker: WorkerCall) {}
 
   getAllPropertyKeys(): Promise<string[]> {
-    return this.callWorker<string[]>({ type: 'getAllPropertyKeys' });
+    return this.callWorker({ type: 'getAllPropertyKeys' });
   }
 
   getViewNames(): Promise<string[]> {
-    return this.callWorker<string[]>({ type: 'getViewNames' });
+    return this.callWorker({ type: 'getViewNames' });
   }
 
   getViewColumns(viewName: string): Promise<string[]> {
-    return this.callWorker<string[]>({ type: 'getViewColumns', viewName });
+    return this.callWorker({ type: 'getViewColumns', viewName });
   }
 
   async rebuildPropertiesView(): Promise<void> {
     await this.callWorker({ type: 'rebuildPropertiesView' });
   }
 
-  async rebuildTableViews(enableDynamicTableViews: boolean): Promise<boolean> {
-    return Boolean(await this.callWorker({ type: 'rebuildTableViews', enableDynamicTableViews }));
-  }
-
-  discoverTableStructures(): TableStructure[] {
-    return [];
+  rebuildTableViews(enableDynamicTableViews: boolean): Promise<boolean> {
+    return this.callWorker({ type: 'rebuildTableViews', enableDynamicTableViews });
   }
 }
 
 export class WorkerDatabase {
   private worker: Worker;
-  private pendingWorkerCalls = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  private pendingWorkerCalls = new Map<number, { resolve: (value: WorkerResults[WorkerRequestType]) => void; reject: (error: Error) => void }>();
   private nextId = 1;
   private ready: Promise<void>;
   private readyResolve!: () => void;
@@ -83,6 +88,8 @@ export class WorkerDatabase {
     this.useMemoryStorage = useMemoryStorage;
     this.databasePath = databasePath;
     this.configDir = configDir;
+
+    if (!isWorkerConstructor(DatabaseWorker)) throw new WorkerUnavailableError('Database worker bundle is missing');
 
     this.worker = new DatabaseWorker();
 
@@ -143,14 +150,14 @@ export class WorkerDatabase {
     };
   }
 
-  private async callWorker<T = unknown>(message: WorkerRequestBody, timeoutMs?: number, transfer?: Transferable[]): Promise<T> {
+  private async callWorker<T extends WorkerRequestType>(message: WorkerMessage<T>, timeoutMs?: number, transfer?: Transferable[]): Promise<WorkerResults[T]> {
     await this.ready;
     if (this.closed && message.type !== 'close') throw new WorkerUnavailableError('Database worker closed');
 
     const id = this.nextId++;
     const workerMessage = { ...message, id };
 
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<WorkerResults[T]>((resolve, reject) => {
       let timeout: number | null = null;
 
       const clearWorkerCallTimeout = (): void => {
@@ -161,9 +168,9 @@ export class WorkerDatabase {
       };
 
       this.pendingWorkerCalls.set(id, {
-        resolve: (value: unknown) => {
+        resolve: value => {
           clearWorkerCallTimeout();
-          resolve(value as T);
+          resolve(value as WorkerResults[T]);
         },
         reject: (error: Error) => {
           clearWorkerCallTimeout();
@@ -191,15 +198,12 @@ export class WorkerDatabase {
     });
   }
 
-  public static async create(configDir: string, fileAdapter: VaultFileAdapter | null = null, useMemoryStorage: boolean = true, databasePath?: string, pluginDir?: string, wasmAdapter?: VaultFileAdapter, wasmSettings?: WasmSettings): Promise<WorkerDatabase> {
+  public static async create(configDir: string, fileAdapter: VaultFileAdapter | null, useMemoryStorage: boolean, pluginDir: string, wasmAdapter: VaultFileAdapter, wasmSettings: WasmSettings): Promise<WorkerDatabase> {
     // Must match VaultDatabase: after transferToMainThread the main-thread
     // database persists via getDatabasePath, so the worker has to load/save
     // the same file.
-    const actualDatabasePath = databasePath || getDatabasePath(configDir);
-    const adapter = wasmAdapter || fileAdapter;
-
-    const wasmLoadResult = await loadWasmBinary(adapter, pluginDir, wasmSettings);
-    const { wasmBinary } = wasmLoadResult;
+    const actualDatabasePath = getDatabasePath(configDir);
+    const startedAt = performance.now();
 
     const instance = new WorkerDatabase(
       fileAdapter,
@@ -209,13 +213,24 @@ export class WorkerDatabase {
     );
 
     try {
-      await instance.ready;
-      await instance.callWorker({ type: 'init', wasmBinary }, WORKER_SETUP_TIMEOUT_MS);
-      await cacheWasmBinaryIfNeeded(wasmLoadResult, adapter, pluginDir, wasmSettings);
+      let filesReadAt = startedAt;
+      let workerReadyAt = startedAt;
 
-      if (!useMemoryStorage && fileAdapter && await fileAdapter.exists(actualDatabasePath)) {
-        await instance.importDatabase(await fileAdapter.readBinary(actualDatabasePath));
-      }
+      const [[wasmLoadResult, data]] = await Promise.all([
+        Promise.all([loadWasmBinary(wasmAdapter, pluginDir, wasmSettings), readStoredDatabase(fileAdapter, useMemoryStorage, actualDatabasePath)]).finally(() => { filesReadAt = performance.now(); }),
+        instance.ready.then(() => { workerReadyAt = performance.now(); }),
+      ]);
+      const initStartedAt = performance.now();
+
+      await instance.callWorker({ type: 'init', wasmBinary: wasmLoadResult.wasmBinary }, WORKER_SETUP_TIMEOUT_MS);
+      await cacheWasmBinaryIfNeeded(wasmLoadResult, wasmAdapter, pluginDir, wasmSettings);
+      const wasmInitAt = performance.now();
+      const bytes = data?.byteLength ?? 0;
+
+      if (data) await instance.importDatabase(data);
+
+      logger.debug('Worker database open phases', { readMs: elapsedMs(startedAt, filesReadAt), workerStartMs: elapsedMs(startedAt, workerReadyAt),
+        wasmInitMs: elapsedMs(initStartedAt, wasmInitAt), importMs: elapsedMs(wasmInitAt), bytes });
     } catch (error) {
       instance.worker.terminate();
 
@@ -227,8 +242,8 @@ export class WorkerDatabase {
 
   // The public methods mirror VaultDatabase over worker messages. Keep the
   // pass-through shape: the boilerplate is the worker boundary.
-  public async exportDatabase(): Promise<ArrayBuffer> {
-    return this.callWorker<ArrayBuffer>({ type: 'export' });
+  public exportDatabase(): Promise<ArrayBuffer> {
+    return this.callWorker({ type: 'export' });
   }
 
   public async importDatabase(data: ArrayBuffer): Promise<void> {
@@ -242,7 +257,7 @@ export class WorkerDatabase {
         fileAdapter: this.fileAdapter,
         configDir: this.configDir,
         databasePath: this.databasePath,
-        exportData: () => this.callWorker<ArrayBuffer>({ type: 'export' }),
+        exportData: () => this.callWorker({ type: 'export' }),
         debug: (message, details) => logger.debug(message, details),
       });
     } catch (error) {
@@ -250,37 +265,33 @@ export class WorkerDatabase {
     }
   }
 
-  public async all(sql: string, params: SqlParameter[] = []): Promise<Record<string, unknown>[]> {
-    return this.callWorker<Record<string, unknown>[]>({
-      type: 'query',
-      sql,
-      params
-    });
+  public all(sql: string, params: SqlParameter[] = []): Promise<QueryRow[]> {
+    return this.callWorker({ type: 'query', sql, params });
   }
 
-  public async allReadOnly(sql: string, params: SqlParameter[] = []): Promise<Record<string, unknown>[]> {
-    return this.callWorker<Record<string, unknown>[]>({ type: 'query', sql, params, readOnly: true });
+  public allReadOnly(sql: string, params: SqlParameter[] = []): Promise<QueryRow[]> {
+    return this.callWorker({ type: 'query', sql, params, readOnly: true });
   }
 
-  public iterateQueryBatches(sql: string, params: SqlParameter[] = [], options: QueryIterationOptions = {}): AsyncGenerator<Record<string, unknown>[]> {
-    const locked = async <T>(request: WorkerRequestBody): Promise<T> => {
+  public iterateQueryBatches(sql: string, params: SqlParameter[] = [], options: QueryIterationOptions = {}): AsyncGenerator<QueryRow[]> {
+    const locked = async <T extends WorkerRequestType>(request: WorkerMessage<T>): Promise<WorkerResults[T]> => {
       const release = await this.acquireDatabaseLock();
 
       try {
         throwIfQueryAborted(options.signal);
 
-        return await this.callWorker<T>(request);
+        return await this.callWorker(request);
       } finally {
         release();
       }
     };
 
     return iterateQueryCursor({
-      open: () => locked<number>({ type: 'queryOpen', sql, params }),
+      open: () => locked({ type: 'queryOpen', sql, params }),
       next: cursor => {
         throwIfQueryAborted(options.signal);
 
-        return this.callWorker<QueryBatch>({ type: 'queryNext', cursor });
+        return this.callWorker({ type: 'queryNext', cursor });
       },
       close: async cursor => {
         if (!this.closed) await this.callWorker({ type: 'queryClose', cursor });
@@ -288,12 +299,8 @@ export class WorkerDatabase {
     }, options.signal);
   }
 
-  public async run(sql: string, params: SqlParameter[] = []): Promise<number> {
-    return this.callWorker<number>({
-      type: 'run',
-      sql,
-      params
-    });
+  public run(sql: string, params: SqlParameter[] = []): Promise<number> {
+    return this.callWorker({ type: 'run', sql, params });
   }
 
   public async runBatch(statements: SqlStatement[]): Promise<void> {
@@ -323,14 +330,14 @@ export class WorkerDatabase {
     }
   }
 
-  public async indexNotesBatch(notesData: IndexNoteData[], isInitialIndexing: boolean = false, skipDiskSave: boolean = false): Promise<void> {
+  public async indexNotesBatch(notesData: IndexNoteData[], mode: IndexBatchMode, skipDiskSave: boolean = false): Promise<void> {
     const releaseLock = await this.acquireDatabaseLock();
 
     try {
       await this.callWorker({
         type: 'indexNotesBatch',
         notesData,
-        isInitialIndexing
+        mode
       });
     } finally {
       releaseLock();
@@ -356,15 +363,15 @@ export class WorkerDatabase {
     });
   }
 
-  public async getAllUserViews(): Promise<UserViewRow[]> {
+  public getAllUserViews(): Promise<UserViewRow[]> {
     return this.callWorker({ type: 'getAllUserViews' });
   }
 
-  public async getAllUserFunctions(): Promise<UserFunctionRow[]> {
+  public getAllUserFunctions(): Promise<UserFunctionRow[]> {
     return this.callWorker({ type: 'getAllUserFunctions' });
   }
 
-  public async getAllUserTriggers(): Promise<UserTriggerRow[]> {
+  public getAllUserTriggers(): Promise<UserTriggerRow[]> {
     return this.callWorker({ type: 'getAllUserTriggers' });
   }
 
@@ -386,7 +393,7 @@ export class WorkerDatabase {
 
   public async checkHealth(timeoutMs: number = 10000): Promise<DatabaseHealth> {
     try {
-      return await this.callWorker<DatabaseHealth>({ type: 'health' }, timeoutMs);
+      return await this.callWorker({ type: 'health' }, timeoutMs);
     }
     catch (error) {
       let finalError: unknown = error;
@@ -395,7 +402,7 @@ export class WorkerDatabase {
         await sleep(HEALTH_CHECK_RETRY_DELAY_MS);
 
         try {
-          return await this.callWorker<DatabaseHealth>({ type: 'health' }, HEALTH_CHECK_RETRY_TIMEOUT_MS);
+          return await this.callWorker({ type: 'health' }, HEALTH_CHECK_RETRY_TIMEOUT_MS);
         }
         catch (retryError) {
           finalError = retryError;
@@ -413,9 +420,6 @@ export class WorkerDatabase {
         },
       };
     }
-  }
-
-  public registerTriggerFunctions(_triggerFunctions: TriggerFunctions): void {
   }
 
   public async close(save = true): Promise<boolean> {
@@ -455,11 +459,11 @@ export class WorkerDatabase {
    * messages: without it, another caller (e.g. indexNote) could slip a BEGIN
    * between ours and fail, or have its writes swept up in our rollback.
    */
-  public async withTx<T>(fn: () => T | Promise<T>, opts: { deferFK?: boolean } = {}): Promise<T> {
+  public async withTx<T>(fn: () => T | Promise<T>): Promise<T> {
     return runDatabaseTransaction({
       acquireLock: () => this.acquireDatabaseLock(),
       execute: sql => this.callWorker({ type: 'run', sql, params: [] }),
       onRollbackError: error => logger.error('Worker transaction rollback failed', error),
-    }, fn, opts.deferFK);
+    }, fn);
   }
 }

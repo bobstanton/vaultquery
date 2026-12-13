@@ -1,4 +1,15 @@
-export { fast1a32hex as hashString } from 'fnv-plus';
+export function hashString(text: string): string {
+  return updateFnvHash(text).toString(16).padStart(8, '0');
+}
+
+export function updateFnvHash(text: string, hash = 0x811c9dc5): number {
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+
+  return hash >>> 0;
+}
 
 /** Separator used for compound keys (e.g., path@@table_index) */
 const KEY_SEPARATOR = '@@';

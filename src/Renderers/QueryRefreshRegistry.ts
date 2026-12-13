@@ -19,7 +19,6 @@ export interface RefreshEntry {
 export type RefreshScopeResolver = (sql: string, tables: ReadonlySet<string>) => Promise<boolean>;
 
 interface RefreshAllOptions {
-  force?: boolean;
   tables?: Iterable<string>;
 }
 
@@ -29,32 +28,16 @@ function scopeKeys(tables: Iterable<string>): Set<string> {
   return new Set(Array.from(tables, sqliteIdentifierKey));
 }
 
-interface AutoRefreshResolutionOptions {
-  includeGlobalDefault?: boolean;
+export function resolveAutoRefreshSetting(settings: VaultQuerySettings, parsed: ParsedQuery | undefined): boolean {
+  return parseBooleanOption(parsed?.output?.options?.autorefresh) ?? settings.autoRefreshOnIndexChange;
 }
 
-export function resolveAutoRefreshSetting(settings: VaultQuerySettings, parsed: ParsedQuery | undefined, resolutionOptions: AutoRefreshResolutionOptions = {}): boolean {
-  const options = parsed?.output?.options;
-  const configuredValue = options?.autorefresh;
-  const parsedOverride = parseBooleanOption(configuredValue);
-
-  if (parsedOverride !== undefined) {
-    return parsedOverride;
-  }
-
-  if (resolutionOptions.includeGlobalDefault === false) {
-    return false;
-  }
-
-  return settings.autoRefreshOnIndexChange;
-}
-
-export function registerQueryRefresh(context: { container: HTMLElement; onRefresh?: () => Promise<void>; settings: VaultQuerySettings; parsed?: ParsedQuery }, includeGlobalDefault: boolean): void {
+export function registerQueryRefresh(context: { container: HTMLElement; onRefresh?: () => Promise<void>; settings: VaultQuerySettings; parsed?: ParsedQuery }): void {
   if (!context.onRefresh) return;
 
   QueryRefreshRegistry.register(context.container, {
     onRefresh: context.onRefresh,
-    autoRefresh: resolveAutoRefreshSetting(context.settings, context.parsed, { includeGlobalDefault }),
+    autoRefresh: resolveAutoRefreshSetting(context.settings, context.parsed),
     sql: context.parsed?.query,
   });
 }
@@ -102,7 +85,7 @@ export class QueryRefreshRegistry {
     const skipped: Array<{ sql?: string; reason: string }> = [];
 
     for (const [container, entry] of Array.from(this.entries.entries())) {
-      if (!options.force && !entry.autoRefresh) {
+      if (!entry.autoRefresh) {
         skipped.push({ sql: entry.sql, reason: 'auto refresh off' });
         continue;
       }
@@ -258,35 +241,6 @@ export class QueryRefreshRegistry {
       }
     } finally {
       this.autoRefreshRunning = false;
-    }
-  }
-
-  static async refreshForElement(element: HTMLElement): Promise<boolean> {
-    let matchingContainer: HTMLElement | null = null;
-    let matchingEntry: RefreshEntry | null = null;
-
-    for (const [container, entry] of this.entries.entries()) {
-      if (container === element || container.contains(element)) {
-        if (!matchingContainer || matchingContainer.contains(container)) {
-          matchingContainer = container;
-          matchingEntry = entry;
-        }
-      }
-    }
-
-    if (!matchingEntry) {
-      return false;
-    }
-
-    try {
-      await matchingEntry.onRefresh();
-
-      return true;
-    }
-    catch (error) {
-      logger.error('Query refresh failed', error);
-
-      return false;
     }
   }
 }

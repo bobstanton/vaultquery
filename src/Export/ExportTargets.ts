@@ -35,8 +35,8 @@ export interface SavedExport {
 
 interface CapacitorFilesystem {
   writeFile(options: { path: string; data: string; encoding: string }): Promise<{ uri?: string }>;
-  appendFile?(options: { path: string; data: string; encoding: string }): Promise<void>;
-  deleteFile?(options: { path: string }): Promise<void>;
+  appendFile(options: { path: string; data: string; encoding: string }): Promise<void>;
+  deleteFile(options: { path: string }): Promise<void>;
 }
 
 interface CapacitorBridge {
@@ -50,8 +50,8 @@ interface SaveFileHandle {
 
 type SaveFilePicker = (options: { suggestedName?: string; types?: Array<{ description: string; accept: Record<string, string[]> }> }) => Promise<SaveFileHandle>;
 
-const savePicker = (): SaveFilePicker | undefined => (window as { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
-const capacitorFiles = (): CapacitorFilesystem | undefined => (window as { Capacitor?: CapacitorBridge }).Capacitor?.Plugins?.Filesystem;
+const savePicker = (): SaveFilePicker | undefined => (window as Window & { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
+const capacitorFiles = (): CapacitorFilesystem | undefined => (window as Window & { Capacitor?: CapacitorBridge }).Capacitor?.Plugins?.Filesystem;
 
 export function exportCapabilities(): ExportCapabilities {
   const clipboardLimitBytes = Platform.isMobileApp ? MOBILE_CLIPBOARD_LIMIT : DESKTOP_CLIPBOARD_LIMIT;
@@ -99,10 +99,10 @@ export async function saveExport(app: App, file: ExportFile, target: ExportTarge
 }
 
 async function saveThroughDialog(file: ExportFile): Promise<SavedExport> {
+  const extension = file.name.slice(file.name.lastIndexOf('.') + 1);
   const picker = savePicker();
 
-  if (!picker) throw new Error('This device has no save dialog.');
-  const extension = file.name.split('.').pop() ?? 'txt';
+  if (!picker) throw new Error('The save dialog is unavailable.');
   const handle = await picker({ suggestedName: file.name, types: [{ description: file.mime, accept: { [file.mime]: [`.${extension}`] } }] });
   const writable = await handle.createWritable();
 
@@ -126,22 +126,19 @@ async function saveToDownloads(app: App, file: ExportFile, folder: string): Prom
   let started = false;
 
   try {
-    if (typeof files.appendFile === 'function') {
-      for (const chunk of file.chunks()) {
-        if (!started) await files.writeFile({ path, data: chunk, encoding: 'utf8' });
-        else await files.appendFile({ path, data: chunk, encoding: 'utf8' });
-        started = true;
-      }
-
-      if (!started) await files.writeFile({ path, data: '', encoding: 'utf8' });
+    for (const chunk of file.chunks()) {
+      if (!started) await files.writeFile({ path, data: chunk, encoding: 'utf8' });
+      else await files.appendFile({ path, data: chunk, encoding: 'utf8' });
+      started = true;
     }
-    else await files.writeFile({ path, data: [...file.chunks()].join(''), encoding: 'utf8' });
+
+    if (!started) await files.writeFile({ path, data: '', encoding: 'utf8' });
 
     return { label: path, devicePath: path };
   } catch (error) {
     logger.debug('Downloads is not writable; saving into the vault', { error: error instanceof Error ? error.message : String(error) });
 
-    if (started) await files.deleteFile?.({ path }).catch((deleteError: unknown) => logger.debug('Could not remove a partial export', { path, deleteError }));
+    if (started) await files.deleteFile({ path }).catch((deleteError: unknown) => logger.debug('Could not remove a partial export', { path, deleteError }));
 
     return saveToVault(app, file, folder);
   }

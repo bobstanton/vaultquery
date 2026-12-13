@@ -7,6 +7,7 @@ import { logger as rootLogger } from '../utils/logger';
 import { renderCompactSchema, withPropertyKeys } from './SchemaSelector';
 import { outputFenceLanguage } from './LlmTypes';
 import { VAULTQUERY_FUNCTION_SIGNATURES } from '../Constants/SqlCatalog';
+import { CHART_TYPES } from '../Constants/BlockConfigCatalog';
 
 const logger = rootLogger.scope('LlmPrompt');
 
@@ -183,7 +184,7 @@ function renderOutputRules(allowWriteOperations: boolean, requestedOutput?: LlmR
     '- Return exactly one fenced block and no prose, commentary, or second fence.',
     '- For a normal interactive table, use a ```vaultquery fence.',
     '- For a Markdown table, use a ```vaultquery-markdown fence.',
-    '- For a chart, use a ```vaultquery-chart fence. Return label and numeric value columns (or x and y for scatter), then add config: with type: bar, line, pie, doughnut, or scatter. Optional chart config: title, datasetLabel, xLabel, yLabel.',
+    `- For a chart, use a \`\`\`vaultquery-chart fence. Return label and numeric value columns (or x and y for scatter), then add config: with type: ${CHART_TYPES.join(', ')}. Optional chart config: title, datasetLabel, xLabel, yLabel.`,
     '- For a calendar, use a ```vaultquery-calendar fence. Return date and title columns; path and description are useful optional columns. Optional calendar config includes initialView (month, week, or day) and initialDate (first or last).',
     '- Put any config: section after the SQL inside the same fence. Do not add an output: option.',
     '- Choose a chart or calendar when the request asks for one. Otherwise use a table unless Markdown output is explicitly requested.'

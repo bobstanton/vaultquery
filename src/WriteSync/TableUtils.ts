@@ -12,23 +12,17 @@ type CellsByTable = Map<string, TableCellRow[]>;
 type TableLineNumbers = Map<string, number | null>;
 type QueryMaxRow = (path: string, tableIndex: number) => Promise<number>;
 
-function parseRowJson(row: Row, context: string): Row {
-  const raw = row.row_json;
+function parseRowJson(row: Row): Row {
+  if (typeof row.row_json !== 'string') return {};
 
   try {
-    if (typeof raw === 'string') {
-      const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(row.row_json);
 
-      if (isRow(parsed)) return parsed;
-      logger.warn(`${context}: row_json must be an object`, raw);
-
-      return {};
-    }
-
-    if (isRow(raw)) return raw;
+    if (isRow(parsed)) return parsed;
+    logger.warn('row_json must be an object', row.row_json);
   }
   catch (e) {
-    logger.warn(`${context}: Failed to parse row_json`, e);
+    logger.warn('Failed to parse row_json', e);
   }
 
   return {};
@@ -79,30 +73,17 @@ function appendCellsFromObject(cellsByTable: CellsByTable, tableKey: string, pat
   cellsByTable.set(tableKey, tableCells);
 }
 
-export async function appendCellsFromTableRows(rows: Row[], affectedTables: Set<string>, cellsByTable: CellsByTable, queryMaxRow: QueryMaxRow, context: string): Promise<void> {
+export async function appendCellsFromTableRows(rows: Row[], affectedTables: Set<string>, cellsByTable: CellsByTable, queryMaxRow: QueryMaxRow): Promise<void> {
   const tableLineNumbers = new Map<string, number | null>();
   const maxRowByTable = new Map<string, number>();
 
   for (const row of rows) {
-    const path = asStr(row.path);
-    const tableIndex = asNum(row.table_index, 0);
-    const tableKey = createTableKey(path, tableIndex);
-
-    if (!maxRowByTable.has(tableKey)) {
-      maxRowByTable.set(tableKey, await queryMaxRow(path, tableIndex));
-    }
-  }
-
-  const rowCountByTable = new Map<string, number>();
-
-  for (const row of rows) {
     const { path, table_index, tableKey } = extractRowTableKey(row, affectedTables, tableLineNumbers);
-    const baseRowIndex = maxRowByTable.get(tableKey) ?? 0;
-    const rowOffset = rowCountByTable.get(tableKey) ?? 0;
-    const rowIndex = asNum(row.row_index, baseRowIndex + rowOffset);
+    const nextIndex = maxRowByTable.get(tableKey) ?? await queryMaxRow(path, table_index);
+    const rowIndex = asNum(row.row_index, nextIndex);
 
-    rowCountByTable.set(tableKey, rowOffset + 1);
+    maxRowByTable.set(tableKey, nextIndex + 1);
 
-    appendCellsFromObject(cellsByTable, tableKey, path, table_index, rowIndex, parseRowJson(row, context), tableLineNumbers);
+    appendCellsFromObject(cellsByTable, tableKey, path, table_index, rowIndex, parseRowJson(row), tableLineNumbers);
   }
 }

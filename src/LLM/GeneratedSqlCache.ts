@@ -1,6 +1,8 @@
 import type { App } from 'obsidian';
 import type { GeneratedVaultQuery } from './LlmTypes';
-import { READ_OUTPUT_KINDS } from './LlmTypes';
+import { READ_OUTPUT_KINDS, STATEMENT_KINDS } from './LlmTypes';
+import { isOneOf } from '../Database/QueryValues';
+import { isRecord } from '../utils/TypeGuards';
 import { getDatabaseDir } from '../Settings/Settings';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { logger as rootLogger } from '../utils/logger';
@@ -11,6 +13,15 @@ const MAX_CACHE_ENTRIES = 200;
 
 interface StoredGeneration extends GeneratedVaultQuery {
   key: string;
+}
+
+function isTextRecord(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every(option => typeof option === 'string');
+}
+
+function isStoredGeneration(value: unknown): value is StoredGeneration {
+  return isRecord(value) && typeof value.key === 'string' && typeof value.sql === 'string' && isOneOf(STATEMENT_KINDS, value.statementKind)
+    && isOneOf(READ_OUTPUT_KINDS, value.outputKind) && (value.outputOptions === undefined || isTextRecord(value.outputOptions));
 }
 
 export class GeneratedSqlCache {
@@ -78,20 +89,10 @@ export class GeneratedSqlCache {
         return entries;
       }
 
-      const stored = JSON.parse(await adapter.read(this.path)) as StoredGeneration[];
+      const stored: unknown = JSON.parse(await adapter.read(this.path));
+      const generations = Array.isArray(stored) ? stored.filter(isStoredGeneration) : [];
 
-      if (!Array.isArray(stored)) {
-        return entries;
-      }
-
-      for (const entry of stored) {
-        if (typeof entry?.key !== 'string' || typeof entry.sql !== 'string'
-          || !READ_OUTPUT_KINDS.has(entry.outputKind)
-          || (entry.statementKind !== 'read' && entry.statementKind !== 'write')) continue;
-        const { key, sql, statementKind, outputKind, outputOptions } = entry;
-
-        if (outputOptions !== undefined && (!outputOptions || typeof outputOptions !== 'object'
-          || Array.isArray(outputOptions) || Object.values(outputOptions).some(value => typeof value !== 'string'))) continue;
+      for (const { key, sql, statementKind, outputKind, outputOptions } of generations) {
         entries.set(key, { sql, statementKind, outputKind, outputOptions });
       }
     }

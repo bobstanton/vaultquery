@@ -2,18 +2,37 @@ import { assertDataFileReads } from '../Tabular/TabularAccess';
 import type { VaultQuerySettings } from '../Settings/Settings';
 import { ERROR_MESSAGES } from '../utils/ErrorMessages';
 import { FilePreviewStaleError } from './FileWriteTypes';
+import type { PreviewResult } from '../Services/PreviewService';
+import type { PreparedMarkdownChanges } from '../Services/WriteSyncService';
+import type { VaultDatabase } from '../Database/DatabaseService';
+import type { PreparedCsvWrite } from '../Tabular/TabularWriteService';
+import type { PreparedOtherFiles } from '../OtherFiles/OtherFileWriteService';
 
-type Kind = 'markdown' | 'data-file' | 'other_files';
-interface Entry {
-  kind: Kind;
+export interface PreparedMarkdownWrite {
+  preview: PreviewResult;
+  changes: PreparedMarkdownChanges;
+  database: VaultDatabase;
+}
+
+interface PlanData {
+  markdown: PreparedMarkdownWrite;
+  'data-file': PreparedCsvWrite;
+  other_files: PreparedOtherFiles;
+}
+
+type Kind = keyof PlanData;
+interface Entry<T> {
   paths: readonly string[];
-  data: unknown;
+  data: T;
   expires: number;
   assertAccess: () => void;
 }
 
+type PlanMaps = { [K in Kind]: Map<string, Entry<PlanData[K]>> };
+
 export class PreparedFileWriteRegistry {
-  private readonly plans = new Map<string, Entry>();
+  private readonly plans: PlanMaps = { markdown: new Map(), 'data-file': new Map(), other_files: new Map() };
+  private readonly kinds = new Map<string, Kind>();
   private readonly pendingPaths = new Map<string, Promise<unknown>>();
   private readonly active = new Set<Promise<unknown>>();
   private timer?: number;
@@ -59,12 +78,13 @@ export class PreparedFileWriteRegistry {
     return assertAccess;
   }
 
-  add<T>(kind: Kind, paths: readonly string[], data: T, assertAccess: () => void): string {
+  add<K extends Kind>(kind: K, paths: readonly string[], data: PlanData[K], assertAccess: () => void): string {
     assertAccess();
     this.expire();
     const id = crypto.randomUUID();
 
-    this.plans.set(id, { kind, paths: [...paths], data, expires: Date.now() + 5 * 60_000, assertAccess });
+    this.plans[kind].set(id, { paths: [...paths], data, expires: Date.now() + 5 * 60_000, assertAccess });
+    this.kinds.set(id, kind);
     this.schedule();
 
     return id;
@@ -74,22 +94,21 @@ export class PreparedFileWriteRegistry {
     this.updateAccess();
     this.expire();
 
-    return id ? this.plans.get(id)?.kind : undefined;
+    return id ? this.kinds.get(id) : undefined;
   }
 
-  async consume<T, R>(id: string | undefined, kind: Kind, work: (data: T, assertAccess: () => void) => Promise<R>): Promise<R> {
+  async consume<K extends Kind, R>(id: string | undefined, kind: K, work: (data: PlanData[K], assertAccess: () => void) => Promise<R>): Promise<R> {
     this.updateAccess();
     this.expire();
-    const plan = id ? this.plans.get(id) : undefined;
+    const plan = id ? this.plans[kind].get(id) : undefined;
 
-    if (!plan || plan.kind !== kind || this.disposed) throw new FilePreviewStaleError();
-    this.plans.delete(id!);
-    this.schedule();
+    if (!id || !plan || this.disposed) throw new FilePreviewStaleError();
+    this.discard(id);
 
     const operation = Promise.resolve().then(() => {
       plan.assertAccess();
 
-      return work(plan.data as T, plan.assertAccess);
+      return work(plan.data, plan.assertAccess);
     });
 
     this.active.add(operation);
@@ -103,16 +122,17 @@ export class PreparedFileWriteRegistry {
   }
 
   discard(id: string): void {
-    const plan = this.plans.get(id);
+    const kind = this.kinds.get(id);
 
-    if (!plan) return;
-    this.plans.delete(id);
+    if (!kind) return;
+    this.plans[kind].delete(id);
+    this.kinds.delete(id);
     this.schedule();
   }
 
   invalidate(kind?: Kind, path?: string): void {
-    for (const [id, plan] of this.plans) {
-      if ((!kind || plan.kind === kind) && (!path || plan.paths.includes(path))) this.discard(id);
+    for (const [id, planKind, plan] of this.entries()) {
+      if ((!kind || planKind === kind) && (!path || plan.paths.includes(path))) this.discard(id);
     }
   }
 
@@ -136,8 +156,16 @@ export class PreparedFileWriteRegistry {
     await Promise.allSettled([...this.active]);
   }
 
+  private entries(): Array<[string, Kind, Entry<unknown>]> {
+    return [...this.kinds].flatMap(([id, kind]): Array<[string, Kind, Entry<unknown>]> => {
+      const plan = this.plans[kind].get(id);
+
+      return plan ? [[id, kind, plan]] : [];
+    });
+  }
+
   private expire(): void {
-    for (const [id, plan] of this.plans) {
+    for (const [id, , plan] of this.entries()) {
       if (plan.expires <= Date.now()) this.discard(id);
     }
   }
@@ -146,8 +174,8 @@ export class PreparedFileWriteRegistry {
     if (this.timer !== undefined) window.clearTimeout(this.timer);
     this.timer = undefined;
 
-    if (this.plans.size) {
-      const expiry = Array.from(this.plans.values()).reduce((earliest, plan) => Math.min(earliest, plan.expires), Infinity);
+    if (this.kinds.size) {
+      const expiry = this.entries().reduce((earliest, [, , plan]) => Math.min(earliest, plan.expires), Infinity);
 
       this.timer = window.setTimeout(() => { this.timer = undefined; this.expire(); }, Math.max(1, expiry - Date.now()));
     }

@@ -4,9 +4,11 @@ import type { VaultQueryPluginContext } from '../types/PluginContext';
 import { IndexingStatsModal } from '../Modals/IndexingStatsModal';
 import { LlmProviderModal } from './LlmProviderModal';
 import type { LlmProviderConfig } from '../LLM/LlmTypes';
-import { normalizeExportFolder } from './Settings';
-import type { EnabledFeatures, VaultQuerySettings, WasmSource } from './Settings';
-import type { ConsoleLogLevel } from 'obsidian-debug-logger';
+import { DATABASE_STORAGES, INDEXING_INTERVALS, normalizeExportFolder, WASM_SOURCES } from './Settings';
+import type { EnabledFeatures, VaultQuerySettings } from './Settings';
+import { normalizeConsoleLogLevel } from 'obsidian-debug-logger';
+import { isOneOf } from '../Database/QueryValues';
+import { releaseCheckSetting } from 'obsidian-update-notice';
 import { logger as rootLogger } from '../utils/logger';
 import { normalizeFileExtensions } from '../OtherFiles/OtherFileContentSettings';
 import { DEFAULT_REFRESH_MINUTES, effectiveRefreshMode, normalizeRefreshMinutes, normalizeRefreshMode, normalizeRootExtensions, normalizeRootPath, retainsRows } from '../External/ExternalRootSettings';
@@ -44,10 +46,19 @@ interface ControlAccessor {
   refreshState?: boolean;
 }
 
-const PLAIN_CONTROL: ControlAccessor = {
-  get: (settings, id) => (settings as unknown as Record<string, unknown>)[id],
-  set: (settings, value, id) => { (settings as unknown as Record<string, unknown>)[id] = value; },
-};
+type BooleanSettingKey = { [K in keyof VaultQuerySettings]: VaultQuerySettings[K] extends boolean ? K : never }[keyof VaultQuerySettings];
+
+function isFeatureKey(features: EnabledFeatures, id: string): id is keyof EnabledFeatures {
+  return id in features;
+}
+
+function toggleControl(key: BooleanSettingKey): ControlAccessor {
+  return { get: settings => settings[key], set: (settings, value) => { settings[key] = value === true; } };
+}
+
+function choiceControl<K extends 'indexingInterval' | 'databaseStorage'>(key: K, options: readonly VaultQuerySettings[K][]): ControlAccessor {
+  return { get: settings => settings[key], set: (settings, value) => { if (isOneOf(options, value)) settings[key] = value; } };
+}
 
 function rootControl<K extends keyof ExternalRoot>(field: K, fallback: unknown, parse: (value: unknown) => ExternalRoot[K], format: (value: ExternalRoot[K]) => unknown = value => value): ControlAccessor {
   return {
@@ -82,8 +93,8 @@ function llmToggle(field: 'enabled' | 'showSql' | 'allowWriteOperations'): Contr
 
 const PREFIX_CONTROLS: [string, ControlAccessor][] = [
   [FEATURE_KEY_PREFIX, {
-    get: (settings, id) => settings.enabledFeatures[id as keyof EnabledFeatures],
-    set: (settings, value, id) => { settings.enabledFeatures[id as keyof EnabledFeatures] = value === true; },
+    get: (settings, id) => isFeatureKey(settings.enabledFeatures, id) ? settings.enabledFeatures[id] : undefined,
+    set: (settings, value, id) => { if (isFeatureKey(settings.enabledFeatures, id)) settings.enabledFeatures[id] = value === true; },
     reindex: true,
   }],
   [EXCLUDE_PATTERN_KEY_PREFIX, {
@@ -97,7 +108,10 @@ const PREFIX_CONTROLS: [string, ControlAccessor][] = [
   [EXTERNAL_ROOT_MINUTES_PREFIX, rootControl('refreshMinutes', DEFAULT_REFRESH_MINUTES, normalizeRefreshMinutes)],
 ];
 
+const TOGGLE_KEYS: readonly BooleanSettingKey[] = ['allowDeleteNotes', 'allowWriteOperations', 'autoRefreshOnIndexChange', 'backgroundIndexing', 'checkForUpdates', 'enableCli', 'enableCliWriteOperations', 'enableDataFileReads', 'enableDynamicTableViews', 'enableInlineButtons', 'enableJavaScriptFunctions', 'enableJavaScriptRendering', 'enableRemoteDataReads', 'enableThirdPartyProviderTables', 'enableTriggers', 'indexImageMetadata', 'workerQueries'];
+
 const KEY_CONTROLS: Record<string, ControlAccessor> = {
+  ...Object.fromEntries(TOGGLE_KEYS.map(key => [key, toggleControl(key)])),
   otherFileContentExtensions: {
     get: settings => settings.otherFileContentExtensions.join(', '),
     set: (settings, value) => { settings.otherFileContentExtensions = normalizeFileExtensions(String(value).split(',')); },
@@ -105,18 +119,13 @@ const KEY_CONTROLS: Record<string, ControlAccessor> = {
   maxFileSizeKB: integerControl('maxFileSizeKB', 1),
   inlineButtonDebounceMs: integerControl('inlineButtonDebounceMs', 0),
   viewPreviewLimit: integerControl('viewPreviewLimit', 0),
-  exportFolder: { ...PLAIN_CONTROL, set: (settings, value) => { settings.exportFolder = normalizeExportFolder(String(value)); } },
-  enableCli: {
-    ...PLAIN_CONTROL,
-    set: (settings, value) => {
-      settings.enableCli = value === true;
-      if (!settings.enableCli) settings.enableCliWriteOperations = false;
-    },
-  },
-  wasmSource: { get: settings => settings.wasm.source, set: (settings, value) => { settings.wasm.source = value as WasmSource; } },
+  exportFolder: { get: settings => settings.exportFolder, set: (settings, value) => { settings.exportFolder = normalizeExportFolder(String(value)); } },
+  indexingInterval: choiceControl('indexingInterval', INDEXING_INTERVALS),
+  databaseStorage: choiceControl('databaseStorage', DATABASE_STORAGES),
+  wasmSource: { get: settings => settings.wasm.source, set: (settings, value) => { if (isOneOf(WASM_SOURCES, value)) settings.wasm.source = value; } },
   wasmCacheLocally: { get: settings => settings.wasm.cacheLocally, set: (settings, value) => { settings.wasm.cacheLocally = value === true; } },
   wasmCustomPath: { get: settings => settings.wasm.customPath, set: (settings, value) => { settings.wasm.customPath = (typeof value === 'string' ? value : '').trim(); } },
-  consoleLogLevel: { get: settings => settings.debugConsoleLogLevel, set: (settings, value) => { settings.debugConsoleLogLevel = value as ConsoleLogLevel; } },
+  consoleLogLevel: { get: settings => settings.debugConsoleLogLevel, set: (settings, value) => { settings.debugConsoleLogLevel = normalizeConsoleLogLevel(value, settings.debugConsoleLogLevel); } },
   llmEnabled: llmToggle('enabled'),
   llmShowSql: llmToggle('showSql'),
   llmAllowWriteOperations: llmToggle('allowWriteOperations'),
@@ -127,7 +136,11 @@ function resolveControl(key: string): { control: ControlAccessor; id: string } {
 
   if (prefixed) return { control: prefixed[1], id: key.slice(prefixed[0].length) };
 
-  return { control: KEY_CONTROLS[key] ?? PLAIN_CONTROL, id: key };
+  const control = KEY_CONTROLS[key];
+
+  if (!control) throw new Error(`No settings control for ${key}.`);
+
+  return { control, id: key };
 }
 
 const REINDEX_KEYS = new Set(['maxFileSizeKB', 'enableDynamicTableViews', 'enableJavaScriptFunctions', 'enableThirdPartyProviderTables', 'enableRemoteDataReads']);
@@ -168,6 +181,7 @@ export class VaultQuerySettingTab extends PluginSettingTab {
       this.buildChangesPage(state),
       this.buildIntegrationsPage(state),
       this.buildAdvancedPage(state),
+      releaseCheckSetting(this.plugin),
     ];
   }
 
@@ -463,8 +477,8 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           heading: 'Result display',
           items: [
             {
-              name: 'Auto-refresh grids',
-              desc: 'Automatically refresh SlickGrid query tables when indexed files change. Defaults to off; individual query blocks can override this with `config: autoRefresh: true` or `config: autoRefresh: false`.',
+              name: 'Auto-refresh query results',
+              desc: 'Automatically refresh query results when indexed files change. Defaults to off; individual query blocks can override this with `config: autoRefresh: true` or `config: autoRefresh: false`.',
               control: { type: 'toggle', key: 'autoRefreshOnIndexChange' },
             },
             {
@@ -861,10 +875,6 @@ export class VaultQuerySettingTab extends PluginSettingTab {
     }
     else {
       llm.providers[index] = provider;
-    }
-
-    if (llm.defaultProviderId === null) {
-      llm.defaultProviderId = provider.id;
     }
 
     await this.plugin.saveSettings();

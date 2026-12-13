@@ -22,12 +22,17 @@ export class ExternalFileCatalog {
     const pending = [comparablePath(directory)];
 
     while (pending.length) {
-      const entry = this.directories.get(pending.pop()!);
+      const key = pending.pop();
+
+      if (key === undefined) break;
+      const entry = this.directories.get(key);
 
       if (!entry) continue;
 
       for (const path of entry.files) {
-        files.set(path, this.files.get(path)!);
+        const file = this.files.get(path);
+
+        if (file) files.set(path, file);
       }
 
       for (const child of entry.children) {

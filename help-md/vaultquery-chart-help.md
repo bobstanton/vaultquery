@@ -154,7 +154,7 @@ Pele renders charts using Obsidian's diagram renderer, theme colors, fonts, and 
 | Setting                  | Description                                                       | Examples                                    |
 | ------------------------ | ----------------------------------------------------------------- | ------------------------------------------- |
 | `type`                   | Required                                                          | `bar`, `line`, `pie`, `doughnut`, `scatter` |
-| `renderer`               | Defaults to Chart.js; Pele requires Obsidian 1.15 or later         | `chartjs`, `pele`                            |
+| `renderer`               | Defaults to Chart.js; Pele requires Obsidian 1.15 or later        | `chartjs`, `pele`                           |
 | `title`                  | Shown above the chart                                             | `Task count`                                |
 | `datasetLabel`           | Shown in the legend                                               | `Tasks`                                     |
 | `xLabel`                 | Applies to bar, line, and scatter charts                          | `Status`                                    |

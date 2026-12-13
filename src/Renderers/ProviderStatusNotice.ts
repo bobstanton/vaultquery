@@ -43,12 +43,16 @@ export function renderProviderWaiting(container: HTMLElement, status: TableProvi
 }
 
 export function renderProviderFreshness(container: HTMLElement, statuses: readonly TableProviderStatus[]): void {
+  for (const previous of Array.from(container.querySelectorAll(':scope > .vaultquery-provider-freshness'))) previous.remove();
   const dated = statuses.filter(status => status.snapshotState === 'stale' || status.snapshotState === 'refreshing');
 
   if (!dated.length) return;
   const refreshing = dated.some(status => status.snapshotState === 'refreshing');
-  const times = dated.flatMap(status => status.dataAsOf ?? []);
-  const oldest = times.length ? Math.min(...times) : undefined;
+  let oldest: number | undefined;
+
+  for (const { dataAsOf } of dated) {
+    if (dataAsOf != null && (oldest === undefined || dataAsOf < oldest)) oldest = dataAsOf;
+  }
 
   const parts = [oldest === undefined ? 'Showing stored data' : `Data from ${formatDataAge(oldest)}`];
 

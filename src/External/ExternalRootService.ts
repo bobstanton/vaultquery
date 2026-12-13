@@ -2,7 +2,7 @@ import { PathExclusions } from '../utils/PathExclusions';
 import { SerialQueue } from '../utils/SerialQueue';
 import { mapConcurrent } from '../utils/Concurrent';
 import { ExternalFileCatalog } from './ExternalFileCatalog';
-import { comparablePath, effectiveRefreshMode, isHiddenSegment, isWithin, joinRootPath, normalizeRefreshMinutes, normalizeRefreshMode, normalizeRootPath, normalizeExternalRoots, rootForExternalFile, rootStateFor, retainsRows } from './ExternalRootSettings';
+import { comparablePath, effectiveRefreshMode, isHiddenSegment, isWithin, joinRootPath, normalizeRootPath, normalizeExternalRoots, rootForExternalFile, rootStateFor, retainsRows } from './ExternalRootSettings';
 import { logger as rootLogger } from '../utils/logger';
 import type { ForwardReader } from '../utils/ForwardStream';
 import type { ExternalRoot, ResolvedExternalRoot } from './ExternalRootSettings';
@@ -33,7 +33,6 @@ export interface ExternalStat {
   size: number;
   mtimeMs: number;
   birthtimeMs?: number;
-  ctimeMs?: number;
   isFile(): boolean;
   isDirectory(): boolean;
 }
@@ -264,11 +263,10 @@ export class ExternalRootService {
 
     const resolved = normalizeExternalRoots(this.settings.externalRoots).map(root => {
       const state = rootStateFor(root, vaultPath, readable);
-      const refresh = normalizeRefreshMode(root.refresh);
       const previous = this.resolved.find(candidate => comparablePath(candidate.path) === comparablePath(root.path));
       const unavailable = state === 'ready' && previous && (previous.state === 'missing' || previous.state === 'unreadable');
 
-      return { ...root, refresh: effectiveRefreshMode(refresh, watchable), refreshMinutes: normalizeRefreshMinutes(root.refreshMinutes),
+      return { ...root, refresh: effectiveRefreshMode(root.refresh, watchable),
         state: unavailable ? previous.state : state, error: unavailable ? previous.error : state === 'ready' ? null : describeState(state) };
     });
 
@@ -555,12 +553,8 @@ export class ExternalRootService {
 
   private watchScope(root: string, filename: string | null, event: string): ExternalRefreshScope {
     if (!filename) return { root };
-    const relative = filename.replace(/\\/g, '/');
+    const absolute = normalizeRootPath(joinRootPath(root, filename.replace(/\\/g, '/')));
 
-    if (relative.split('/').some(part => part === '.' || part === '..')) return { root };
-    const absolute = relative.startsWith('/') ? normalizeRootPath(relative) : normalizeRootPath(joinRootPath(root, relative));
-
-    if (!isWithin(root, absolute)) return { root };
     if (event === 'change' && this.entries.has(absolute)) return { root, file: absolute };
     const cut = absolute.lastIndexOf('/');
 
@@ -579,7 +573,7 @@ export class ExternalRootService {
     const { fs } = await this.confirm(path);
     const bytes = await fs.readFile(path);
 
-    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    return new Uint8Array(bytes).buffer;
   }
 
   public async openRead(path: string): Promise<ForwardReader> {
@@ -615,7 +609,7 @@ export class ExternalRootService {
 }
 
 function indexedFile(path: string, stat: ExternalStat): IndexableExternalFile {
-  return { path, stat: { size: stat.size, mtime: stat.mtimeMs, ctime: stat.birthtimeMs ?? stat.ctimeMs ?? stat.mtimeMs } };
+  return { path, stat: { size: stat.size, mtime: stat.mtimeMs, ctime: stat.birthtimeMs ?? stat.mtimeMs } };
 }
 
 function isMissing(error: unknown): boolean {

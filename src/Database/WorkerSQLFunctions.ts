@@ -7,6 +7,7 @@ import { SharedSQLFunctions } from './SharedSQLFunctions';
 export class WorkerSQLFunctions extends SharedSQLFunctions {
   static register(db: Database): void {
     this.registerRegexFunctions(db);
+    this.registerPropertyFunctions(db);
     this.registerMeasurementFunctions(db);
     this.registerDateFunctions(db);
     this.registerPathFunctions(db);

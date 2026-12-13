@@ -45,7 +45,7 @@ export interface SnapshotReadTiming {
 }
 
 export interface SnapshotTiming {
-  phase: 'batch' | 'complete' | 'cancelled' | 'error';
+  phase: 'batch' | 'complete' | 'canceled' | 'error';
   elapsedMs: number;
   candidates: number;
   processed: number;
@@ -67,8 +67,7 @@ export interface SnapshotTiming {
 export interface SnapshotOptions<Store, Row> {
   database: () => Store | undefined;
   publish: (publication: SnapshotPublication<Row>) => Promise<void>;
-  progress: (current: number, total: number, path: string) => void;
-  external?: ExternalFileMembership;
+  external: ExternalFileMembership;
   batchGrowth: number;
   readConcurrency: number;
   publicationIntervalMs?: number;
@@ -89,7 +88,7 @@ interface PendingRead<Row> {
 export abstract class SnapshotIndexingService<Store, State extends OtherFileMetadata, Row extends State, Vault extends SnapshotVault = SnapshotVault> {
   protected readonly exclusions = new PathExclusions();
   protected readonly dirty = new Map<string, number>();
-  protected readonly external?: ExternalFileMembership;
+  protected readonly external: ExternalFileMembership;
   private readonly rows = new Map<string, State>();
   private readonly counts = new Map<string, number>();
   private readonly retries = new Set<string>();
@@ -107,7 +106,7 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
   public abstract get enabled(): boolean;
   public abstract selected(path: string): boolean;
   protected abstract withIndex<T>(store: Store, work: (operations: SnapshotOperations<State, Row>) => T): Promise<T>;
-  protected abstract read(file: IndexableFile, metadata: OtherFileMetadata, cancelled: () => boolean): Promise<SnapshotRead<Row> | undefined>;
+  protected abstract read(file: IndexableFile, metadata: OtherFileMetadata, canceled: () => boolean): Promise<SnapshotRead<Row> | undefined>;
   protected abstract current(row: State): boolean;
   protected abstract ready(row: Row): boolean;
   protected abstract bytes(row: Row): number;
@@ -116,7 +115,7 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
   protected revisit(_row: State): boolean { return false; }
 
   protected metadata(file: IndexableFile): OtherFileMetadata {
-    return fileMetadata(file, Date.now(), this.external?.sourceFor(file.path) ?? 'vault');
+    return fileMetadata(file, Date.now(), this.external.sourceFor(file.path) ?? 'vault');
   }
 
   public paths(): string[] { return [...this.rows.keys()]; }
@@ -166,7 +165,7 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
 
     if (!database || this.disposed) return result;
     const revision = this.settingsRevision;
-    const cancelled = () => this.disposed || database !== this.options.database() || revision !== this.settingsRevision;
+    const canceled = () => this.disposed || database !== this.options.database() || revision !== this.settingsRevision;
     const interval = this.options.publicationIntervalMs;
     const started = performance.now();
 
@@ -244,12 +243,12 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
         this.initialized = database;
       }
 
-      const removed = new Set(removals.filter(path => !this.external?.retains(path)));
+      const removed = new Set(removals.filter(path => !this.external.retains(path)));
       const candidates = new Set(paths ?? []);
 
       if (paths === undefined) {
         for (const row of this.rows.values()) {
-          if (this.external?.retains(row.path)) continue;
+          if (this.external.retains(row.path)) continue;
           if (!this.selected(row.path) || (full && !this.vault.getFile(row.path))) { removed.add(row.path); continue; }
           if (this.revisit(row)) candidates.add(row.path);
         }
@@ -290,7 +289,7 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
         growth = Math.min(growth * 2, this.options.batchGrowth);
 
         const committed = await withIndex(operations => {
-          if (cancelled()) return [];
+          if (canceled()) return [];
 
           const current = entries.filter(entry => {
             const file = this.vault.getFile(entry.row.path);
@@ -307,7 +306,7 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
           this.setRow(this.stateOf(row));
           this.dirty.delete(row.path);
           result.filesIndexed++;
-          if (!this.ready(row)) result.unavailablePaths!.push(row.path);
+          if (!this.ready(row)) (result.unavailablePaths ??= []).push(row.path);
         }
 
         for (const { row } of committed) {
@@ -339,14 +338,13 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
         if (!force && !this.dirty.has(path) && !this.retries.has(path) && old && old.revision === metadata.revision
           && old.source === metadata.source && !this.error && this.current(old)) return {};
 
-        return await this.read(file, metadata, cancelled) ?? { failed: true };
+        return await this.read(file, metadata, canceled) ?? { failed: true };
       };
 
       let current = 0;
 
-      for await (const { item: path, value: read } of mapConcurrent([...candidates].sort(), this.options.readConcurrency, readOne, cancelled)) {
-        this.progress(++current, candidates.size, path);
-        timing.processed = current;
+      for await (const { item: path, value: read } of mapConcurrent([...candidates].sort(), this.options.readConcurrency, readOne, canceled)) {
+        timing.processed = ++current;
 
         if (read.timing) {
           const file = read.timing;
@@ -384,14 +382,10 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
         await publish();
       }
       finally {
-        report(this.error ? 'error' : cancelled() ? 'cancelled' : 'complete');
+        report(this.error ? 'error' : canceled() ? 'canceled' : 'complete');
       }
     }
 
     return result;
-  }
-
-  private progress(current: number, total: number, path: string): void {
-    this.options.progress(current, total, path);
   }
 }

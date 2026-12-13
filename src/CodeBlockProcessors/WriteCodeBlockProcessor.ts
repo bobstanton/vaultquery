@@ -31,10 +31,11 @@ export class WriteCodeBlockProcessor {
 
   async process(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
     await processQueryBlock(source, el, ctx, {
+      language: 'vaultquery-write',
       app: this.app,
       plugin: this.plugin,
       prepare: container => {
-        const parsed = parseQueryBlock(source);
+        const parsed = parseQueryBlock(source, 'vaultquery-write');
 
         if (!parsed.query) {
           container.createDiv({
@@ -54,7 +55,7 @@ export class WriteCodeBlockProcessor {
         return parsed;
       },
       cleanup: container => SlickGridRenderer.cleanupContainer(container),
-      render: (container, parsed) => this.processWriteBlockInContainer(container, parsed, ctx.sourcePath, ctx)
+      render: (container, parsed) => this.processWriteBlockInContainer(container, parsed, ctx)
     });
   }
 
@@ -65,7 +66,7 @@ export class WriteCodeBlockProcessor {
       return;
     }
 
-    await this.processWriteBlockInContainer(container, parsed, ctx.sourcePath, ctx);
+    await this.processWriteBlockInContainer(container, parsed, ctx);
   }
 
   private renderDisabledWrite(container: HTMLElement, query: string): void {
@@ -84,7 +85,7 @@ export class WriteCodeBlockProcessor {
     BaseRenderer.renderSqlCodeBlock(this.app, queryEl, query);
   }
 
-  private async processWriteBlockInContainer(container: HTMLElement, parsed: ParsedQuery, sourcePath?: string, ctx?: MarkdownPostProcessorContext, planNotice?: string): Promise<void> {
+  private async processWriteBlockInContainer(container: HTMLElement, parsed: ParsedQuery, ctx: MarkdownPostProcessorContext, planNotice?: string): Promise<void> {
     const api = this.plugin.api;
 
     if (!api) return;
@@ -107,13 +108,13 @@ export class WriteCodeBlockProcessor {
         return;
       }
 
-      await this.replacePreparedPreview(container, writeContainer, currentPreviewResult?.planId, parsed, sourcePath, ctx, planNotice);
+      await this.replacePreparedPreview(container, writeContainer, currentPreviewResult?.planId, parsed, ctx, planNotice);
     };
 
     const loading = createLoadingIndicator(writeContainer, 'Generating preview...');
 
     try {
-      currentPreviewResult = await api.previewQuery(parsed.query, [], sourcePath);
+      currentPreviewResult = await api.previewQuery(parsed.query, [], ctx.sourcePath);
       const planId = currentPreviewResult.planId;
 
       if (!this.renderGuard.isCurrent(container, renderVersion)) {
@@ -128,7 +129,7 @@ export class WriteCodeBlockProcessor {
         return;
       }
 
-      if (planId && ctx) this.trackPreviewPlan(container, planId, ctx);
+      if (planId) this.trackPreviewPlan(container, planId, ctx);
 
       previewContainer = writeContainer;
 
@@ -136,7 +137,6 @@ export class WriteCodeBlockProcessor {
         results: [],
         container: previewContainer,
         app: this.app,
-        pluginContext: this.plugin,
         settings: this.plugin.settings,
         parsed: parsed,
         openFile: createOpenFileHandler(this.app),
@@ -144,12 +144,12 @@ export class WriteCodeBlockProcessor {
           const recoverStale = planId ? async () => {
             if (!this.renderGuard.isCurrent(container, renderVersion)) return;
 
-            await this.replacePreparedPreview(container, writeContainer, planId, parsed, sourcePath, ctx,
+            await this.replacePreparedPreview(container, writeContainer, planId, parsed, ctx,
               'Nothing was written because this preview is no longer current. Review these changes and apply again.');
           } : undefined;
 
           try {
-            await this.applyPreview(currentPreviewResult!, previewContainer!, recoverStale);
+            if (currentPreviewResult && previewContainer) await this.applyPreview(currentPreviewResult, previewContainer, recoverStale);
           }
           finally {
             refreshPending = false;
@@ -197,7 +197,7 @@ export class WriteCodeBlockProcessor {
 
       addFloatingButtons(container, {
         onRefresh: async () => {
-          await this.replacePreparedPreview(container, writeContainer, undefined, parsed, sourcePath, ctx, planNotice);
+          await this.replacePreparedPreview(container, writeContainer, undefined, parsed, ctx, planNotice);
         }
       });
     }
@@ -228,16 +228,13 @@ export class WriteCodeBlockProcessor {
     ctx.addChild(lifecycle.child);
   }
 
-  private async replacePreparedPreview(
-    container: HTMLElement, oldPreview: HTMLElement, planId: string | undefined, parsed: ParsedQuery,
-    sourcePath?: string, ctx?: MarkdownPostProcessorContext, notice?: string
-  ): Promise<void> {
+  private async replacePreparedPreview(container: HTMLElement, oldPreview: HTMLElement, planId: string | undefined, parsed: ParsedQuery, ctx: MarkdownPostProcessorContext, notice?: string): Promise<void> {
     if (oldPreview.parentElement !== container) return;
     if (planId) this.plugin.api?.discardPreview(planId);
     SlickGridRenderer.cleanupContainer(container);
     container.empty();
 
-    await this.processWriteBlockInContainer(container, parsed, sourcePath, ctx, notice);
+    await this.processWriteBlockInContainer(container, parsed, ctx, notice);
   }
 
   private async applyPreview(previewResult: PreviewResult, previewContainer: HTMLElement, recoverStale?: () => Promise<void>): Promise<void> {

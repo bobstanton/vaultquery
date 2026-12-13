@@ -39,6 +39,10 @@ const SQL_FENCE_LANGUAGES = new Set(['sql', 'sqlite']);
 
 const OUTPUT_KIND_BY_FENCE = new Map<string, LlmReadOutputKind>([...READ_OUTPUT_KINDS].map(kind => [outputFenceLanguage(kind), kind]));
 
+function textOptions(options: Record<string, unknown> | undefined): Record<string, string> | undefined {
+  return options && Object.fromEntries(Object.entries(options).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
 export function extractGeneratedVaultQuery(response: string): GeneratedVaultQuery {
   const fences = scanMarkdownCodeFences(response).map(fence => ({ ...fence, language: fence.language.toLowerCase() }));
   const supported = fences.find(fence => fence.language === 'vaultquery-write' || OUTPUT_KIND_BY_FENCE.has(fence.language) || SQL_FENCE_LANGUAGES.has(fence.language));
@@ -51,7 +55,7 @@ export function extractGeneratedVaultQuery(response: string): GeneratedVaultQuer
 
   if (supported.language === 'vaultquery-write') {
     return {
-      sql: tidy(splitQuerySections(supported.source).sqlQuery),
+      sql: tidy(splitQuerySections(supported.source, supported.language).sqlQuery),
       statementKind: 'write',
       outputKind: 'table'
     };
@@ -63,12 +67,12 @@ export function extractGeneratedVaultQuery(response: string): GeneratedVaultQuer
     return plainSqlQuery(tidy(supported.source));
   }
 
-  const parsed = parseQueryBlock(supported.source, { forceOutputKind: outputKind });
+  const parsed = parseQueryBlock(supported.source, supported.language, { forceOutputKind: outputKind });
 
   return {
     sql: tidy(parsed.query),
     statementKind: isWriteOnly(parsed.query) ? 'write' : 'read',
     outputKind,
-    outputOptions: parsed.output?.options as Record<string, string> | undefined
+    outputOptions: textOptions(parsed.output?.options)
   };
 }

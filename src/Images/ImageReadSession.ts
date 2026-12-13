@@ -12,7 +12,7 @@ export class ImageReadSession {
   private buffer = new ArrayBuffer(0);
   private whole?: ArrayBuffer;
 
-  public constructor(private readonly source: ImageReadSource, private readonly cancelled: () => boolean) {}
+  public constructor(private readonly source: ImageReadSource, private readonly canceled: () => boolean) {}
 
   public async read(length: number): Promise<ArrayBuffer> {
     if (!this.opened) {
@@ -20,7 +20,7 @@ export class ImageReadSession {
       this.reader = await this.source.open?.();
     }
 
-    if (this.reader) return this.extend(length);
+    if (this.reader) return this.extend(length, this.reader);
     if (this.whole) return this.whole;
 
     const url = this.source.resourceUrl();
@@ -29,12 +29,12 @@ export class ImageReadSession {
       this.reader = responseReader(url, this.source.path, this.source.size);
 
       try {
-        return await this.extend(length);
+        return await this.extend(length, this.reader);
       }
       catch (error) {
         await this.close();
         this.buffer = new ArrayBuffer(0);
-        if (this.cancelled()) throw error;
+        if (this.canceled()) throw error;
       }
     }
 
@@ -49,18 +49,17 @@ export class ImageReadSession {
     return this.whole;
   }
 
-  private async extend(length: number): Promise<ArrayBuffer> {
+  private async extend(length: number, reader: ForwardReader): Promise<ArrayBuffer> {
     const next = new Uint8Array(length);
 
     next.set(new Uint8Array(this.buffer));
     let offset = this.buffer.byteLength;
 
     while (offset < length) {
-      if (this.cancelled()) throw new Error('Image indexing was canceled.');
+      if (this.canceled()) throw new Error('Image indexing was canceled.');
       this.readCalls++;
-      const read = await this.reader!.read(next, offset, length - offset, offset);
+      const read = await reader.read(next, offset, length - offset, offset);
 
-      if (!Number.isInteger(read) || read < 0 || read > length - offset) throw new Error('The image reader returned an invalid byte count.');
       this.bytesRead += read;
       offset += read;
       if (!read) break;
@@ -114,7 +113,7 @@ function responseReader(url: string, path: string, size: number): ForwardReader 
 
         start = response.status === 206 ? position : 0;
         end = response.status === 206 ? position + length : size;
-        const contentRange = response.headers?.get('content-range');
+        const contentRange = response.headers.get('content-range');
 
         if (response.status === 206 && contentRange) {
           const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(contentRange);
@@ -129,24 +128,8 @@ function responseReader(url: string, path: string, size: number): ForwardReader 
           end = Number(match[2]) + 1;
         }
 
-        const stream = response.body?.getReader();
-
-        if (stream) reader = forwardReader(stream, path);
-        else {
-          if (response.status !== 206 && size > MAX_WHOLE_READ_BYTES) throw new Error('This image response cannot be streamed.');
-          const bytes = new Uint8Array(await response.arrayBuffer());
-
-          reader = {
-            read: async (target, targetOffset, wanted, from) => {
-              const part = bytes.subarray(from, from + wanted);
-
-              target.set(part, targetOffset);
-
-              return part.byteLength;
-            },
-            cancel: async () => {},
-          };
-        }
+        if (!response.body) throw new Error('The image response has no body.');
+        reader = forwardReader(response.body.getReader(), path);
       }
 
       return reader.read(buffer, offset, Math.min(length, end - position), position - start);

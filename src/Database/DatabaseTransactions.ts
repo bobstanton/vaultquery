@@ -5,7 +5,7 @@ interface TransactionOperations {
   onRollbackError: (error: unknown) => void;
 }
 
-export async function runDatabaseTransaction<T>(operations: TransactionOperations, work: () => T | Promise<T>, deferFK = false): Promise<T> {
+export async function runDatabaseTransaction<T>(operations: TransactionOperations, work: () => T | Promise<T>): Promise<T> {
   const release = await operations.acquireLock();
 
   try {
@@ -14,21 +14,8 @@ export async function runDatabaseTransaction<T>(operations: TransactionOperation
 
     if (begin) await begin;
 
-    if (deferFK) {
-      const pendingEnable = operations.execute('PRAGMA defer_foreign_keys = ON');
-
-      if (pendingEnable) await pendingEnable;
-    }
-
     try {
       const result = await work();
-
-      if (deferFK) {
-        const disable = operations.execute('PRAGMA defer_foreign_keys = OFF');
-
-        if (disable) await disable;
-      }
-
       const commit = operations.execute('COMMIT');
 
       if (commit) await commit;

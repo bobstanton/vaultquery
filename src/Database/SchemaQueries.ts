@@ -1,5 +1,7 @@
 import type { TableStructure } from './DatabaseSchema';
 import { escapeSqlString } from '../utils/SqlIdentifierUtils';
+import type { QueryExecResult } from 'sql.js';
+import { readRows } from './QueryValues';
 
 /**
  * PRAGMA statements to run when initializing a database connection.
@@ -91,7 +93,15 @@ function findCommonTableName(tableNames: string[]): string | null {
   return null;
 }
 
-export function processTableStructureResults(rows: unknown[][]): TableStructure[] {
+function parseStringList(json: string): string[] {
+  const parsed: unknown = JSON.parse(json);
+
+  return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+}
+
+export function processTableStructureResults(result: QueryExecResult | undefined): TableStructure[] {
+  const rows = readRows(result, { columns: 'text', table_names: 'text' });
+
   if (rows.length === 0) {
     return [];
   }
@@ -99,19 +109,14 @@ export function processTableStructureResults(rows: unknown[][]): TableStructure[
   const structureMap = new Map<string, { columns: string[], tableNames: string[] }>();
 
   for (const row of rows) {
-    const columns = JSON.parse(row[0] as string) as string[];
-    const tableNames = JSON.parse(row[1] as string) as string[];
+    const columns = parseStringList(row.columns);
+    const tableNames = parseStringList(row.table_names);
 
     const columnSignature = columns.slice().sort().join('|');
 
-    if (!structureMap.has(columnSignature)) {
-      structureMap.set(columnSignature, {
-        columns: columns,
-        tableNames: []
-      });
-    }
+    const structure = structureMap.get(columnSignature) ?? { columns, tableNames: new Array<string>() };
 
-    const structure = structureMap.get(columnSignature)!;
+    structureMap.set(columnSignature, structure);
 
     for (const tableName of tableNames) {
       if (tableName && tableName !== 'null' && !structure.tableNames.includes(tableName)) {

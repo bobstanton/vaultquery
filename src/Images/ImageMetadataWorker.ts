@@ -1,4 +1,3 @@
-import { parseImagePrefix } from './ImageMetadataParser';
 import type { ImagePrefixProcessor, ImagePrefixResult } from './ImageMetadataParser';
 import { logger as rootLogger } from '../utils/logger';
 
@@ -7,10 +6,15 @@ const TIMEOUT_MS = 30_000;
 
 type Reply = { buffer: ArrayBuffer; result: ImagePrefixResult };
 
+function isWorkerConstructor(value: unknown): value is new () => Worker {
+  return typeof value === 'function';
+}
+
 async function createWorker(): Promise<Worker> {
   // @ts-expect-error - esbuild-plugin-inline-worker generates the default worker constructor.
-  const { default: WorkerImport } = await import('./image.worker');
-  const ImageWorker = WorkerImport as { new (): Worker };
+  const { default: ImageWorker }: { default: unknown } = await import('./image.worker');
+
+  if (!isWorkerConstructor(ImageWorker)) throw new Error('Image parser bundle is missing.');
 
   return new ImageWorker();
 }
@@ -24,18 +28,16 @@ export class ImageMetadataWorker {
   private cancelStartup?: (error: Error) => void;
   private pending = new Map<number, { resolve(reply: Reply): void; reject(error: Error): void }>();
 
-  public constructor(private readonly factory: () => Promise<Worker> = createWorker) {}
-
   public readonly process: ImagePrefixProcessor = async (buffer, extension, size) => {
     if (this.disposed) throw new Error('Image parser was disposed.');
 
-    if (!this.starting && !this.failed && (typeof Worker !== 'undefined' || this.factory !== createWorker)) {
+    if (!this.starting) {
       this.starting = this.start().catch((error: unknown) => this.fail(error instanceof Error ? error : new Error(String(error))));
     }
 
     await this.starting;
     if (this.disposed) throw new Error('Image parser was disposed.');
-    if (!this.worker) return { buffer, result: parseImagePrefix(buffer, extension, size, true) };
+    if (!this.worker) throw new Error('Image parser is unavailable.');
 
     const worker = this.worker, id = ++this.nextId;
 
@@ -57,7 +59,7 @@ export class ImageMetadataWorker {
   };
 
   private async start(): Promise<void> {
-    const worker = await this.factory();
+    const worker = await createWorker();
 
     if (this.disposed) { worker.terminate();
 
@@ -93,8 +95,9 @@ export class ImageMetadataWorker {
   }
 
   private fail(error: Error): void {
-    if (!this.failed && !this.disposed) logger.warn('Image parser worker unavailable; subsequent reads use the main thread', { error: error.message });
+    if (!this.failed && !this.disposed) logger.warn('Image parser worker unavailable', { error: error.message });
     this.failed = true;
+    this.starting = undefined;
     this.cancelStartup?.(error); this.cancelStartup = undefined;
     this.worker?.terminate(); this.worker = undefined;
 

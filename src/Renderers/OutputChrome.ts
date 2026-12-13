@@ -59,11 +59,9 @@ export function getFloatingButtonContainer(container: HTMLElement): HTMLElement 
 export function addFloatingButtons(container: HTMLElement, options: FloatingButtonsOptions): void {
   const existing = floatingControls.get(container);
 
-  const readResults = typeof options.results === 'function' ? options.results
-    : options.results?.length ? () => options.results as Record<string, unknown>[] : undefined;
-
-  const readColumns = typeof options.columns === 'function' ? options.columns
-    : options.columns ? () => options.columns as readonly string[] : undefined;
+  const { results, columns } = options;
+  const readResults = typeof results === 'function' ? results : results?.length ? () => results : undefined;
+  const readColumns = typeof columns === 'function' ? columns : columns ? () => columns : undefined;
 
   // The buttons themselves depend on nothing but which of them there are; the
   // rows, the columns and the name are read when the reader asks for them.

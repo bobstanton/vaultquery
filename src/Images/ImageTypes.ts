@@ -1,6 +1,8 @@
 import type { OtherFileMetadata } from '../OtherFiles/OtherFileTypes';
 
-export type ImageMetadataStatus = 'ready' | 'no_metadata' | 'unsupported' | 'read_error';
+export const IMAGE_METADATA_STATUSES = ['ready', 'no_metadata', 'unsupported', 'read_error'] as const;
+
+export type ImageMetadataStatus = typeof IMAGE_METADATA_STATUSES[number];
 
 export const IMAGE_FACT_FIELDS = [
   { name: 'mime_type', type: 'TEXT', description: 'Media type from the file header' },

@@ -1,5 +1,7 @@
 import type { ResolveNoteText } from '../Services/NoteText';
-import type { TabularDocument } from '../Tabular/TabularTypes';
+import type { TabularColumn, TabularDocument } from '../Tabular/TabularTypes';
+
+export type { ParameterDefinition, ParameterRange, ParameterScale, ParameterValue } from '../Parameters/ParameterDefinitionTypes';
 
 export type ProviderColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BLOB';
 
@@ -27,12 +29,12 @@ export interface ProviderTableDefinition {
 
 export type ProviderLoadMode = 'eager' | 'lazy';
 
-export interface ProviderRefreshDefinition {
+export interface ProviderRefreshDefinition<Request = Record<string, unknown>> {
   id: string;
   displayName?: string;
   loadMode?: ProviderLoadMode;
   requestedTables?: string[];
-  request: Record<string, unknown>;
+  request: Request;
 }
 
 export interface ProviderDefinitionBlockContext {
@@ -42,10 +44,10 @@ export interface ProviderDefinitionBlockContext {
   blockHash: string;
 }
 
-export interface ProviderDefinitionBlock {
+export interface ProviderDefinitionBlock<Request = Record<string, unknown>> {
   noteParameters?: boolean;
   language: string;
-  parse: (source: string, context: ProviderDefinitionBlockContext) => Promise<ProviderRefreshDefinition> | ProviderRefreshDefinition;
+  parse: (source: string, context: ProviderDefinitionBlockContext) => Promise<ProviderRefreshDefinition<Request>> | ProviderRefreshDefinition<Request>;
   completions?: ProviderDefinitionCompletionConfig;
 }
 
@@ -60,15 +62,16 @@ export interface ProviderDefinitionCompletionConfig {
   keys: ProviderDefinitionCompletionItem[];
   values?: Record<string, ProviderDefinitionCompletionItem[]>;
   multiValueKeys?: string[];
+  nestedKeys?: Record<string, ProviderDefinitionCompletionItem[]>;
 }
 
-export interface ProviderRefreshContext {
+export interface ProviderRefreshContext<Request = Record<string, unknown>> {
   providerId: string;
   definitionId: string;
   requestedTables?: string[];
-  request?: Record<string, unknown>;
+  request: Request;
   existingStatus: TableProviderStatus[];
-  existingSnapshots?: ProviderSnapshotMetadata[];
+  existingSnapshots?: ProviderExistingSnapshot[];
   signal?: AbortSignal;
 }
 
@@ -80,6 +83,10 @@ export interface ProviderSnapshotMetadata {
   expiresAt: number;
   etag?: string;
   lastModified?: string;
+}
+
+export interface ProviderExistingSnapshot extends ProviderSnapshotMetadata {
+  columns?: readonly TabularColumn[];
 }
 
 export interface ProviderTableSnapshot extends ProviderSnapshotMetadata {
@@ -108,14 +115,14 @@ export interface ProviderTablesChangedEvent {
   tables: string[];
 }
 
-export interface VaultQueryTableProvider {
+export interface VaultQueryTableProvider<Request = Record<string, unknown>> {
   id: string;
   displayName: string;
   loadMode?: ProviderLoadMode;
   tables: ProviderTableDefinition[];
-  definitionTables?: { format: 'csv' | 'json'; readOnly: true };
-  definitionBlock: ProviderDefinitionBlock;
-  refresh: (context: ProviderRefreshContext) => Promise<ProviderRefreshResult>;
+  definitionTables?: { format: 'csv' | 'json' };
+  definitionBlock: ProviderDefinitionBlock<Request>;
+  refresh(context: ProviderRefreshContext<Request>): Promise<ProviderRefreshResult>;
   whenIdle?: () => Promise<void>;
 }
 

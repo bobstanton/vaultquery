@@ -16,10 +16,8 @@ export class OtherFileIndexingService extends SnapshotIndexingService<FileStore,
   private extensions = new Set<string>();
 
   public constructor(vault: SnapshotVault, private readonly settings: OtherFileContentSettings,
-    database: () => FileStore | undefined, publish: (publication: OtherFilePublication) => Promise<void>,
-    progress: (current: number, total: number, path: string) => void = () => {},
-    external?: ExternalFileMembership) {
-    super(vault, { database, publish, progress, external, batchGrowth: 1, readConcurrency: 1 });
+    database: () => FileStore | undefined, publish: (publication: OtherFilePublication) => Promise<void>, external: ExternalFileMembership) {
+    super(vault, { database, publish, external, batchGrowth: 1, readConcurrency: 1 });
     this.updateSelection();
   }
 
@@ -29,7 +27,7 @@ export class OtherFileIndexingService extends SnapshotIndexingService<FileStore,
 
   public selected(path: string): boolean {
     if (!this.extensions.has(pathExtension(path).toLowerCase())) return false;
-    if (this.external?.selects(path)) return true;
+    if (this.external.selects(path)) return true;
 
     return isIndexablePath(path) && !this.exclusions.matches(path, this.settings.excludePatterns);
   }
@@ -54,13 +52,13 @@ export class OtherFileIndexingService extends SnapshotIndexingService<FileStore,
     return state;
   }
 
-  protected async read(file: IndexableFile, _metadata: OtherFileMetadata, cancelled: () => boolean): Promise<SnapshotRead<IndexedOtherFile> | undefined> {
+  protected async read(file: IndexableFile, _metadata: OtherFileMetadata, canceled: () => boolean): Promise<SnapshotRead<IndexedOtherFile> | undefined> {
     const path = file.path;
     const limit = this.limit;
     let row: IndexedOtherFile | undefined;
     let generation: number | undefined;
 
-    for (let attempt = 0; attempt < 3 && !cancelled(); attempt++) {
+    for (let attempt = 0; attempt < 3 && !canceled(); attempt++) {
       const current = this.vault.getFile(path);
 
       if (!current) break;
@@ -78,7 +76,7 @@ export class OtherFileIndexingService extends SnapshotIndexingService<FileStore,
 
         const buffer = await this.vault.read(current);
 
-        if (cancelled()) { row = undefined; break; }
+        if (canceled()) { row = undefined; break; }
         const after = this.vault.getFile(path);
 
         if (!after || generation !== this.dirty.get(path) || this.metadata(after).revision !== metadata.revision) {

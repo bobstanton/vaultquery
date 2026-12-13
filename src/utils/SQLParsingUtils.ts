@@ -3,6 +3,7 @@ export type { SqlLexToken } from 'placeholder-resolver/sql';
 import { scanMarkdownCodeFences } from './MarkdownFenceUtils';
 import { TRIGGER_FUNCTION_NAMES } from '../Constants/TriggerFunctionNames';
 import { quoteIdentifier, sqliteIdentifierKey } from './SqlIdentifierUtils';
+import { isOneOf } from '../Database/QueryValues';
 
 interface SqlDdlHeader {
   operation: string;
@@ -75,16 +76,10 @@ export function stripSqlComments(sql: string): string {
   return parts.join('').trim();
 }
 
-export function containsSqlKeywords(sql: string, keywords: string[]): boolean {
-  const words = new Set(keywords.map(keyword => keyword.toUpperCase()));
-
-  return tokenizeSqlStatement(sql).some(token => token.kind === 'word' && words.has(token.value));
-}
-
 const QUERY_STATEMENT_KEYWORDS: ReadonlySet<string> = new Set(['SELECT', 'VALUES', 'EXPLAIN', 'INSERT', 'UPDATE', 'DELETE']);
 const SCHEMA_STATEMENT_KEYWORDS: ReadonlySet<string> = new Set([...QUERY_STATEMENT_KEYWORDS, 'CREATE', 'DROP', 'ALTER']);
 
-export function disallowedSqlStatement(sql: string, allowSchemaChanges = false): string | null {
+export function disallowedSqlStatement(sql: string, allowSchemaChanges: boolean): string | null {
   const allowed = allowSchemaChanges ? SCHEMA_STATEMENT_KEYWORDS : QUERY_STATEMENT_KEYWORDS;
 
   for (const statement of splitSqlStatements(sql)) {
@@ -238,13 +233,9 @@ export function extractAllCodeBlocks(content: string): ExtractedCodeBlocks {
   return result;
 }
 
-export function validateSQLObjectStart(sql: string, type: 'VIEW' | 'TRIGGER'): boolean {
-  const header = readSqlDdlHeader(sql);
+const DML_OPERATIONS = ["insert", "update", "delete"] as const;
 
-  return header?.operation === 'CREATE' && header.kind === type;
-}
-
-export type DmlOperation = "insert" | "update" | "delete";
+export type DmlOperation = typeof DML_OPERATIONS[number];
 export type SqlOperation = DmlOperation | "select";
 
 export function stripTrailingSemicolon(sql: string): string {
@@ -276,11 +267,11 @@ export function tokenizeSqlStatement(sql: string, includeComments = false): read
 
     if (bytes <= TOKEN_CACHE_BYTES) {
       while (tokenCache.size >= 128 || tokenCacheBytes + bytes > TOKEN_CACHE_BYTES) {
-        const oldest = tokenCache.keys().next().value;
+        const oldest = tokenCache.entries().next();
 
-        if (oldest === undefined) break;
-        tokenCacheBytes -= tokenCache.get(oldest)!.bytes;
-        tokenCache.delete(oldest);
+        if (oldest.done) break;
+        tokenCacheBytes -= oldest.value[1].bytes;
+        tokenCache.delete(oldest.value[0]);
       }
 
       tokenCache.set(sql, cached);
@@ -342,19 +333,24 @@ function findMainStatementToken(tokens: readonly SqlLexToken[]): number {
   return -1;
 }
 
-export function detectSqlOperation(sql: string): SqlOperation | null {
-  const tokens = tokenizeSqlStatement(sql);
-  const operationToken = tokens[findMainStatementToken(tokens)];
+function dmlOperationAt(tokens: readonly SqlLexToken[], index: number): DmlOperation | null {
+  const token = tokens[index];
 
-  if (operationToken?.kind !== 'word') return null;
+  if (token?.kind !== 'word') return null;
 
-  switch (operationToken.value) {
-    case 'SELECT': return 'select';
-    case 'INSERT': return 'insert';
+  switch (token.value) {
+    case 'INSERT': case 'REPLACE': return 'insert';
     case 'UPDATE': return 'update';
     case 'DELETE': return 'delete';
     default: return null;
   }
+}
+
+export function detectSqlOperation(sql: string): SqlOperation | null {
+  const tokens = tokenizeSqlStatement(sql);
+  const main = findMainStatementToken(tokens);
+
+  return dmlOperationAt(tokens, main) ?? (tokenIsWord(tokens[main], 'SELECT') ? 'select' : null);
 }
 
 const ACTION_FUNCTIONS = new Set<string>([...TRIGGER_FUNCTION_NAMES, '_vq_sync']);
@@ -376,7 +372,12 @@ export function isSelectOnly(sql: string): boolean {
   if (cached !== undefined) return cached;
   const result = classifySelectOnly(sql);
 
-  if (selectOnlyCache.size >= 200) selectOnlyCache.delete(selectOnlyCache.keys().next().value!);
+  if (selectOnlyCache.size >= 200) {
+    const oldest = selectOnlyCache.keys().next();
+
+    if (!oldest.done) selectOnlyCache.delete(oldest.value);
+  }
+
   selectOnlyCache.set(sql, result);
 
   return result;
@@ -401,10 +402,25 @@ function classifySelectOnly(sql: string): boolean {
   return !hasSqlActionFunctions(statement);
 }
 
+export interface SqlBatchClassification {
+  readonly writes: boolean;
+  readonly selects: boolean;
+  readonly actions: boolean;
+  readonly fileActions: boolean;
+}
+
+export function classifySqlBatch(sql: string): SqlBatchClassification {
+  const statements = splitSqlStatements(sql).filter(statement => parseSQLObjectName(statement, 'VIEW') === null && parseSQLObjectName(statement, 'TRIGGER') === null);
+  const operations = statements.map(detectSqlOperation);
+  const writes = operations.some(operation => operation !== null && operation !== 'select');
+
+  return { writes, selects: operations.includes('select'), actions: statements.some(hasSqlActionFunctions), fileActions: writes || statements.some(hasSqlFileActionFunctions) };
+}
+
 export function isWriteOnly(sql: string): boolean {
   const statements = splitSqlStatements(sql);
 
-  return statements.length > 0 && statements.every(statement => detectDmlOperationInSql(statement) !== null);
+  return statements.length > 0 && statements.every(statement => detectDmlOperation(statement) !== null);
 }
 
 function stripSqlClause(sql: string, keyword: string): string {
@@ -517,9 +533,21 @@ export function sqlIdentifierAtCursor(sql: string): { start: number; query: stri
   return last.kind === 'identifier' ? { start, query } : null;
 }
 
+export interface SqlRelationReferences {
+  readonly names: Set<string>;
+  readonly dynamic: boolean;
+}
+
 export function extractSqlReferencedTables(sql: string): Set<string> {
+  return extractSqlRelationReferences(sql).names;
+}
+
+const FROM_CLAUSE_END_WORDS = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'WINDOW', 'UNION', 'EXCEPT', 'INTERSECT', 'RETURNING']);
+
+export function extractSqlRelationReferences(sql: string): SqlRelationReferences {
   const tokens = tokenizeSqlStatement(sql);
   const references = new Set<string>();
+  let dynamic = false;
   const fold = (name: string): string => name.replace(/[A-Z]/g, char => char.toLowerCase());
 
   const scan = (start: number, end: number, inherited: Set<string>, fromGroup = false): void => {
@@ -578,6 +606,7 @@ export function extractSqlReferencedTables(sql: string): Set<string> {
       }
 
       if (expectRelation) {
+        if (token.kind === 'placeholder') dynamic = true;
         const relation = readQualifiedSqlIdentifier(sql, tokens, index);
 
         if (relation && tokens[relation.next]?.value !== '(' && !ctes.has(fold(relation.name))) {
@@ -590,7 +619,7 @@ export function extractSqlReferencedTables(sql: string): Set<string> {
 
       if (token.kind === 'word') {
         if (token.value === 'FROM' || token.value === 'JOIN') { inFrom = true; expectRelation = true; }
-        else if (['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'WINDOW', 'UNION', 'EXCEPT', 'INTERSECT', 'RETURNING'].includes(token.value)) inFrom = false;
+        else if (FROM_CLAUSE_END_WORDS.has(token.value)) inFrom = false;
       }
       else if (token.value === ',' && inFrom) expectRelation = true;
       else if (token.value === ';') { inFrom = false; expectRelation = false; ctes.clear(); }
@@ -599,33 +628,13 @@ export function extractSqlReferencedTables(sql: string): Set<string> {
 
   scan(0, tokens.length, new Set());
 
-  return references;
+  return { names: references, dynamic };
 }
 
 export function extractSqlMutationTarget(sql: string): string | null {
-  const tokens = tokenizeSqlStatement(sql);
-  const first = tokens[findMainStatementToken(tokens)];
+  const header = readSqlDdlHeader(sql);
 
-  if (first?.kind !== 'word') return null;
-  if (['INSERT', 'UPDATE', 'DELETE'].includes(first.value)) return extractDmlTargetTable(sql);
-  if (!['CREATE', 'DROP', 'ALTER', 'REPLACE'].includes(first.value)) return null;
-  let cursor = tokens.indexOf(first) + 1;
-
-  if (first.value === 'REPLACE') {
-    if (tokenIsWord(tokens[cursor], 'INTO')) cursor++;
-  }
-  else {
-    if (tokenIsWord(tokens[cursor], 'TEMP') || tokenIsWord(tokens[cursor], 'TEMPORARY')) cursor++;
-    if (!tokenIsWord(tokens[cursor++], 'TABLE')) return null;
-
-    if (tokenIsWord(tokens[cursor], 'IF')) {
-      cursor++;
-      if (tokenIsWord(tokens[cursor], 'NOT')) cursor++;
-      if (tokenIsWord(tokens[cursor], 'EXISTS')) cursor++;
-    }
-  }
-
-  return readQualifiedSqlIdentifier(sql, tokens, cursor)?.name ?? null;
+  return header ? header.kind === 'TABLE' ? header.name : null : extractDmlTargetTable(sql);
 }
 
 export function extractSqlDdlObject(sql: string): { kind: string; name: string; relation?: string } | null {
@@ -655,7 +664,7 @@ export function csvInsertColumns(sql: string): string[] | null {
   const tokens = tokenizeSqlStatement(sql);
   const first = findMainStatementToken(tokens);
 
-  if (!tokenIsWord(tokens[first], 'INSERT')) return [];
+  if (dmlOperationAt(tokens, first) !== 'insert') return [];
   const relation = readQualifiedSqlIdentifier(sql, tokens, dmlTargetStart(tokens, first));
 
   if (!relation) return null;
@@ -689,7 +698,7 @@ export function otherFileWriteStatements(sql: string): Array<{ sql: string; op: 
     const op = tokens[first]?.value.toLowerCase();
     const relation = readQualifiedSqlIdentifier(statement, tokens, dmlTargetStart(tokens, first));
 
-    if (!['insert', 'update', 'delete'].includes(op) || relation?.name.toLowerCase() !== 'other_files'
+    if (!isOneOf(DML_OPERATIONS, op) || relation?.name.toLowerCase() !== 'other_files'
       || relation.schema && relation.schema.toLowerCase() !== 'main') {
       throw new Error('A file write batch must contain only INSERT, UPDATE, or DELETE targeting main.other_files.');
     }
@@ -730,7 +739,7 @@ export function otherFileWriteStatements(sql: string): Array<{ sql: string; op: 
       }
     }
 
-    return { sql: statement, op: op as DmlOperation };
+    return { sql: statement, op };
   });
 }
 
@@ -742,47 +751,42 @@ export function extractSqlAliasMap(sqlSource: string): Map<string, string> {
     'ON', 'USING', 'GROUP', 'ORDER', 'HAVING', 'LIMIT', 'OFFSET', 'UNION', 'EXCEPT', 'INTERSECT',
     'RETURNING', 'SET', 'VALUES', 'SELECT', 'WINDOW', 'INDEXED', 'NOT', 'DO']);
 
+  const inFrom = [false];
+
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
+    const depth = inFrom.length - 1;
 
-    if (token.kind !== 'word' || !['FROM', 'JOIN', 'UPDATE', 'INTO'].includes(token.value)) continue;
+    if (token.value === '(') inFrom.push(false);
+    else if (token.value === ')' && depth > 0) inFrom.pop();
+    else if (token.value === ';') inFrom[depth] = false;
+    else if (token.kind === 'word' && FROM_CLAUSE_END_WORDS.has(token.value)) inFrom[depth] = false;
+    else if (tokenIsWord(token, 'FROM') || tokenIsWord(token, 'JOIN')) inFrom[depth] = true;
+
+    const opensRelation = token.kind === 'word' ? ['FROM', 'JOIN', 'UPDATE', 'INTO'].includes(token.value) : token.value === ',' && inFrom[depth];
+
+    if (!opensRelation) continue;
     const start = token.value === 'UPDATE' ? dmlTargetStart(tokens, index) : index + 1;
     const relation = readQualifiedSqlIdentifier(sqlSource, tokens, start);
 
     if (!relation) continue;
-    aliases.set(relation.name.toLowerCase(), relation.name);
+    aliases.set(sqliteIdentifierKey(relation.name), relation.name);
     const aliasIndex = tokenIsWord(tokens[relation.next], 'AS') ? relation.next + 1 : relation.next;
     const aliasToken = tokens[aliasIndex];
 
     if (aliasToken?.kind === 'word' && clauses.has(aliasToken.value)) continue;
     const alias = readSqlIdentifier(sqlSource, aliasToken);
 
-    if (alias !== null) aliases.set(alias.toLowerCase(), relation.name);
+    if (alias !== null) aliases.set(sqliteIdentifierKey(alias), relation.name);
   }
 
   return aliases;
 }
 
-export function stripLeadingCte(sql: string, dmlWords: string[] = ["INSERT", "UPDATE", "DELETE"]): string {
-  const trimmed = stripSqlComments(sql).trim();
-  const tokens = tokenizeSqlStatement(trimmed);
-
-  if (!tokenIsWord(tokens[0], 'WITH')) return trimmed;
-  const operationToken = tokens[findMainStatementToken(tokens)];
-
-  return operationToken?.kind === 'word' && dmlWords.includes(operationToken.value)
-    ? trimmed.slice(operationToken.start)
-    : trimmed;
-}
-
 export function detectDmlOperation(sql: string): DmlOperation | null {
-  return detectDmlOperationInSql(sql);
-}
+  const tokens = tokenizeSqlStatement(sql);
 
-export function detectDmlOperationInSql(sql: string): DmlOperation | null {
-  const operation = detectSqlOperation(sql);
-
-  return operation === 'insert' || operation === 'update' || operation === 'delete' ? operation : null;
+  return dmlOperationAt(tokens, findMainStatementToken(tokens));
 }
 
 export function extractDmlTargetTable(sql: string): string | null {
@@ -793,12 +797,12 @@ export function extractDmlTargetTable(sql: string): string | null {
 }
 
 function dmlTargetStart(tokens: readonly SqlLexToken[], operation: number): number {
-  const token = tokens[operation];
+  const kind = dmlOperationAt(tokens, operation);
 
-  if (token?.kind !== 'word' || !['INSERT', 'UPDATE', 'DELETE'].includes(token.value)) return -1;
+  if (!kind) return -1;
   let index = operation + 1;
 
-  if (token.value === 'DELETE') return tokenIsWord(tokens[index], 'FROM') ? index + 1 : -1;
+  if (kind === 'delete') return tokenIsWord(tokens[index], 'FROM') ? index + 1 : -1;
 
   if (tokenIsWord(tokens[index], 'OR')) {
     const conflict = tokens[index + 1];
@@ -807,7 +811,7 @@ function dmlTargetStart(tokens: readonly SqlLexToken[], operation: number): numb
     index += 2;
   }
 
-  if (token.value === 'INSERT' && tokenIsWord(tokens[index], 'INTO')) index++;
+  if (kind === 'insert' && tokenIsWord(tokens[index], 'INTO')) index++;
 
   return index;
 }
@@ -849,25 +853,4 @@ export function extractDmlTargetSchema(sql: string): string | undefined {
   const tokens = tokenizeSqlStatement(sql);
 
   return readQualifiedSqlIdentifier(sql, tokens, dmlTargetStart(tokens, findMainStatementToken(tokens)))?.schema;
-}
-
-export function validateFunctionSyntax(source: string): { valid: boolean; error?: string } {
-  const trimmed = source.trim();
-
-  if (!trimmed.startsWith('function')) {
-    return { valid: false, error: 'Function must start with "function" keyword' };
-  }
-
-  let braceCount = 0;
-
-  for (const char of trimmed) {
-    if (char === '{') braceCount++;
-    if (char === '}') braceCount--;
-  }
-
-  if (braceCount !== 0) {
-    return { valid: false, error: 'Mismatched braces in function definition' };
-  }
-
-  return { valid: true };
 }

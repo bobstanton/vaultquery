@@ -22,9 +22,10 @@ export const DEFAULT_LLM_SETTINGS: LlmSettings = {
   allowWriteOperations: false
 };
 
-export type LlmReadOutputKind = 'table' | 'markdown' | 'chart' | 'calendar';
+export const READ_OUTPUT_KINDS = ['table', 'markdown', 'chart', 'calendar'] as const;
+export const STATEMENT_KINDS = ['read', 'write'] as const;
 
-export const READ_OUTPUT_KINDS: ReadonlySet<LlmReadOutputKind> = new Set<LlmReadOutputKind>(['table', 'markdown', 'chart', 'calendar']);
+export type LlmReadOutputKind = typeof READ_OUTPUT_KINDS[number];
 
 export function outputFenceLanguage(kind: LlmReadOutputKind): string {
   return kind === 'table' ? 'vaultquery' : `vaultquery-${kind}`;
@@ -32,7 +33,7 @@ export function outputFenceLanguage(kind: LlmReadOutputKind): string {
 
 export interface GeneratedVaultQuery {
   sql: string;
-  statementKind: 'read' | 'write';
+  statementKind: typeof STATEMENT_KINDS[number];
   outputKind: LlmReadOutputKind;
   outputOptions?: Record<string, string>;
 }

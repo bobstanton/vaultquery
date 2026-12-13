@@ -1,76 +1,37 @@
-import { logger as rootLogger } from './logger';
-import { parseBooleanOption } from './ConfigParsingUtils';
-
 import type { FrontmatterValue } from '../EditPlanner';
 
-const logger = rootLogger.scope('FrontmatterValueParser');
-
-function isFrontmatterValue(value: unknown): value is FrontmatterValue {
-  if (
-    value === null ||
-    value === undefined ||
-    typeof value === 'string' ||
-    typeof value === 'number' ||
-    typeof value === 'boolean' ||
-    value instanceof Date
-  ) {
-    return true;
-  }
-
-  if (Array.isArray(value)) {
-    return value.every(isFrontmatterValue);
-  }
-
-  if (typeof value !== 'object') {
-    return false;
-  }
-
-  return Object.values(value as Record<string, unknown>).every(isFrontmatterValue);
+export function frontmatterValueType(value: unknown): string {
+  return value == null ? 'null' : typeof value;
 }
 
-function isFrontmatterValueArray(value: unknown): value is FrontmatterValue[] {
-  return Array.isArray(value) && value.every(isFrontmatterValue);
-}
+function parseJsonList(value: string): FrontmatterValue[] | null {
+  if (!value.trimStart().startsWith('[')) return null;
 
-export function parseFrontmatterValue(value: string | null, type: string | null): FrontmatterValue {
-  if (value === null) {
+  try {
+    const parsed: unknown = JSON.parse(value);
+
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
     return null;
   }
+}
 
-  switch (type?.toLowerCase()) {
-    case 'number': {
-      const num = Number(value);
+const TYPE_NAMES: Record<string, string> = { array: 'list', tags: 'list', aliases: 'list', date: 'string', datetime: 'string' };
 
-      return isNaN(num) ? value : num;
-    }
+export function convertWrittenValue(value: string, valueType: string | null): FrontmatterValue {
+  const lowered = valueType?.toLowerCase() ?? null;
+  const currentType = lowered === null ? null : TYPE_NAMES[lowered] ?? lowered;
+  const list = parseJsonList(value);
 
-    case 'boolean':
-      return parseBooleanOption(value) ?? value;
+  if (currentType === 'list') return list ?? value.split(',').map(part => part.trim()).filter(part => part.length > 0);
+  if (currentType === 'string') return value;
+  if (currentType !== 'boolean' && Number.isFinite(Number(value)) && String(Number(value)) === value) return Number(value);
+  if (currentType !== 'number' && (value === 'true' || value === 'false')) return value === 'true';
+  if (currentType === 'number' || currentType === 'boolean') return value;
 
-    case 'date':
-    case 'datetime':
-      return value;
+  return list ?? value;
+}
 
-    case 'list':
-    case 'array':
-    case 'aliases':
-    case 'tags':
-      try {
-        const parsed: unknown = JSON.parse(value);
-
-        if (isFrontmatterValueArray(parsed)) return parsed;
-      }
-      catch (e) {
-        logger.warn('Failed to parse array property value', value, e);
-
-        if (value.includes(',')) {
-          return value.split(',').map(s => s.trim());
-        }
-      }
-
-      return value;
-
-    default:
-      return value;
-  }
+export function toFrontmatterValue(value: string, valueType: string | null, current: unknown): FrontmatterValue {
+  return convertWrittenValue(value, valueType ?? (Array.isArray(current) ? 'list' : frontmatterValueType(current)));
 }

@@ -1,9 +1,9 @@
 import { withSavepoint, readRows } from '../Database/SqlScopes';
 import type { Database, SqlValue } from 'sql.js';
-import { loadTabularTable, nullableColumn, tabularTableSql } from '../Tabular/TabularTableLoader';
+import { loadTabularTable, nullableColumn } from '../Tabular/TabularTableLoader';
 import { ensureRegistry } from '../Tabular/TabularTableOwnership';
-import { validateCsvHeaders } from '../Tabular/CsvCodec';
-import { columnNames, DataFileError } from '../Tabular/TabularTypes';
+import { DataFileError, isTabularColumn, isTabularFormat } from '../Tabular/TabularTypes';
+import { isRecord } from '../utils/TypeGuards';
 import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import type { ProviderColumnType, ProviderTableSnapshot, ProviderSnapshotMetadata, ProviderTableDefinition } from './TableProviderTypes';
 import type { TabularColumn, TabularFormat } from '../Tabular/TabularTypes';
@@ -34,6 +34,21 @@ export interface StoredProviderSnapshot extends ProviderSnapshotOwner, ProviderS
   sourceBytes: number;
   rowCount: number;
   format: TabularFormat;
+}
+
+const optional = (value: unknown, type: 'string' | 'number'): boolean => value === undefined || typeof value === type;
+
+function isStoredProviderSnapshot(value: unknown): value is StoredProviderSnapshot {
+  return isRecord(value) && ['table', 'providerId', 'definitionId', 'sourcePath', 'fingerprint', 'revision'].every(key => typeof value[key] === 'string')
+    && ['asOf', 'expiresAt', 'sourceBytes', 'rowCount'].every(key => typeof value[key] === 'number')
+    && optional(value.validatedAt, 'number') && optional(value.etag, 'string') && optional(value.lastModified, 'string')
+    && Array.isArray(value.columns) && value.columns.every(isTabularColumn) && isTabularFormat(value.format);
+}
+
+export function parseStoredSnapshot(text: string): StoredProviderSnapshot | undefined {
+  const parsed: unknown = JSON.parse(text);
+
+  return isStoredProviderSnapshot(parsed) ? parsed : undefined;
 }
 
 export interface ProviderSnapshotRelocation {
@@ -67,28 +82,8 @@ export class ProviderSnapshotOperations {
     if (ensureRegistry(this.database, PROVIDER_SNAPSHOT_REGISTRY, PROVIDER_SNAPSHOT_REGISTRY_SQL)) this.invalidate();
   }
 
-  private decode(row: SqlValue[]): StoredProviderSnapshot {
-    const record = JSON.parse(String(row[5])) as StoredProviderSnapshot;
-
-    const ownerMatches = record.table === row[0] && record.providerId === row[1] && record.definitionId === row[2]
-      && record.sourcePath === row[3] && record.fingerprint === row[4];
-
-    if (!ownerMatches) throw new Error('Provider snapshot metadata does not match its registry owner.');
-    validateSnapshotTableName(record.table);
-    validateCsvHeaders(columnNames(record.columns), record.table);
-    const validSize = Number.isSafeInteger(record.sourceBytes) && record.sourceBytes >= 0;
-    const validCount = Number.isSafeInteger(record.rowCount) && record.rowCount >= 0;
-
-    if (!record.revision || !validSize || !validCount || !Number.isFinite(record.asOf) || !Number.isFinite(record.expiresAt)) {
-      throw new Error('Provider snapshot metadata is invalid.');
-    }
-
-    return record;
-  }
-
   private selectRecords(where = '', params: SqlValue[] = []): StoredProviderSnapshot[] {
-    return readRows(this.database, `SELECT table_name, provider_id, definition_id, source_path, fingerprint, metadata_json
-      FROM main._vq_provider_snapshots ${where}`, params).map(row => this.decode(row));
+    return readRows(this.database, `SELECT metadata_json FROM main._vq_provider_snapshots ${where}`, params).flatMap(row => parseStoredSnapshot(String(row[0])) ?? []);
   }
 
   public list(): StoredProviderSnapshot[] { return this.selectRecords(); }
@@ -110,24 +105,6 @@ export class ProviderSnapshotOperations {
     const relations = readRows(this.database, 'SELECT type FROM sqlite_schema WHERE name = ? COLLATE NOCASE', [owner.table]);
 
     if (relations.length && (!existing || relations[0][0] !== 'table')) throw new DataFileError(owner.table, 'ownership', 'This table name is already owned by another database object.');
-    if (existing) this.validateStored(existing);
-  }
-
-  public validateStored(record: StoredProviderSnapshot): void {
-    const sql = readRows(this.database, "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ? COLLATE BINARY", [record.table])[0]?.[0];
-    const expected = tabularTableSql({ path: record.table, columns: record.columns, format: record.format }).replace('CREATE TABLE main.', 'CREATE TABLE ');
-
-    if (sql !== expected) throw new DataFileError(record.table, 'ownership', 'The stored provider table schema does not match its snapshot.');
-    const actualGuards = readRows(this.database, "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?", [record.table]).map(row => String(row[0]));
-    const expectedGuards = providerSnapshotGuards(record.table);
-
-    if (actualGuards.length !== expectedGuards.length || expectedGuards.some(guard => !actualGuards.includes(guard))) {
-      throw new DataFileError(record.table, 'ownership', 'The stored provider table write guards are missing or changed.');
-    }
-
-    const count = Number(readRows(this.database, `SELECT count(*) FROM main.${quoteIdentifier(record.table)}`)[0][0]);
-
-    if (count !== record.rowCount) throw new DataFileError(record.table, 'ownership', 'The stored provider row count does not match its snapshot.');
   }
 
   public replace(owner: ProviderSnapshotOwner, snapshot: ProviderTableSnapshot): StoredProviderSnapshot {
@@ -160,7 +137,6 @@ export class ProviderSnapshotOperations {
       throw new Error('An unchanged provider result requires a matching validated snapshot.');
     }
 
-    this.validateStored(existing);
     const record = { ...existing, asOf: existing.asOf, validatedAt: metadata.validatedAt ?? Date.now(), expiresAt: metadata.expiresAt, etag: metadata.etag, lastModified: metadata.lastModified };
 
     this.transaction(() => this.writeMetadata(record));
@@ -179,7 +155,6 @@ export class ProviderSnapshotOperations {
       throw new DataFileError(previous.table, 'ownership', 'The snapshot no longer belongs to the moved definition.');
     }
 
-    this.validateStored(existing);
     const record = { ...existing, sourcePath: current.sourcePath };
 
     this.transaction(() => this.writeMetadata(record));
@@ -197,7 +172,6 @@ export class ProviderSnapshotOperations {
 
     if (!existing) return false;
     if (!sameSnapshotOwner(existing, owner)) throw new DataFileError(owner.table, 'ownership', 'Cannot remove a snapshot owned by another definition.');
-    this.validateStored(existing);
 
     this.transaction(() => {
       this.database.run(`DROP TABLE main.${quoteIdentifier(existing.table)}`);

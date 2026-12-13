@@ -1,11 +1,16 @@
+import { parseYaml } from 'obsidian';
 import type { ParsedQuery } from '../types';
-import { stripTrailingSemicolon } from './SQLParsingUtils';
+import { stripTrailingSemicolon, tokenizeSqlStatement } from './SQLParsingUtils';
 import { parseKeyValueLines } from './ConfigParsingUtils';
+import { QUERY_BLOCK_LAYOUTS } from '../Constants/EditorConstants';
+import type { QuerySectionName } from '../Constants/EditorConstants';
+import { isRecord } from './TypeGuards';
 
 interface ParsedQuerySections {
   sqlQuery: string;
   templateConfigText: string | null;
   configSection: string | null;
+  parametersSection: string | null;
 }
 
 export interface ParseQueryBlockOptions {
@@ -14,55 +19,82 @@ export interface ParseQueryBlockOptions {
 
 export type { ParsedQuery };
 
-interface SectionMarker {
-  lineIndex: number;
-  sameLineText: string;
+export interface QuerySection {
+  name: QuerySectionName | 'body';
+  start: number;
+  end: number;
+  markerTo: number;
 }
 
-function findSectionMarker(lines: string[], sectionName: 'template' | 'config'): SectionMarker | null {
-  const marker = `${sectionName}:`;
-
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const line = lines[lineIndex];
-
-    if (line.toLowerCase().startsWith(marker)) {
-      return { lineIndex, sameLineText: line.slice(marker.length) };
-    }
-
-    if (line.trim().toLowerCase() === marker) {
-      return { lineIndex, sameLineText: '' };
-    }
-  }
-
-  return null;
+export function querySectionNames(language: string): readonly QuerySectionName[] {
+  return QUERY_BLOCK_LAYOUTS[language]?.sections ?? [];
 }
 
-export function splitQuerySections(source: string): ParsedQuerySections {
-  const lines = source.trim().split('\n');
-  const templateMarker = findSectionMarker(lines, 'template');
-  const configMarker = findSectionMarker(lines, 'config');
+function sectionMarkerEnd(line: string, name: QuerySectionName): number {
+  const marker = `${name.toLowerCase()}:`;
 
-  if (templateMarker && configMarker) {
-    throw new Error('Use either template: or config:, not both in the same query block.');
+  if (line.toLowerCase().startsWith(marker)) return marker.length;
+
+  return line.trim().toLowerCase() === marker ? line.length - line.trimStart().length + marker.length : -1;
+}
+
+function linesInsideSqlTokens(lines: readonly string[]): Set<number> {
+  const inside = new Set<number>();
+  const starts: number[] = [];
+  let offset = 0;
+  let lineIndex = 0;
+
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
   }
 
-  const marker = templateMarker ?? configMarker;
-
-  if (!marker) {
-    return {
-      sqlQuery: lines.join('\n'),
-      templateConfigText: null,
-      configSection: null
-    };
+  for (const token of tokenizeSqlStatement(lines.join('\n'), true)) {
+    while (lineIndex < starts.length && starts[lineIndex] <= token.start) lineIndex++;
+    for (let index = lineIndex; index < starts.length && starts[index] < token.end; index++) inside.add(index);
   }
 
-  const sqlQuery = stripTrailingSemicolon(lines.slice(0, marker.lineIndex).join('\n').trim()).trim();
-  const sectionText = [marker.sameLineText, ...lines.slice(marker.lineIndex + 1)].join('\n').trim();
+  return inside;
+}
+
+export function findQuerySections(lines: readonly string[], language: string): QuerySection[] {
+  const names = querySectionNames(language);
+  const sections: QuerySection[] = [{ name: 'body', start: 0, end: lines.length, markerTo: 0 }];
+  const insideBody = names.length && QUERY_BLOCK_LAYOUTS[language]?.sqlBody ? linesInsideSqlTokens(lines) : new Set<number>();
+
+  lines.forEach((line, index) => {
+    if (sections.length === 1 && insideBody.has(index)) return;
+
+    for (const name of names) {
+      const markerTo = sectionMarkerEnd(line, name);
+
+      if (markerTo < 0 || sections.some(section => section.name === name)) continue;
+      sections[sections.length - 1].end = index;
+      sections.push({ name, start: index, end: lines.length, markerTo });
+
+      return;
+    }
+  });
+
+  return sections;
+}
+
+export function splitQuerySections(source: string, language: string): ParsedQuerySections {
+  const lines = source.split('\n');
+  const sections = findQuerySections(lines, language);
+  const section = (name: QuerySectionName): QuerySection | undefined => sections.find(candidate => candidate.name === name);
+  const body = (found: QuerySection): string => [lines[found.start].slice(found.markerTo), ...lines.slice(found.start + 1, found.end)].join('\n');
+  const template = section('template');
+  const config = section('config');
+  const parameters = section('queryParameters');
+
+  if (template && config) throw new Error('Use either template: or config:, not both in the same query block.');
 
   return {
-    sqlQuery,
-    templateConfigText: templateMarker ? sectionText : null,
-    configSection: templateMarker ? null : sectionText
+    sqlQuery: stripTrailingSemicolon(lines.slice(0, sections[0].end).join('\n').trim()).trim(),
+    templateConfigText: template ? body(template).trim() : null,
+    configSection: config ? body(config).trim() : null,
+    parametersSection: parameters ? `queryParameters:${body(parameters)}` : null,
   };
 }
 
@@ -72,12 +104,18 @@ function parseConfigSection(configText: string): Record<string, string> {
   return rest;
 }
 
-export function parseQueryBlock(source: string, options: ParseQueryBlockOptions = {}): ParsedQuery {
-  const sections = splitQuerySections(source);
+export function parseQueryBlock(source: string, language: string, options: ParseQueryBlockOptions = {}): ParsedQuery {
+  const sections = splitQuerySections(source, language);
 
   const result: ParsedQuery = {
     query: sections.sqlQuery
   };
+
+  if (sections.parametersSection) {
+    const parsed: unknown = parseYaml(sections.parametersSection);
+
+    result.parameters = isRecord(parsed) ? parsed.queryParameters : undefined;
+  }
 
   if (sections.templateConfigText) {
     result.template = sections.templateConfigText;

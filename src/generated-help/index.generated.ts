@@ -31,5 +31,5 @@ export function getPage(id: PageId) {
 }
 
 export function getAllPageIds(): PageId[] {
-  return Object.keys(pages) as PageId[];
+  return [api_guide.pageId, examples_functions.pageId, examples_views.pageId, vaultquery_calendar_help.pageId, vaultquery_chart_help.pageId, vaultquery_function_help.pageId, vaultquery_help.pageId, vaultquery_trigger_help.pageId];
 }

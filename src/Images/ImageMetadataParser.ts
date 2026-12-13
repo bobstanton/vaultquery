@@ -1,3 +1,4 @@
+import { DOMParser, onErrorStopParsing } from '@xmldom/xmldom';
 import ExifReader from 'exifreader';
 import type { ExpandedTags } from 'exifreader';
 import { isHeaderOnlyFormat } from './ImageSettings';
@@ -19,9 +20,11 @@ export interface ImagePrefixResult {
   normalizeMs: number;
 }
 
+const domParser = new DOMParser({ onError: onErrorStopParsing });
+
 export type ImagePrefixProcessor = (buffer: ArrayBuffer, extension: string, size: number) => Promise<{ buffer: ArrayBuffer; result: ImagePrefixResult }>;
 
-export function parseImagePrefix(buffer: ArrayBuffer, extension: string, size: number, normalize = false, domParser?: { parseFromString(xml: string, mimeType: string): unknown }): ImagePrefixResult {
+export function parseImagePrefix(buffer: ArrayBuffer, extension: string, size: number): ImagePrefixResult {
   const result: ImagePrefixResult = { tags: null, header: null, status: 'ready', error: null, parseMs: 0, normalizeMs: 0 };
   const started = performance.now();
 
@@ -48,18 +51,16 @@ export function parseImagePrefix(buffer: ArrayBuffer, extension: string, size: n
     result.parseMs = performance.now() - started;
   }
 
-  if (normalize) {
-    if (!result.nextBytes) {
-      const started = performance.now();
+  if (!result.nextBytes) {
+    const normalizeStarted = performance.now();
 
-      result.normalized = result.tags ? normalizeImageTags(result.tags) : result.header ? normalizeHeaderDimensions(result.header)
-        : { facts: emptyImageFacts(), metadata: null, tagCount: 0 };
+    result.normalized = result.tags ? normalizeImageTags(result.tags) : result.header ? normalizeHeaderDimensions(result.header)
+      : { facts: emptyImageFacts(), metadata: null, tagCount: 0 };
 
-      result.normalizeMs = performance.now() - started;
-    }
-
-    result.tags = null; result.header = null;
+    result.normalizeMs = performance.now() - normalizeStarted;
   }
+
+  result.tags = null; result.header = null;
 
   return result;
 }

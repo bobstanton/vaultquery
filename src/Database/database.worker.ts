@@ -1,5 +1,5 @@
 import initSqlJs from 'sql.js';
-import type { Database, SqlJsStatic, Statement } from 'sql.js';
+import type { Database, QueryExecResult, SqlJsStatic, Statement } from 'sql.js';
 import { WorkerSQLFunctions } from './WorkerSQLFunctions';
 import { withReadOnlyQuery } from './ReadOnlyQuery';
 import { QueryBatchCursors, queryChangesDatabase } from './QueryIteration';
@@ -9,7 +9,8 @@ import type { IndexCreationState } from './SchemaOperations';
 import { StatementCache } from './StatementCache';
 import { DatabaseSchemaManager } from './DatabaseSchemaManager';
 import { INDEXING_SQL, PREPARED_STATEMENT_CACHE_LIMIT, MAX_ROWS_PER_INSERT_BATCH } from './IndexingQueries';
-import type { WorkerRequest, WorkerResponse } from './worker-types';
+import type { WorkerRequest, WorkerResponse, WorkerResults } from './worker-types';
+import type { QueryRow } from './QueryValues';
 import type { IndexNoteData } from '../types';
 import { hashString } from '../utils/StringUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
@@ -18,21 +19,18 @@ import { createUserSqlFunction } from '../utils/UserFunctionEvaluator';
 import { checkSqlJsDatabaseHealth } from './DatabaseHealth';
 import { queryStatementRows, queryStatementValues, runMultiRowInsertBatches, runPreparedStatement } from './StatementRows';
 import { batchDeleteRowsByIds } from './BatchDelete';
-import { runBatchIndexing, mapUserViewRow, mapUserFunctionRow, mapUserTriggerRow } from './DatabaseCore';
+import { runBatchIndexing, readUserViews, readUserFunctions, readUserTriggers } from './DatabaseCore';
 import type { UserViewRow, UserFunctionRow, UserTriggerRow } from './DatabaseCore';
+import { tryInsertRebuildBatch } from './RebuildBatch';
 import { insertNoteCore, replaceTasksCore, replaceHeadingsCore, replaceListItemsCore, replacePropertiesCore, replaceUserFunctionsCore, replaceUserTriggersCore, performIndexingOperationsCore } from './IndexingOperations';
-import type { IndexingLogger, IndexingDbAdapter } from './IndexingOperations';
+import type { IndexBatchMode, IndexingLogger, IndexingDbAdapter } from './IndexingOperations';
 
-let db: Database | null = null;
+let db: Database;
 
-const queryCursors = new QueryBatchCursors(() => {
-  if (!db) throw new Error('Database not initialized');
+const queryCursors = new QueryBatchCursors(() => db);
 
-  return db;
-});
-
-let sqlJsModule: SqlJsStatic | null = null;
-let schemaManager: DatabaseSchemaManager | null = null;
+let sqlJsModule: SqlJsStatic;
+let schemaManager: DatabaseSchemaManager;
 const indexState: IndexCreationState = { indexesCreated: false, enabledFeatures: null };
 const multiRowInsertSqlCache = new Map<string, string>();
 
@@ -42,7 +40,7 @@ const logger: IndexingLogger = {
   error: (message: string, ...data: unknown[]) => console.error(`[Worker] ${message}`, ...data),
 };
 
-const statementCache = new StatementCache(PREPARED_STATEMENT_CACHE_LIMIT, (message, error) => logger.warn(message, error));
+const statementCache = new StatementCache(PREPARED_STATEMENT_CACHE_LIMIT);
 const registeredCustomFunctionSources = new Map<string, string>();
 const matRefreshSqlCache = new MatRefreshSqlCache();
 
@@ -54,7 +52,11 @@ function respond(response: WorkerResponse, transfer?: Transferable[]): void {
   }
 }
 
-function resultTransfers(rows: Record<string, unknown>[]): ArrayBuffer[] {
+function succeed<R extends WorkerRequest>(request: R, result: WorkerResults[R['type']], transfer?: Transferable[]): void {
+  respond({ type: 'success', id: request.id, result }, transfer);
+}
+
+function resultTransfers(rows: QueryRow[]): ArrayBuffer[] {
   const buffers = new Set<ArrayBuffer>();
 
   for (const row of rows) {
@@ -71,16 +73,12 @@ function handleError(id: number, error: unknown): void {
 }
 
 function getPreparedStatement(sql: string): Statement {
-  if (!db) throw new Error('Database not initialized');
-
   return statementCache.get(db, sql);
 }
 
-function queryValues(sql: string): unknown[][] {
-  if (!db) throw new Error('Database not initialized');
-
+function queryResult(sql: string): QueryExecResult | undefined {
   try {
-    return db.exec(sql)[0]?.values ?? [];
+    return db.exec(sql)[0];
   }
   catch (error) {
     logger.error('Worker query failed', sql, error);
@@ -90,26 +88,22 @@ function queryValues(sql: string): unknown[][] {
 }
 
 function batchDeleteByIds(tableName: string, ids: number[]): void {
-  if (!db || ids.length === 0) return;
-  const activeDb = db;
+  if (ids.length === 0) return;
 
-  batchDeleteRowsByIds(tableName, ids, (sql, params) => activeDb.run(sql, params));
+  batchDeleteRowsByIds(tableName, ids, (sql, params) => db.run(sql, params));
 }
 
 function createSchema(): void {
-  if (!db) throw new Error('Database not initialized');
   createSchemaCore(db);
   indexState.indexesCreated = false;
 }
 
 function createIndexes(features?: EnabledFeatures): void {
-  if (!db) throw new Error('Database not initialized');
   createIndexesCore(db, features, indexState, (message, error) => logger.error(message, error));
 }
 
 function runPragmaStatements(): void {
-  if (!db) throw new Error('Database not initialized');
-  runPragmaStatementsCore(db, error => logger.warn('Some PRAGMA statements not available:', error));
+  runPragmaStatementsCore(db);
 }
 
 function checkHealth(): { healthy: boolean; error?: string; diagnostics: Record<string, unknown> } {
@@ -123,18 +117,15 @@ function checkHealth(): { healthy: boolean; error?: string; diagnostics: Record<
 }
 
 function createIndexingAdapter(): IndexingDbAdapter {
-  if (!db) throw new Error('Database not initialized');
   const activeDb = db;
 
   return {
-    exec: (sql, params) => queryStatementValues(getPreparedStatement(sql), params as (string | number | null | Uint8Array)[] | undefined),
-    run: (sql, params) => activeDb.run(sql, params as (string | number | null | Uint8Array)[]),
+    exec: (sql, params) => queryStatementValues(getPreparedStatement(sql), params),
+    run: (sql, params) => activeDb.run(sql, params),
     runPrepared: (sql, params) => {
       const stmt = getPreparedStatement(sql);
 
-      runPreparedStatement(stmt, params, resetError => {
-        logger.warn('Failed to reset prepared statement', resetError);
-      });
+      runPreparedStatement(stmt, params);
     },
     batchDeleteByIds: (table, ids) => batchDeleteByIds(table, ids),
     runMultiRowInsert: (base, cols, rows) => runMultiRowInsertBatches(multiRowInsertSqlCache, base, cols, rows, MAX_ROWS_PER_INSERT_BATCH, (sql, params) => {
@@ -169,21 +160,18 @@ function replaceUserTriggers(path: string, userTriggers?: IndexNoteData['userTri
 }
 
 function propertiesMatRefreshSql(): { deleteSql: string; insertSql: string } | null {
-  if (!db) return null;
-
   return matRefreshSqlCache.get(db, getAllPropertyKeys);
 }
 
 function registerCustomFunction(name: string, source: string): void {
-  if (!db) throw new Error('Database not initialized');
   db.create_function(name, createUserSqlFunction(source));
   registeredCustomFunctionSources.set(name, source);
 }
 
-function performIndexingOperations(data: IndexNoteData, skipDeletes: boolean): void {
+function performIndexingOperations(data: IndexNoteData, mode: IndexBatchMode): void {
   const adapter = createIndexingAdapter();
 
-  performIndexingOperationsCore(adapter, data, skipDeletes, {
+  performIndexingOperationsCore(adapter, data, mode, {
     insertNote: note => insertNoteCore(adapter, note),
     replaceProperties,
     propertiesMatRefreshSql,
@@ -196,8 +184,6 @@ function performIndexingOperations(data: IndexNoteData, skipDeletes: boolean): v
 }
 
 function withTx<T>(fn: () => T): T {
-  if (!db) throw new Error('Database not initialized');
-
   db.run('BEGIN TRANSACTION');
 
   try {
@@ -217,32 +203,32 @@ function withTx<T>(fn: () => T): T {
   }
 }
 
-function workerQueryRows<T>(sql: string, mapRow: (row: unknown[]) => T): T[] {
-  return queryValues(sql).map(mapRow);
+function workerQueryRows<T>(sql: string, read: (result: QueryExecResult | undefined) => T[]): T[] {
+  return read(queryResult(sql));
 }
 
 function getAllPropertyKeys(): string[] {
-  return schemaManager?.getAllPropertyKeys() ?? [];
+  return schemaManager.getAllPropertyKeys();
 }
 
 function getViewNames(): string[] {
-  return schemaManager?.getViewNames() ?? [];
+  return schemaManager.getViewNames();
 }
 
 function getViewColumns(viewName: string): string[] {
-  return schemaManager?.getViewColumns(viewName) ?? [];
+  return schemaManager.getViewColumns(viewName);
 }
 
 function getAllUserViews(): UserViewRow[] {
-  return workerQueryRows(INDEXING_SQL.SELECT_ALL_USER_VIEWS, mapUserViewRow);
+  return workerQueryRows(INDEXING_SQL.SELECT_ALL_USER_VIEWS, readUserViews);
 }
 
 function getAllUserFunctions(): UserFunctionRow[] {
-  return workerQueryRows(INDEXING_SQL.SELECT_ALL_USER_FUNCTIONS, mapUserFunctionRow);
+  return workerQueryRows(INDEXING_SQL.SELECT_ALL_USER_FUNCTIONS, readUserFunctions);
 }
 
 function getAllUserTriggers(): UserTriggerRow[] {
-  return workerQueryRows(INDEXING_SQL.SELECT_ALL_USER_TRIGGERS, mapUserTriggerRow);
+  return workerQueryRows(INDEXING_SQL.SELECT_ALL_USER_TRIGGERS, readUserTriggers);
 }
 
 /**
@@ -251,15 +237,11 @@ function getAllUserTriggers(): UserTriggerRow[] {
  * Triggers are only activated on the main thread where vq_* functions are available.
  */
 function registerTrigger(triggerName: string, triggerSql: string, sourcePath?: string): void {
-  if (!db) throw new Error('Database not initialized');
-
   if (sourcePath) {
     const sqlHash = hashString(triggerSql);
     const stmt = getPreparedStatement(INDEXING_SQL.INSERT_USER_TRIGGER);
 
-    runPreparedStatement(stmt, [triggerName, sourcePath, triggerSql, sqlHash], resetError => {
-      logger.warn('Failed to reset prepared statement', resetError);
-    });
+    runPreparedStatement(stmt, [triggerName, sourcePath, triggerSql, sqlHash]);
   }
 
   // Activation happens on the main thread after the database is transferred:
@@ -289,22 +271,21 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
 
     switch (request.type) {
       case 'queryOpen': {
-        respond({ type: 'success', id: request.id, result: queryCursors.open(request.sql, request.params) });
+        succeed(request, queryCursors.open(request.sql, request.params));
         break;
       }
       case 'queryNext': {
         const batch = queryCursors.next(request.cursor);
 
-        respond({ type: 'success', id: request.id, result: batch }, resultTransfers(batch.rows));
+        succeed(request, batch, resultTransfers(batch.rows));
         break;
       }
       case 'queryClose': {
         queryCursors.close(request.cursor);
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
       case 'init': {
-        if (!request.wasmBinary) throw new Error('Missing SQLite WASM binary');
         sqlJsModule = await initSqlJs({
           wasmBinary: request.wasmBinary,
         });
@@ -318,94 +299,88 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
 
         db.run('PRAGMA optimize');
 
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'query': {
-        if (!db) throw new Error('Database not initialized');
         const read = () => queryStatementRows(getPreparedStatement(request.sql), request.params);
         const results = request.readOnly ? withReadOnlyQuery(db, request.sql, read) : read();
 
-        respond({ type: 'success', id: request.id, result: results }, resultTransfers(results));
+        succeed(request, results, resultTransfers(results));
         break;
       }
 
       case 'run': {
-        if (!db) throw new Error('Database not initialized');
         db.run(request.sql, request.params);
-        respond({ type: 'success', id: request.id, result: db.getRowsModified() });
+        succeed(request, db.getRowsModified());
         break;
       }
 
       case 'runBatch': {
-        if (!db) throw new Error('Database not initialized');
-        const database = db;
-
         withTx(() => {
           for (const statement of request.statements) {
-            database.run(statement.sql, statement.params);
+            db.run(statement.sql, statement.params);
           }
         });
 
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'indexNote': {
         createIndexes();
-        withTx(() => performIndexingOperations(request.data, false));
-        respond({ type: 'success', id: request.id });
+        withTx(() => performIndexingOperations(request.data, 'realtime'));
+        succeed(request, undefined);
         break;
       }
 
       case 'indexNotesBatch': {
-        if (!db) throw new Error('Database not initialized');
-
         if (request.notesData.length === 0) {
-          respond({ type: 'success', id: request.id });
+          succeed(request, undefined);
           break;
         }
 
         await runBatchIndexing(
           db,
-          request.isInitialIndexing,
+          request.mode === 'rebuild',
           () => withTx(() => {
+            if (request.mode === 'rebuild' && tryInsertRebuildBatch(createIndexingAdapter(), request.notesData)) return;
+
             for (const data of request.notesData) {
-              performIndexingOperations(data, request.isInitialIndexing);
+              performIndexingOperations(data, request.mode);
             }
           })
         );
 
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'createIndexes': {
         createIndexes(request.features);
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'registerFunction': {
         registerCustomFunction(request.name, request.source);
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'export': {
-        if (!db) throw new Error('Database not initialized');
-        const data = db.export();
+        const { buffer } = db.export();
+
+        if (!(buffer instanceof ArrayBuffer)) throw new Error('Database export is not transferable');
 
         // Transfer instead of structured-clone: the database can be tens of
         // megabytes, and export() already returned a fresh buffer we own.
-        respond({ type: 'success', id: request.id, result: data.buffer }, [data.buffer]);
+        succeed(request, buffer, [buffer]);
         break;
       }
 
       case 'import': {
-        if (!db) throw new Error('Database not initialized');
-        if (!sqlJsModule) throw new Error('SQL.js module not initialized');
         statementCache.freeAll();
 
         db.close();
@@ -416,81 +391,71 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         WorkerSQLFunctions.register(db);
         createSchema();
 
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'close': {
         statementCache.freeAll();
-
-        if (db) {
-          db.close();
-          db = null;
-        }
-
-        schemaManager = null;
+        db.close();
         matRefreshSqlCache.invalidate();
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'rebuildPropertiesView': {
         matRefreshSqlCache.invalidate();
-        schemaManager?.rebuildPropertiesView();
-        respond({ type: 'success', id: request.id });
+        schemaManager.rebuildPropertiesView();
+        succeed(request, undefined);
         break;
       }
 
       case 'rebuildTableViews': {
-        const rebuilt = schemaManager?.rebuildTableViews(request.enableDynamicTableViews) ?? false;
+        const rebuilt = schemaManager.rebuildTableViews(request.enableDynamicTableViews);
 
-        respond({ type: 'success', id: request.id, result: rebuilt });
+        succeed(request, rebuilt);
         break;
       }
 
       case 'getAllPropertyKeys': {
-        respond({ type: 'success', id: request.id, result: getAllPropertyKeys() });
+        succeed(request, getAllPropertyKeys());
         break;
       }
 
       case 'getViewNames': {
-        respond({ type: 'success', id: request.id, result: getViewNames() });
+        succeed(request, getViewNames());
         break;
       }
 
       case 'getViewColumns': {
-        respond({ type: 'success', id: request.id, result: getViewColumns(request.viewName) });
+        succeed(request, getViewColumns(request.viewName));
         break;
       }
 
       case 'getAllUserViews': {
-        respond({ type: 'success', id: request.id, result: getAllUserViews() });
+        succeed(request, getAllUserViews());
         break;
       }
 
       case 'getAllUserFunctions': {
-        respond({ type: 'success', id: request.id, result: getAllUserFunctions() });
+        succeed(request, getAllUserFunctions());
         break;
       }
 
       case 'getAllUserTriggers': {
-        respond({ type: 'success', id: request.id, result: getAllUserTriggers() });
+        succeed(request, getAllUserTriggers());
         break;
       }
 
       case 'registerTrigger': {
         registerTrigger(request.triggerName, request.triggerSql, request.sourcePath);
-        respond({ type: 'success', id: request.id });
+        succeed(request, undefined);
         break;
       }
 
       case 'health': {
-        respond({ type: 'success', id: request.id, result: checkHealth() });
+        succeed(request, checkHealth());
         break;
-      }
-
-      default: {
-        respond({ type: 'error', id: (request as WorkerRequest).id, error: `Unknown request type` });
       }
     }
   } catch (error) {

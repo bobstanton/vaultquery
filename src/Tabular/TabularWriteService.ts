@@ -26,7 +26,7 @@ function assertVaultDataFilePath(path: string): void {
   if (isAbsoluteRootPath(path)) throw new Error(`Files outside the vault are read-only: ${path}`);
 }
 
-interface PreparedCsvWrite {
+export interface PreparedCsvWrite {
   readonly path: string;
   readonly revision: string;
   readonly headers: string;
@@ -85,7 +85,9 @@ export class CsvWriteService {
       await refresh(path, source => { captured = source; });
       this.indexing.assertReady(path);
       if (!captured) throw new FilePreviewStaleError('The source was not captured. Generate a fresh preview.');
-      const source = this.indexing.getSources().find(source => sqliteIdentifierKey(source.path) === sqliteIdentifierKey(path))!;
+      const source = this.indexing.getSources().find(source => sqliteIdentifierKey(source.path) === sqliteIdentifierKey(path));
+
+      if (!source) throw new FilePreviewStaleError('The indexed source is unavailable. Generate a fresh preview.');
 
       path = source.path;
       const { document, mtime, revision } = captured;
@@ -121,7 +123,7 @@ export class CsvWriteService {
   }
 
   public apply(id: string | undefined): Promise<string[]> {
-    return this.plans.consume<PreparedCsvWrite, string[]>(id, 'data-file', async (plan, assertAccess) => {
+    return this.plans.consume(id, 'data-file', async (plan, assertAccess) => {
       const state: { phase: FileWritePhase } = { phase: 'preflight' };
       let failure: unknown;
       let attempted = false, completed = false, unchanged = false;

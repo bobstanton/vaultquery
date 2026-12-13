@@ -1,4 +1,5 @@
 import type { DataFileFormat } from '../Tabular/TabularTypes';
+import { isRecord } from '../utils/TypeGuards';
 
 export interface RemoteDataDownload {
   method?: 'GET' | 'POST';
@@ -71,9 +72,10 @@ function requestError(status: number, data?: Uint8Array, requestHeaders?: Record
   if (!data || data.length > MAX_ERROR_BYTES) return fallback;
 
   try {
-    const body = JSON.parse(new TextDecoder().decode(data)) as { error?: unknown; message?: unknown; detail?: unknown } | null;
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(data));
+    const body = isRecord(parsed) ? parsed : undefined;
     const error = body?.error;
-    const message = error && typeof error === 'object' && 'message' in error ? error.message : error ?? body?.message ?? body?.detail;
+    const message = isRecord(error) ? error.message : error ?? body?.message ?? body?.detail;
 
     if (typeof message !== 'string' || !message.trim() || message.length > 300 || /[<>\p{Cc}]/u.test(message)) return fallback;
 
@@ -98,17 +100,20 @@ const ACCEPT: Record<DataFileFormat, string> = {
 
 interface NativeDownloadSlot { active?: Promise<void> }
 
-function nativeDownloadSlot(): NativeDownloadSlot {
-  const slots = window as unknown as { [key: symbol]: NativeDownloadSlot | undefined };
-  const key = Symbol.for('vaultquery.remote-data.native-download');
+const NATIVE_DOWNLOAD_KEY = Symbol.for('vaultquery.remote-data.native-download');
 
-  return slots[key] ??= {};
+function nativeDownloadSlot(): NativeDownloadSlot {
+  const host = window as Window & { [NATIVE_DOWNLOAD_KEY]?: NativeDownloadSlot };
+
+  return host[NATIVE_DOWNLOAD_KEY] ??= {};
 }
+
+const NATIVE_DEADLINE_MS = 30_000;
 
 export class NativeRemoteDataTransport implements RemoteDataTransport {
   private readonly slot = nativeDownloadSlot();
   public get busy(): boolean { return this.slot.active !== undefined; }
-  public constructor(private readonly request: NativeRemoteDataRequest, private readonly deadlineMs = 30_000) {}
+  public constructor(private readonly request: NativeRemoteDataRequest) {}
   public whenIdle(): Promise<void> { return this.slot.active ?? Promise.resolve(); }
 
   public download(options: RemoteDataDownload): Promise<RemoteDataResponse> {
@@ -120,7 +125,7 @@ export class NativeRemoteDataTransport implements RemoteDataTransport {
 
     const deadline = new Promise<never>((_, reject) => {
       abort = () => { abandoned = true; reject(new Error('Remote source download canceled; the native request is still finishing.')); };
-      timer = window.setTimeout(() => { abandoned = true; reject(new Error('Remote source download exceeded its 30-second deadline; the native request is still finishing.')); }, this.deadlineMs);
+      timer = window.setTimeout(() => { abandoned = true; reject(new Error('Remote source download exceeded its 30-second deadline; the native request is still finishing.')); }, NATIVE_DEADLINE_MS);
       options.signal?.addEventListener('abort', abort, { once: true });
       if (abandoned) abort();
     });

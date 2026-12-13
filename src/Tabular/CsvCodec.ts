@@ -2,7 +2,7 @@ import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
 import { parse, unparse } from 'papaparse';
 import { columnNames, DataFileError, textColumns } from './TabularTypes';
 import type { TabularDocument, CsvFormat, TabularParseLimits, TabularRows, TabularValue } from './TabularTypes';
-import { checkDataFileSize, dataFileParseLimits, dataFileUtf8ByteLength } from './TabularLimits';
+import { checkDataFileSize, dataFileUtf8ByteLength } from './TabularLimits';
 
 export function validateCsvHeaders(headers: readonly string[], path: string): void {
   if (headers.length === 0) throw new DataFileError(path, 'format', 'A header record is required.');
@@ -111,7 +111,7 @@ function inspectRecords(input: string, path: string, limits: TabularParseLimits)
   return { format: { kind: 'csv' as const, newline: newline ?? '\n', terminalNewline: lastRecordEnd === input.length }, records, columns };
 }
 
-export function parseCsv(source: string, path: string, limits: TabularParseLimits = dataFileParseLimits()): TabularDocument {
+export function parseCsv(source: string, path: string, limits: TabularParseLimits): TabularDocument<CsvFormat> {
   const sourceBytes = dataFileUtf8ByteLength(source, path);
 
   checkDataFileSize(path, sourceBytes, limits);
@@ -143,27 +143,17 @@ export function parseCsv(source: string, path: string, limits: TabularParseLimit
   return { path, columns: textColumns(headers), rows, format: { ...inspection.format, bom }, source, sourceBytes };
 }
 
-export function serializeCsv(document: TabularDocument, rows: TabularRows, limits: TabularParseLimits = dataFileParseLimits()): string {
+export function serializeCsv(document: TabularDocument<CsvFormat>, rows: TabularRows, limits: TabularParseLimits): string {
   const { path, format } = document;
-
-  if (format.kind !== 'csv') throw new DataFileError(path, 'format', 'This document was not read from a CSV file.');
   const headers = columnNames(document.columns);
-
-  validateCsvHeaders(headers, path);
-
-  if (headers.length > limits.maxColumns) {
-    throw new DataFileError(path, 'limit', 'The prepared CSV exceeds the SQLite column limit.');
-  }
-
   const needsQuotes = (value: string): boolean => /[",\r\n\ufeff]/.test(value) || value.startsWith(' ') || value.endsWith(' ') || (headers.length === 1 && value === '');
 
   let bytes = format.bom ? 3 : 0;
 
-  const measure = (record: readonly TabularValue[]): void => {
-    if (record.length !== headers.length) throw new DataFileError(path, 'format', 'A prepared record does not match the header width.');
+  const measure = (record: readonly TabularValue[]): string[] => {
     bytes += Math.max(0, record.length - 1);
 
-    for (const value of record) {
+    const fields = record.map(value => {
       if (typeof value !== 'string') throw new DataFileError(path, 'format', 'CSV fields must be TEXT; NULL and BLOB values are not supported.');
       if (value.includes('\0')) throw new DataFileError(path, 'format', 'NUL characters are not supported in CSV fields.');
       bytes += dataFileUtf8ByteLength(value, path) + (needsQuotes(value) ? 2 : 0);
@@ -171,22 +161,27 @@ export function serializeCsv(document: TabularDocument, rows: TabularRows, limit
       for (let index = value.indexOf('"'); index >= 0; index = value.indexOf('"', index + 1)) {
         bytes++;
       }
-    }
+
+      return value;
+    });
 
     checkDataFileSize(path, bytes, limits);
+
+    return fields;
   };
 
   measure(headers);
 
-  for (const row of rows) {
+  const textRows = rows.map(row => {
     bytes += format.newline.length;
-    measure(row);
-  }
+
+    return measure(row);
+  });
 
   if (format.terminalNewline) bytes += format.newline.length;
   checkDataFileSize(path, bytes, limits);
 
-  return (format.bom ? '\ufeff' : '') + unparse<readonly string[]>([headers, ...rows as readonly (readonly string[])[]], {
+  return (format.bom ? '\ufeff' : '') + unparse<readonly string[]>([headers, ...textRows], {
     delimiter: ',', newline: format.newline, quotes: value => headers.length === 1 && value === '', skipEmptyLines: false, escapeFormulae: false,
   }) + (format.terminalNewline ? format.newline : '');
 }

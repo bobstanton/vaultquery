@@ -7,6 +7,7 @@ import { isSelectOnly, isWriteOnly } from '../utils/SQLParsingUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { logger as rootLogger } from '../utils/logger';
 import { repairPropertyKeys } from './SqlRepair';
+import { isRecord } from '../utils/TypeGuards';
 
 const logger = rootLogger.scope('LlmService');
 
@@ -20,9 +21,8 @@ export interface GenerateAndRunDeps {
   schema: SchemaTable[];
   provider: LlmProvider;
   runSql: (sql: string) => Promise<unknown>;
-  previewWriteSql?: (sql: string) => Promise<unknown>;
+  previewWriteSql: (sql: string) => Promise<unknown>;
   propertyKeys?: string[];
-  maxRetries?: number;
   allowWriteOperations?: boolean;
   requestedOutput?: LlmReadOutputKind;
   requestedOutputOptions?: Record<string, string>;
@@ -47,8 +47,9 @@ function isUnindexedFeatureError(error: unknown): boolean {
 
 function validateReadOutput(generated: GeneratedVaultQuery, result: unknown, deps: GenerateAndRunDeps): void {
   const { kind: outputKind, options } = resolveOutput(generated, deps.requestedOutput, deps.requestedOutputOptions);
-  const rows = Array.isArray(result) ? result as Array<Record<string, unknown>> : [];
-  const columns = rows.length > 0 ? new Set(Object.keys(rows[0])) : new Set<string>();
+  const rows: unknown[] = Array.isArray(result) ? result : [];
+  const firstRow = rows[0];
+  const columns = new Set(isRecord(firstRow) ? Object.keys(firstRow) : []);
 
   if (outputKind === 'chart') {
     const chartType = options.type?.toLowerCase();
@@ -82,7 +83,7 @@ export async function generateAndRun(question: string, deps: GenerateAndRunDeps)
     throw new Error('Enter a query request.');
   }
 
-  const maxRetries = deps.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const maxRetries = DEFAULT_MAX_RETRIES;
   const previousAttempts: SqlGenerationAttempt[] = [];
   let lastSql = '';
   let lastError: unknown = null;
@@ -144,14 +145,10 @@ export async function generateAndRun(question: string, deps: GenerateAndRunDeps)
     }
 
     try {
-      if (generated.statementKind === 'write' && !deps.previewWriteSql) {
-        throw new Error('Natural-language write preview is not available.');
-      }
-
       reportProgress(generated.statementKind === 'write' ? 'previewing-write' : 'executing-query');
 
       const result = generated.statementKind === 'write'
-        ? await deps.previewWriteSql!(sql)
+        ? await deps.previewWriteSql(sql)
         : await deps.runSql(sql);
 
       if (generated.statementKind === 'read') {

@@ -1,5 +1,5 @@
 import type { Database, Statement } from 'sql.js';
-import type { SqlParameter } from './QueryValues';
+import type { QueryRow, SqlParameter } from './QueryValues';
 import { queryRowBytes } from './QueryValues';
 import { rowFromStatementValues } from './StatementRows';
 import { enterReadOnlyQuery, enterReadOnlyScope } from './ReadOnlyQuery';
@@ -23,14 +23,14 @@ export class QueryIterationInvalidatedError extends Error {
 }
 
 export interface QueryBatch {
-  rows: Record<string, unknown>[];
+  rows: QueryRow[];
   done: boolean;
 }
 
 const BATCH_ROWS = 256;
 const BATCH_BYTES = 256 * 1024;
 
-export function* consumeQuerySnapshot<T extends Record<string, unknown>>(rows: T[], signal?: AbortSignal): Generator<T[]> {
+export function* consumeQuerySnapshot<T extends Record<string, unknown>>(rows: T[], signal: AbortSignal): Generator<T[]> {
   const buffered: Array<T | undefined> = rows;
   let batch: T[] = [];
   let bytes = 0;
@@ -38,7 +38,7 @@ export function* consumeQuerySnapshot<T extends Record<string, unknown>>(rows: T
   try {
     for (let index = 0; index < buffered.length; index++) {
       throwIfQueryAborted(signal);
-      const row = buffered[index]!;
+      const row = rows[index];
 
       const size = queryRowBytes(Object.values(row));
 
@@ -135,7 +135,7 @@ export class QueryBatchCursors {
 
       if (!this.releaseReadOnly) this.releaseReadOnly = enterReadOnlyScope(db);
       if (cursor.version !== this.version(db)) throw new QueryIterationInvalidatedError();
-      const rows: Record<string, unknown>[] = [];
+      const rows: QueryRow[] = [];
       let bytes = 0;
 
       while (rows.length < BATCH_ROWS) {
@@ -202,7 +202,7 @@ export class QueryBatchCursors {
       const active = [...this.cursors.values()];
 
       if (!active.length) return;
-      const idleFor = Date.now() - Math.max(...active.map(cursor => cursor.lastActivity));
+      const idleFor = Date.now() - active.reduce((last, cursor) => Math.max(last, cursor.lastActivity), 0);
 
       if (idleFor >= idleMs) return;
 
@@ -238,7 +238,7 @@ export async function awaitQueryOperation<T>(operation: Promise<T>, signal?: Abo
   }
 }
 
-export async function* iterateQueryCursor(source: { open(): Promise<number>; next(id: number): Promise<QueryBatch>; close(id: number): Promise<void> }, signal?: AbortSignal): AsyncGenerator<Record<string, unknown>[]> {
+export async function* iterateQueryCursor(source: { open(): Promise<number>; next(id: number): Promise<QueryBatch>; close(id: number): Promise<void> }, signal?: AbortSignal): AsyncGenerator<QueryRow[]> {
   let id: number | undefined;
   let closed = false;
   let closing: Promise<void> | undefined;
@@ -263,11 +263,11 @@ export async function* iterateQueryCursor(source: { open(): Promise<number>; nex
       return opened;
     });
 
-    await awaitQueryOperation(opening, signal);
+    const cursor = await awaitQueryOperation(opening, signal);
 
     while (true) {
       throwIfQueryAborted(signal);
-      const batch = await awaitQueryOperation(source.next(id!), signal);
+      const batch = await awaitQueryOperation(source.next(cursor), signal);
 
       throwIfQueryAborted(signal);
       if (batch.done) await close();

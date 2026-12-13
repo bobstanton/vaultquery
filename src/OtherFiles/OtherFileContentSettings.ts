@@ -20,7 +20,7 @@ export function isIndexablePath(path: string): boolean {
     && path.split('/').every(part => part !== '' && part !== '.' && part !== '..' && !part.startsWith('.'));
 }
 
-export function fileMetadata(file: IndexableFile, now = Date.now(), source = 'vault'): OtherFileMetadata {
+export function fileMetadata(file: IndexableFile, now: number, source: string): OtherFileMetadata {
   const path = file.path;
   const name = pathName(path);
   const dot = name.lastIndexOf('.');

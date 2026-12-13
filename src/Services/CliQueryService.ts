@@ -1,15 +1,11 @@
 import type { CliData, CliFlags } from 'obsidian';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
-import { detectDmlOperationInSql, splitSqlStatements } from '../utils/SQLParsingUtils';
+import { classifySqlBatch } from '../utils/SQLParsingUtils';
 import { formatResults } from '../utils/ResultExport';
 import type { ExportFormat } from '../utils/ResultExport';
 import { logger as rootLogger } from '../utils/logger';
 
 type QueryFormat = ExportFormat;
-interface CliStatementClassification {
-  hasDml: boolean;
-  hasNonDml: boolean;
-}
 
 const QUERY_FLAGS: CliFlags = {
   sql: {
@@ -44,22 +40,6 @@ function normalizeFormat(value: string | undefined): QueryFormat {
   throw new Error(`Unsupported format: ${value}. Use json, csv, tsv, md, or scalar.`);
 }
 
-function classifyCliStatements(sql: string): CliStatementClassification {
-  const statements = splitSqlStatements(sql);
-  const normalizedStatements = statements.length > 0 ? statements : [sql.trim()];
-
-  return normalizedStatements.reduce<CliStatementClassification>((classification, statement) => {
-    if (detectDmlOperationInSql(statement)) {
-      classification.hasDml = true;
-    }
-    else {
-      classification.hasNonDml = true;
-    }
-
-    return classification;
-  }, { hasDml: false, hasNonDml: false });
-}
-
 async function runCliQuery(plugin: VaultQueryPluginContext, params: CliData): Promise<string> {
   if (!plugin.settings.enableCli) {
     throw new Error('VaultQuery CLI is disabled. Enable it in VaultQuery settings.');
@@ -81,10 +61,10 @@ async function runCliQuery(plugin: VaultQueryPluginContext, params: CliData): Pr
 
   await plugin.indexingStateManager.waitForIndexingComplete();
 
-  const statementClassification = classifyCliStatements(sql);
+  const batch = classifySqlBatch(sql);
 
-  if (statementClassification.hasDml) {
-    if (statementClassification.hasNonDml) {
+  if (batch.writes) {
+    if (batch.selects) {
       throw new Error('VaultQuery CLI write statements cannot be mixed with read-only statements. Run SELECT/WITH queries separately from INSERT, UPDATE, and DELETE statements.');
     }
 

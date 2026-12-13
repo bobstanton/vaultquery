@@ -1,3 +1,5 @@
+import { isOneOf } from '../Database/QueryValues';
+
 export interface CsvFormat {
   readonly kind: 'csv';
   readonly bom: boolean;
@@ -19,11 +21,25 @@ export interface JsonFormat {
 export type TabularFormat = CsvFormat | JsonFormat;
 export type DataFileFormat = TabularFormat['kind'];
 
-export type TabularColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON';
+export const TABULAR_COLUMN_TYPES = ['TEXT', 'INTEGER', 'REAL', 'BOOLEAN', 'JSON'] as const;
+export type TabularColumnType = typeof TABULAR_COLUMN_TYPES[number];
 
 export interface TabularColumn {
   readonly name: string;
   readonly type: TabularColumnType;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+export function isTabularColumn(value: unknown): value is TabularColumn {
+  return isObject(value) && typeof value.name === 'string' && isOneOf(TABULAR_COLUMN_TYPES, value.type);
+}
+
+export function isTabularFormat(value: unknown): value is TabularFormat {
+  if (!isObject(value) || typeof value.bom !== 'boolean' || typeof value.terminalNewline !== 'boolean' || (value.newline !== '\n' && value.newline !== '\r\n')) return false;
+  if (value.kind === 'csv') return true;
+
+  return value.kind === 'json' && typeof value.indent === 'string' && (value.root === null || typeof value.root === 'string') && typeof value.scalarRows === 'boolean' && typeof value.unsafeIntegers === 'boolean';
 }
 
 export type TabularValue = string | number | null;
@@ -31,11 +47,11 @@ export type TabularRows = readonly (readonly TabularValue[])[];
 
 export type RowOrigins = readonly (number | null)[];
 
-export interface TabularDocument {
+export interface TabularDocument<Format extends TabularFormat = TabularFormat> {
   readonly path: string;
   readonly columns: readonly TabularColumn[];
   readonly rows: TabularRows;
-  readonly format: TabularFormat;
+  readonly format: Format;
   readonly source: string;
   readonly sourceBytes: number;
 }
@@ -47,6 +63,7 @@ export interface TabularParseLimits {
 
 export interface TabularParseOptions {
   readonly rowProperty?: string;
+  readonly emptyColumns?: readonly TabularColumn[];
 }
 
 export type DataFileErrorCode = 'format' | 'encoding' | 'limit' | 'source-changed' | 'ownership' | 'io';

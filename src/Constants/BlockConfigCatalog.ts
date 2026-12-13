@@ -72,15 +72,23 @@ const SHARED_CONFIG_KEYS: ConfigKeyDefinition[] = [
     detail: 'Re-run this query when indexed files change, overriding the global setting',
     values: BOOLEAN_VALUES,
   },
+  {
+    key: 'queryParametersLayout',
+    detail: 'Defaults to horizontal',
+    values: enumValues('horizontal', 'vertical'),
+  },
+  {
+    key: 'queryParametersCollapsed',
+    detail: 'Adds a collapse toggle to the parameter controls; true starts collapsed',
+    values: BOOLEAN_VALUES,
+  },
 ];
 
 const MARKDOWN_COLUMNS_KEY: ConfigKeyDefinition = {
   key: 'markdown',
-  detail: 'Columns to render as Markdown; defaults to none',
+  detail: 'Columns to render as Markdown',
   values: [
-    sampleValue('title, summary'),
     { label: 'all', type: 'enum' },
-    { label: 'none', detail: 'Default', type: 'enum' },
   ],
 };
 
@@ -89,6 +97,12 @@ const TABLE_CONFIG_KEYS: ConfigKeyDefinition[] = [
   { key: 'height', detail: 'Pixels or CSS size', values: CSS_SIZE_HINTS },
   { key: 'minHeight', detail: 'Pixels or CSS size; applies to grids', values: CSS_SIZE_HINTS },
   { key: 'maxHeight', detail: 'Pixels or CSS size; applies to grids', values: CSS_SIZE_HINTS },
+  { key: 'group', detail: 'Group by these columns, outermost first' },
+  { key: 'tree', detail: 'Tree data: id column, then parent column' },
+  { key: 'totals', detail: 'Totals rows: count, sum, avg, min or max of a column, as sum(column)', values: [{ label: 'count', detail: 'Number of rows', type: 'function' }] },
+  { key: 'pin', detail: 'Pin these columns to the left edge' },
+  { key: 'widths', detail: 'Column widths in pixels, as column=pixels' },
+  { key: 'filters', detail: 'Filter row under the column headers', values: BOOLEAN_VALUES },
 ];
 
 const MARKDOWN_CONFIG_KEYS: ConfigKeyDefinition[] = [
@@ -297,16 +311,4 @@ export function getConfigValues(language: string, key: string): ConfigValueSugge
   return getConfigKeys(language)
     .find((definition) => definition.key.toLowerCase() === normalizedKey)
     ?.values ?? [];
-}
-
-export function getAllConfigKeysLowercased(): Set<string> {
-  const keys = new Set<string>();
-
-  for (const language of Object.keys(CONFIG_KEYS_BY_LANGUAGE)) {
-    for (const definition of getConfigKeys(language)) {
-      keys.add(definition.key.toLowerCase());
-    }
-  }
-
-  return keys;
 }

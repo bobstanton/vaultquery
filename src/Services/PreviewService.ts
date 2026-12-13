@@ -1,17 +1,20 @@
 import { Database } from 'sql.js';
-import { ERROR_MESSAGES, friendlySqliteError } from '../utils/ErrorMessages';
+import type { Statement } from 'sql.js';
+import { ERROR_MESSAGES, friendlySqliteError, getErrorMessage } from '../utils/ErrorMessages';
 import { collectStatementRows } from '../Database/StatementRows';
 import { logger as rootLogger } from '../utils/logger';
-import { appendOrReplaceReturning, detectDmlOperation, extractDmlTargetTable, splitSqlStatements, stripLeadingCte, stripReturningClause, stripTrailingSemicolon } from '../utils/SQLParsingUtils';
+import { appendOrReplaceReturning, detectDmlOperation, extractDmlTargetTable, splitSqlStatements, stripReturningClause, stripTrailingSemicolon } from '../utils/SQLParsingUtils';
 import type { DmlOperation } from '../utils/SQLParsingUtils';
 import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import { formatUnknownValue } from '../utils/ResultFormatUtils';
 import { expandListItemViewDeletesSync } from '../WriteSync/ListItemDescendants';
+import { toSqlParameter, toSqlParameters } from '../utils/TypeGuards';
+import type { SqlParameter } from '../Database/QueryValues';
 
 const logger = rootLogger.scope('Preview');
 
 type Row = Record<string, unknown>;
-type SqlAndParams = { sql: string; params?: unknown[] };
+type SqlAndParams = { sql: string; params?: SqlParameter[] };
 type ValidatedStatement = { sql: string; op: DmlOperation; table: string; pkCols: string[] };
 
 export type PreviewResult = {
@@ -49,7 +52,8 @@ export function copyPreviewForApply(result: PreviewResult): PreviewResult {
 export class PreviewService {
   public constructor(private db: Database) {}
 
-  public previewDmlFromSql(sql: string, params: unknown[] = []): PreviewResult {
+  public previewDmlFromSql(sql: string, values: readonly unknown[]): PreviewResult {
+    const params = toSqlParameters(values);
     const statements = splitSqlStatements(sql);
 
     if (statements.length > 1) {
@@ -68,9 +72,8 @@ export class PreviewService {
     }
   }
 
-  private previewSingleStatementDml(sql: string, params: unknown[] = []): PreviewResult {
-    const strippedSql = stripLeadingCte(sql);
-    const op = detectDmlOperation(strippedSql);
+  private previewSingleStatementDml(sql: string, params: SqlParameter[] = []): PreviewResult {
+    const op = detectDmlOperation(sql);
 
     if (!op) throw new Error(ERROR_MESSAGES.DML_UNSUPPORTED_OPERATION);
 
@@ -83,11 +86,11 @@ export class PreviewService {
     return this.previewStatementReadOnly({ sql, op, table, pkCols }, params);
   }
 
-  private previewMultiStatementDml(statements: string[], params: unknown[] = []): PreviewResult {
+  private previewMultiStatementDml(statements: string[], params: SqlParameter[] = []): PreviewResult {
     const validatedStatements: ValidatedStatement[] = [];
 
     for (const stmt of statements) {
-      const op = detectDmlOperation(stripLeadingCte(stmt));
+      const op = detectDmlOperation(stmt);
 
       if (!op) {
         throw new Error(ERROR_MESSAGES.DML_INVALID_STATEMENT(previewStatementLabel(stmt)));
@@ -149,15 +152,15 @@ export class PreviewService {
     }
   }
 
-  private previewStatementReadOnly(statement: ValidatedStatement, params: unknown[]): PreviewResult {
+  private previewStatementReadOnly(statement: ValidatedStatement, params: SqlParameter[]): PreviewResult {
     return this.previewStatementWithSavepoint(statement, params, 'read-only');
   }
 
-  private previewStatementAndApplyToTransaction(statement: ValidatedStatement, params: unknown[]): PreviewResult {
+  private previewStatementAndApplyToTransaction(statement: ValidatedStatement, params: SqlParameter[]): PreviewResult {
     return this.previewStatementWithSavepoint(statement, params, 'apply-to-transaction');
   }
 
-  private previewStatementWithSavepoint(statement: ValidatedStatement, params: unknown[], mode: 'read-only' | 'apply-to-transaction'): PreviewResult {
+  private previewStatementWithSavepoint(statement: ValidatedStatement, params: SqlParameter[], mode: 'read-only' | 'apply-to-transaction'): PreviewResult {
     const applyChanges = mode === 'apply-to-transaction';
     const savepoint = applyChanges ? 'statement_preview' : 'preview';
     const { sql, op, table, pkCols } = statement;
@@ -176,7 +179,7 @@ export class PreviewService {
         this.db.exec(`RELEASE ${savepoint}`);
 
         if (applyChanges) {
-          this.db.run(stripReturningClause(sql), params as (string | number | null | Uint8Array)[]);
+          this.db.run(stripReturningClause(sql), params);
         }
 
         return {
@@ -187,17 +190,18 @@ export class PreviewService {
         };
       }
 
-      let returningList = buildReturningList(pkCols, true);
-      let affected: Row[];
+      const returning = [...pkCols.map(quoteIdentifier), '*'].join(', ');
+      let prepared: Statement;
 
       try {
-        affected = selectRows(this.db, appendOrReplaceReturning(sql, returningList), params);
+        prepared = this.db.prepare(appendOrReplaceReturning(sql, `rowid, ${returning}`));
       }
-      catch {
-        returningList = buildReturningList(pkCols, false);
-        affected = selectRows(this.db, appendOrReplaceReturning(sql, returningList), params);
+      catch (error) {
+        if (getErrorMessage(error) !== 'no such column: rowid') throw error;
+        prepared = this.db.prepare(appendOrReplaceReturning(sql, returning));
       }
 
+      const affected = readRowsAndFree(prepared, params);
       const rowids = tryCollectRowids(affected);
       const ids = affected.map(r => pkCols.map(c => r[c]));
 
@@ -214,7 +218,7 @@ export class PreviewService {
       this.db.exec(`RELEASE ${savepoint}`);
 
       if (applyChanges) {
-        this.db.run(stripReturningClause(sql), params as (string | number | null | Uint8Array)[]);
+        this.db.run(stripReturningClause(sql), params);
       }
 
       return {
@@ -256,10 +260,10 @@ export class PreviewService {
       return { before: affected, after: [] };
     }
 
-    const before = fetchByIds(this.db, table, pkCols, ids, rowids, true);
+    const before = fetchByIds(this.db, table, pkCols, ids, rowids);
 
     if (before.length === 0 && affected.length > 0) {
-      before.push(...this.fetchViewRowsByStableKeys(table, affected));
+      return { before: this.fetchViewRowsByStableKeys(table, affected), after: affected };
     }
 
     return { before, after: affected };
@@ -276,9 +280,9 @@ export class PreviewService {
 
     for (const affectedRow of affected) {
       const conditions = viewKeyColumns.map(col => `${quoteIdentifier(col)} = ?`).join(' AND ');
-      const values = viewKeyColumns.map(col => affectedRow[col]);
+      const values = viewKeyColumns.map(col => toSqlParameter(affectedRow[col]));
 
-      before.push(...selectRows(this.db, `SELECT * FROM ${quoteIdentifier(table)} WHERE ${conditions}`, values));
+      for (const row of selectRows(this.db, `SELECT * FROM ${quoteIdentifier(table)} WHERE ${conditions}`, values)) before.push(row);
     }
 
     return before;
@@ -322,11 +326,13 @@ export class PreviewService {
   }
 }
 
-function selectRows(db: Database, sql: string, params: unknown[] = []): Row[] {
-  const stmt = db.prepare(sql);
+function selectRows(db: Database, sql: string, params: SqlParameter[] = []): Row[] {
+  return readRowsAndFree(db.prepare(sql), params);
+}
 
+function readRowsAndFree(stmt: Statement, params: SqlParameter[]): Row[] {
   try {
-    stmt.bind(params as (string | number | null | Uint8Array)[]);
+    stmt.bind(params);
 
     return collectStatementRows(stmt);
   } finally {
@@ -334,29 +340,8 @@ function selectRows(db: Database, sql: string, params: unknown[] = []): Row[] {
   }
 }
 
-function buildReturningList(pkCols: string[], tryRowid: boolean): string {
-  const parts: string[] = [];
-
-  if (tryRowid) parts.push("rowid");
-
-  for (const c of pkCols) {
-    parts.push(quoteIdentifier(c));
-  }
-
-  parts.push("*");
-
-  return parts.join(", ");
-}
-
-function executeDeleteAndCaptureRows(db: Database, table: string, sql: string, params: unknown[]): Row[] {
+function executeDeleteAndCaptureRows(db: Database, table: string, sql: string, params: SqlParameter[]): Row[] {
   const columns = getTableColumns(db, table);
-
-  if (columns.length === 0) {
-    db.run(stripReturningClause(sql), params as (string | number | null | Uint8Array)[]);
-
-    return [];
-  }
-
   const suffix = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
   const captureTable = `_vq_preview_delete_capture_${suffix}`;
   const captureTrigger = `_vq_preview_delete_trigger_${suffix}`;
@@ -373,15 +358,14 @@ BEGIN
   VALUES (${oldValueList});
 END;`);
 
-  db.run(stripReturningClause(sql), params as (string | number | null | Uint8Array)[]);
+  db.run(stripReturningClause(sql), params);
 
   return selectRows(db, `SELECT * FROM ${quoteIdentifier(captureTable)}`);
 }
 
 function getTableColumns(db: Database, table: string): string[] {
   return selectRows(db, `PRAGMA table_info(${quoteIdentifier(table)})`)
-    .map(row => row.name)
-    .filter((name): name is string => typeof name === 'string' && name.length > 0);
+    .map(row => String(row.name));
 }
 
 function getSchemaObjectType(db: Database, table: string): string | null {
@@ -406,56 +390,19 @@ function tryCollectRowids(rows: Row[]): number[] {
   return out;
 }
 
-function fetchByIds(db: Database, table: string, pkCols: string[], ids: unknown[][], rowids: number[], preferRowids: boolean = false): Row[] {
-  if (preferRowids && rowids.length) {
+function fetchByIds(db: Database, table: string, pkCols: string[], ids: unknown[][], rowids: number[]): Row[] {
+  if (rowids.length) {
     const sql = `SELECT * FROM ${quoteIdentifier(table)} WHERE rowid IN (${qMarks(rowids.length)})`;
 
     return selectRows(db, sql, rowids);
   }
 
   if (ids.length && pkCols.length) {
-    const hasNulls = ids.some(t => t.some(v => v === null));
+    const cols = pkCols.map(quoteIdentifier).join(", ");
+    const placeholders = ids.map(t => `(${qMarks(t.length)})`).join(", ");
+    const sql = `SELECT * FROM ${quoteIdentifier(table)} WHERE (${cols}) IN (${placeholders})`;
 
-    if (hasNulls) {
-      const conditions: string[] = [];
-      const allParams: unknown[] = [];
-
-      for (const tuple of ids) {
-        const parts: string[] = [];
-
-        for (let i = 0; i < pkCols.length; i++) {
-          const col = quoteIdentifier(pkCols[i]);
-
-          if (tuple[i] === null) {
-            parts.push(`${col} IS NULL`);
-          }
-          else {
-            parts.push(`${col} = ?`);
-            allParams.push(tuple[i]);
-          }
-        }
-
-        conditions.push(`(${parts.join(' AND ')})`);
-      }
-
-      const sql = `SELECT * FROM ${quoteIdentifier(table)} WHERE ${conditions.join(' OR ')}`;
-
-      return selectRows(db, sql, allParams);
-    }
-    else {
-      const cols = pkCols.map(quoteIdentifier).join(", ");
-      const placeholders = ids.map(t => `(${qMarks(t.length)})`).join(", ");
-      const flatParams = ids.flat();
-      const sql = `SELECT * FROM ${quoteIdentifier(table)} WHERE (${cols}) IN (${placeholders})`;
-
-      return selectRows(db, sql, flatParams);
-    }
-  }
-
-  if (rowids.length) {
-    const sql = `SELECT * FROM ${quoteIdentifier(table)} WHERE rowid IN (${qMarks(rowids.length)})`;
-
-    return selectRows(db, sql, rowids);
+    return selectRows(db, sql, toSqlParameters(ids.flat()));
   }
 
   return [];
@@ -470,15 +417,10 @@ function extractTargetTableViaExplain(db: Database, sql: string): string | null 
   const syntaxTarget = extractDmlTargetTable(sql);
 
   if (syntaxTarget) {
-    try {
-      const viewCheck = selectRows(db, `SELECT name FROM sqlite_schema WHERE name = ? COLLATE NOCASE AND type = 'view' LIMIT 1`, [syntaxTarget])[0];
+    const viewCheck = selectRows(db, `SELECT name FROM sqlite_schema WHERE name = ? COLLATE NOCASE AND type = 'view' LIMIT 1`, [syntaxTarget])[0];
 
-      if (viewCheck) {
-        return String(viewCheck.name);
-      }
-    }
-    catch (error) {
-      logger.warn('Could not check whether the target is a view', error);
+    if (viewCheck) {
+      return String(viewCheck.name);
     }
   }
 

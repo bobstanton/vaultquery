@@ -1,5 +1,6 @@
-import type { SqlParameter as SqlParam } from './QueryValues';
+import type { QueryRow, SqlParameter as SqlParam } from './QueryValues';
 import { queryRowBytes } from './QueryValues';
+import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
 
 export interface SqlStatement {
   sql: string;
@@ -11,7 +12,7 @@ interface SqlRunner {
 }
 
 interface SqlReader {
-  all(sql: string, params?: SqlParam[]): Promise<Record<string, unknown>[]>;
+  all(sql: string, params?: SqlParam[]): Promise<QueryRow[]>;
 }
 
 export const PROVIDER_UPSERT_BATCH_SIZE = 100;
@@ -55,7 +56,7 @@ export async function relationExists(database: SqlReader, name: string, options:
   const rows = options.matchViewsCaseInsensitive
     ? await database.all(
         "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = ? LIMIT 1",
-        [name.toLowerCase()]
+        [sqliteIdentifierKey(name)]
       )
     : await database.all(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",

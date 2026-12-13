@@ -1,6 +1,7 @@
 import type { Statement, QueryExecResult } from 'sql.js';
+import type { QueryRow, QueryValue } from './QueryValues';
 
-type StatementRow = Record<string, unknown>;
+type StatementRow = QueryRow;
 type StatementParam = string | number | null | Uint8Array;
 type MultiRowInsertRunner = (sql: string, params: StatementParam[]) => void;
 
@@ -19,41 +20,35 @@ export function queryStatementValues(stmt: Statement, params: StatementParam[] =
 
 export function collectStatementRows(stmt: Statement): StatementRow[] {
   const results: StatementRow[] = [];
+
+  if (!stmt.step()) return results;
   const columnNames = stmt.getColumnNames();
 
-  while (stmt.step()) {
-    const values = stmt.get();
-
-    results.push(rowFromStatementValues(columnNames, values));
-  }
+  do {
+    results.push(rowFromStatementValues(columnNames, stmt.get()));
+  } while (stmt.step());
 
   return results;
 }
 
-export function runPreparedStatement(stmt: Statement, params: StatementParam[] = [], onResetError?: (error: unknown) => void): void {
-  withPreparedStatement(stmt, params, () => { stmt.step(); }, onResetError);
+export function runPreparedStatement(stmt: Statement, params: StatementParam[] = []): void {
+  withPreparedStatement(stmt, params, () => { stmt.step(); });
 }
 
-export function queryStatementRows(stmt: Statement, params: StatementParam[] = [], onResetError?: (error: unknown) => void): StatementRow[] {
-  return withPreparedStatement(stmt, params, () => collectStatementRows(stmt), onResetError);
+export function queryStatementRows(stmt: Statement, params: StatementParam[] = []): StatementRow[] {
+  return withPreparedStatement(stmt, params, () => collectStatementRows(stmt));
 }
 
-function withPreparedStatement<T>(stmt: Statement, params: StatementParam[], work: () => T, onResetError?: (error: unknown) => void): T {
+function withPreparedStatement<T>(stmt: Statement, params: StatementParam[], work: () => T): T {
   try {
     if (params.length > 0) {
       stmt.bind(params);
     }
 
-    const results = work();
-
-    stmt.reset();
-
-    return results;
+    return work();
   }
-  catch (error) {
-    resetStatement(stmt, onResetError);
-
-    throw error;
+  finally {
+    stmt.reset();
   }
 }
 
@@ -85,16 +80,7 @@ export function runMultiRowInsertBatches(cache: Map<string, string>, baseSQL: st
   }
 }
 
-function resetStatement(stmt: Statement, onResetError?: (error: unknown) => void): void {
-  try {
-    stmt.reset();
-  }
-  catch (error) {
-    onResetError?.(error);
-  }
-}
-
-export function rowFromStatementValues(columnNames: string[], values: unknown[]): StatementRow {
+export function rowFromStatementValues(columnNames: string[], values: readonly QueryValue[]): StatementRow {
   const row: StatementRow = {};
 
   for (let i = 0; i < columnNames.length; i++) {

@@ -95,6 +95,7 @@ export interface ParsedQuery {
     options?: Record<string, unknown>;
   };
   template?: string;
+  parameters?: unknown;
 }
 
 export interface UserViewData {

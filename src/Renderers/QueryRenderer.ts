@@ -56,7 +56,7 @@ export class QueryRenderer {
 
     if (outputKind === 'calendar') {
       this.prepareNonGridRender(context);
-      CalendarRenderer.render(context, CalendarRenderer.parseConfig(parsed.output?.options));
+      await CalendarRenderer.render(context, CalendarRenderer.parseConfig(parsed.output?.options));
       container.addClass('vaultquery-calendar-output');
       this.addOutputButtons(context);
 
@@ -108,6 +108,6 @@ export class QueryRenderer {
 
   private static prepareNonGridRender(context: RenderContext): void {
     SlickGridRenderer.cleanupContainer(context.container);
-    registerQueryRefresh(context, false);
+    registerQueryRefresh(context);
   }
 }

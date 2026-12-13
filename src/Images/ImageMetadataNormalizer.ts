@@ -19,10 +19,24 @@ export interface NormalizedImage {
   tagCount: number;
 }
 
-const EMPTY_IMAGE_FACTS = Object.fromEntries(IMAGE_FACT_FIELDS.map(({ name }) => [name, null])) as ImageFacts;
+function isCompleteFacts(facts: Partial<ImageFacts>): facts is ImageFacts {
+  return IMAGE_FACT_FIELDS.every(({ name }) => name in facts);
+}
 
 export function emptyImageFacts(): ImageFacts {
-  return { ...EMPTY_IMAGE_FACTS };
+  const facts: Partial<ImageFacts> = {};
+
+  for (const { name } of IMAGE_FACT_FIELDS) facts[name] = null;
+
+  if (isCompleteFacts(facts)) return facts;
+
+  throw new Error('Image fact fields were not all set');
+}
+
+const isSection = (value: unknown): value is Section => typeof value === 'object' && value !== null;
+
+function field(tag: unknown, name: string): unknown {
+  return typeof tag === 'object' && tag !== null ? Reflect.get(tag, name) : undefined;
 }
 
 /** Coordinates go to Places as text, so they must never reach exponential notation, which its parser rejects. */
@@ -54,10 +68,10 @@ export function normalizeHeaderDimensions(header: HeaderDimensions): NormalizedI
 }
 
 export function normalizeImageTags(tags: ExpandedTags): NormalizedImage {
-  const sections = tags as unknown as Record<string, Section | undefined>;
+  const sections: Record<string, Section | undefined> = Object.fromEntries(Object.entries(tags).map(([name, section]: [string, unknown]) => [name, isSection(section) ? section : undefined]));
   const facts = emptyImageFacts();
   const exif = sections.exif, xmp = sections.xmp, iptc = sections.iptc, icc = sections.icc;
-  const gps = sections.gps as unknown as { Latitude?: number; Longitude?: number; Altitude?: number } | undefined;
+  const gps = sections.gps;
 
   const fileType = text(sections.file?.FileType);
 
@@ -108,9 +122,9 @@ export function normalizeImageTags(tags: ExpandedTags): NormalizedImage {
 
   facts.flash_fired = flash === null ? null : flash & 1;
 
-  facts.latitude = finite(gps?.Latitude);
-  facts.longitude = finite(gps?.Longitude);
-  facts.altitude = first(finite(gps?.Altitude), number(exif?.GPSAltitude));
+  facts.latitude = finite(field(gps, 'Latitude'));
+  facts.longitude = finite(field(gps, 'Longitude'));
+  facts.altitude = first(finite(field(gps, 'Altitude')), number(exif?.GPSAltitude));
   facts.location = formatCoordinatePair(facts.latitude, facts.longitude);
   facts.gps_direction = number(exif?.GPSImgDirection);
   facts.gps_direction_ref = firstArrayValue(exif?.GPSImgDirectionRef);
@@ -198,12 +212,12 @@ function readKeywords(xmp: Section | undefined, iptc: Section | undefined): stri
     }
   };
 
-  const subject = xmp?.subject as { value?: unknown; description?: unknown } | undefined;
+  const subject = xmp?.subject;
 
-  if (subject) { add(subject.value); if (!collected.length) add(subject.description); }
-  const keywords = iptc?.Keywords as { value?: unknown; description?: unknown } | undefined;
+  if (subject) { add(field(subject, 'value')); if (!collected.length) add(field(subject, 'description')); }
+  const keywords = iptc?.Keywords;
 
-  if (keywords) { add(keywords.value); if (!collected.length) add(keywords.description); }
+  if (keywords) { add(field(keywords, 'value')); if (!collected.length) add(field(keywords, 'description')); }
   const unique = [...new Set(collected)];
 
   return unique.length ? JSON.stringify(unique) : null;
@@ -237,7 +251,7 @@ function offsetMinutes(offset: string): number {
 
 function readGpsTime(exif: Section | undefined): number | null {
   const stamp = firstArrayValue(exif?.GPSDateStamp) ?? text(exif?.GPSDateStamp);
-  const time = exif?.GPSTimeStamp as { value?: unknown; description?: unknown } | undefined;
+  const time = exif?.GPSTimeStamp;
 
   if (!stamp) return null;
   const date = /^(\d{4})[:-](\d{2})[:-](\d{2})/.exec(stamp.trim());
@@ -249,11 +263,12 @@ function readGpsTime(exif: Section | undefined): number | null {
   return Number.isFinite(utc) ? utc : null;
 }
 
-function readTimeParts(time: { value?: unknown; description?: unknown } | undefined): [number, number, number] {
-  const description = typeof time?.description === 'string' ? /(\d{1,2}):(\d{2}):(\d{2})/.exec(time.description) : null;
+function readTimeParts(time: unknown): [number, number, number] {
+  const written = field(time, 'description');
+  const description = typeof written === 'string' ? /(\d{1,2}):(\d{2}):(\d{2})/.exec(written) : null;
 
   if (description) return [Number(description[1]), Number(description[2]), Number(description[3])];
-  const value = time?.value;
+  const value = field(time, 'value');
 
   if (Array.isArray(value) && value.length === 3) {
     const parts = value.map(part => Array.isArray(part) && part.length === 2 && part[1] ? Number(part[0]) / Number(part[1]) : Number(part));
@@ -293,21 +308,22 @@ function number(tag: TagValue): number | null {
 function rawNumber(tag: TagValue): number | null {
   if (typeof tag === 'number') return tag;
   if (!tag || typeof tag !== 'object') return null;
-  const value = (tag as { value?: unknown }).value;
+  const value = field(tag, 'value');
 
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
 
-  if (Array.isArray(value) && value.length === 2 && value.every(part => typeof part === 'number')) {
-    const [numerator, denominator] = value as [number, number];
+  if (Array.isArray(value) && value.length === 2) {
+    const numerator: unknown = value[0];
+    const denominator: unknown = value[1];
 
-    return denominator === 0 ? null : numerator / denominator;
+    if (typeof numerator === 'number' && typeof denominator === 'number') return denominator === 0 ? null : numerator / denominator;
   }
 
   return null;
 }
 
 function firstArrayValue(tag: TagValue): string | null {
-  const value = (tag as { value?: unknown } | undefined)?.value;
+  const value = field(tag, 'value');
 
   if (typeof value === 'string') return value;
   if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
@@ -315,7 +331,7 @@ function firstArrayValue(tag: TagValue): string | null {
   return null;
 }
 
-const finite = (value: number | undefined): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const finite = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
 
 function trimmed(value: string | null): string | null {
   const text = value?.trim();

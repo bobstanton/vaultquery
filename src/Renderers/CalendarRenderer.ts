@@ -1,13 +1,10 @@
 import { INFO_MESSAGES } from '../utils/ErrorMessages';
-import { Calendar } from '@fullcalendar/core';
-import type { CalendarOptions, EventClickArg, EventInput, EventMountArg } from '@fullcalendar/core';
-import dayGridPlugin from '@fullcalendar/daygrid';
-import interactionPlugin from '@fullcalendar/interaction';
-import timeGridPlugin from '@fullcalendar/timegrid';
+import type { Calendar, CalendarOptions, EventClickArg, EventInput, EventMountArg, PluginDef } from '@fullcalendar/core';
 import type { RenderContext } from './BaseRenderer';
-import { parseBooleanOptionOrNull, parseCssDimensionOrNull } from '../utils/ConfigParsingUtils';
-import { formatUnknownValue } from '../utils/ResultFormatUtils';
+import { parseBooleanOptionOrNull, parseCssDimension } from '../utils/ConfigParsingUtils';
+import { epochMilliseconds, formatUnknownValue, toFiniteNumber } from '../utils/ResultFormatUtils';
 import { CALENDAR_OPTION_BOUNDS } from '../Constants/BlockConfigCatalog';
+import { isOneOf } from '../Database/QueryValues';
 
 declare const activeWindow: Window;
 
@@ -32,8 +29,8 @@ interface CalendarEvent {
 interface CalendarConfig {
   initialView?: 'dayGridMonth' | 'timeGridWeek' | 'timeGridDay';
   initialDate?: string;
-  height?: string | number;
-  contentHeight?: string | number;
+  height?: string;
+  contentHeight?: string;
   aspectRatio?: number;
   expandRows?: boolean;
   firstDay?: 0 | 1 | 2 | 3 | 4 | 5 | 6;
@@ -88,6 +85,8 @@ interface ResponsiveCalendarConfig {
   skipBlankPeriods: boolean;
 }
 
+const WEEKDAYS = [0, 1, 2, 3, 4, 5, 6] as const;
+
 const DEFAULT_FIELDS = {
   date: ['date'],
   endDate: ['end_date', 'enddate'],
@@ -124,29 +123,18 @@ export class CalendarRenderer {
     if (typeof options?.initialview === 'string') config.initialView = this.parseInitialView(options.initialview);
     if (typeof options?.initialdate === 'string') config.initialDate = options.initialdate.trim();
 
-    set('height', parseCssDimensionOrNull(options?.height, {
-      allowNumber: true,
-      allowAuto: true,
-      bareNumber: 'number',
-      units: ['px', 'em', 'rem', 'vh', 'vw', '%'],
-    }));
+    set('height', parseCssDimension(options?.height, ['auto']) ?? null);
+    set('contentHeight', parseCssDimension(options?.contentheight, ['auto']) ?? null);
 
-    set('contentHeight', parseCssDimensionOrNull(options?.contentheight, {
-      allowNumber: true,
-      allowAuto: true,
-      bareNumber: 'number',
-      units: ['px', 'em', 'rem', 'vh', 'vw', '%'],
-    }));
+    const aspectRatio = toFiniteNumber(options?.aspectratio);
 
-    const aspectRatio = this.parseNumberOption(options?.aspectratio);
-
-    if (aspectRatio !== null && aspectRatio > 0) set('aspectRatio', aspectRatio);
+    if (aspectRatio !== undefined && aspectRatio > 0) set('aspectRatio', aspectRatio);
 
     set('expandRows', parseBooleanOptionOrNull(options?.expandrows));
 
     const firstDay = this.parseBoundedOption(options?.firstday, 'firstDay');
 
-    if (firstDay !== null) set('firstDay', firstDay as CalendarConfig['firstDay']);
+    set('firstDay', isOneOf(WEEKDAYS, firstDay) ? firstDay : null);
 
     set('weekNumbers', parseBooleanOptionOrNull(options?.weeknumbers));
 
@@ -170,8 +158,11 @@ export class CalendarRenderer {
     return config;
   }
 
-  static render(context: RenderContext, config: CalendarConfig): void {
+  static async render(context: RenderContext, config: CalendarConfig): Promise<void> {
     const { container, results, openFile } = context;
+    const [{ Calendar }, { default: dayGridPlugin }, { default: timeGridPlugin }] = await Promise.all([
+      import('@fullcalendar/core'), import('@fullcalendar/daygrid'), import('@fullcalendar/timegrid'),
+    ]);
 
     this.destroyExistingInstance(container);
     container.empty();
@@ -197,7 +188,7 @@ export class CalendarRenderer {
     }
 
     const calendarRef: CalendarReference = {};
-    const { options, responsiveConfig } = this.createCalendarOptions(normalized, config, openFile, root, calendarRef);
+    const { options, responsiveConfig } = this.createCalendarOptions(normalized, config, openFile, root, calendarRef, [dayGridPlugin, timeGridPlugin]);
     const calendar = new Calendar(root, options);
 
     calendarRef.current = calendar;
@@ -258,7 +249,7 @@ export class CalendarRenderer {
         ? this.toBoolean(row[allDayColumn])
         : (!normalizedRange.start.hasTime && !normalizedRange.end?.hasTime);
 
-      const sortOrderValue = sortOrderColumn ? this.parseNumberOption(row[sortOrderColumn]) : null;
+      const sortOrderValue = sortOrderColumn ? toFiniteNumber(row[sortOrderColumn]) : undefined;
 
       events.push({
         start: normalizedRange.start.value,
@@ -275,7 +266,7 @@ export class CalendarRenderer {
         startHasTime: normalizedRange.start.hasTime,
         endHasTime: normalizedRange.end?.hasTime ?? false,
         inclusiveEndDateOnly: allDay && !normalizedRange.start.hasTime && !normalizedRange.end?.hasTime,
-        sortOrder: sortOrderValue ?? undefined,
+        sortOrder: sortOrderValue,
       });
     }
 
@@ -286,7 +277,7 @@ export class CalendarRenderer {
     return events;
   }
 
-  private static createCalendarOptions(events: CalendarEvent[], config: CalendarConfig, openFile: (path: string) => void, root: HTMLElement, calendarRef: CalendarReference): { options: CalendarOptions; responsiveConfig: ResponsiveCalendarConfig } {
+  private static createCalendarOptions(events: CalendarEvent[], config: CalendarConfig, openFile: (path: string) => void, root: HTMLElement, calendarRef: CalendarReference, plugins: PluginDef[]): { options: CalendarOptions; responsiveConfig: ResponsiveCalendarConfig } {
     const initialDate = this.resolveInitialDate(config.initialDate, events);
     const desktopMonthViewName = config.visibleWeeks ? this.VISIBLE_WEEKS_VIEW : 'dayGridMonth';
 
@@ -325,7 +316,7 @@ export class CalendarRenderer {
     const initialView = this.resolvePreferredView(false, responsiveConfig);
 
     const options: CalendarOptions = {
-      plugins: [dayGridPlugin, timeGridPlugin, interactionPlugin],
+      plugins,
       initialView,
       initialDate,
       firstDay,
@@ -443,45 +434,26 @@ export class CalendarRenderer {
     if (config.slotMaxTime !== undefined) options.slotMaxTime = config.slotMaxTime;
     if (config.slotDuration !== undefined) options.slotDuration = config.slotDuration;
 
-    if (!config.visibleWeeks && !config.mobileVisibleDays && hasTimedEvents) {
-      delete options.views;
-    } else if (
-      !config.visibleWeeks &&
-      !config.mobileVisibleDays &&
-      options.views &&
-      !(this.ALL_DAY_WEEK_VIEW in options.views)
-    ) {
-      delete options.views;
-    }
-
     return { options, responsiveConfig };
   }
 
   private static watchCalendarSize(container: HTMLElement, root: HTMLElement, instance: CalendarInstance): void {
-    const ResizeObserverCtor = root.ownerDocument.defaultView?.ResizeObserver;
+    instance.resizeObserver = new ResizeObserver((entries) => {
+      if (entries.some(entry => entry.contentRect.width > 0)) {
+        this.scheduleCalendarSizeUpdate(container, root, instance);
+      }
+    });
 
-    if (ResizeObserverCtor) {
-      instance.resizeObserver = new ResizeObserverCtor((entries) => {
-        if (entries.some(entry => entry.contentRect.width > 0)) {
-          this.scheduleCalendarSizeUpdate(container, root, instance);
-        }
-      });
+    instance.resizeObserver.observe(root);
+    instance.resizeObserver.observe(container);
 
-      instance.resizeObserver.observe(root);
-      instance.resizeObserver.observe(container);
-    }
+    instance.intersectionObserver = new IntersectionObserver((entries) => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        this.scheduleCalendarSizeUpdate(container, root, instance);
+      }
+    }, { threshold: 0, rootMargin: '100px' });
 
-    const IntersectionObserverCtor = root.ownerDocument.defaultView?.IntersectionObserver;
-
-    if (IntersectionObserverCtor) {
-      instance.intersectionObserver = new IntersectionObserverCtor((entries) => {
-        if (entries.some(entry => entry.isIntersecting)) {
-          this.scheduleCalendarSizeUpdate(container, root, instance);
-        }
-      }, { threshold: 0, rootMargin: '100px' });
-
-      instance.intersectionObserver.observe(root);
-    }
+    instance.intersectionObserver.observe(root);
   }
 
   private static scheduleCalendarSizeUpdate(container: HTMLElement, root: HTMLElement, instance: CalendarInstance): void {
@@ -960,8 +932,7 @@ export class CalendarRenderer {
   }
 
   private static normalizeTimestamp(value: number): NormalizedTemporalValue | null {
-    const milliseconds = value < 1_000_000_000_000 ? value * 1000 : value;
-    const parsed = new Date(milliseconds);
+    const parsed = new Date(epochMilliseconds(value));
 
     if (Number.isNaN(parsed.getTime())) {
       return null;
@@ -1060,20 +1031,6 @@ export class CalendarRenderer {
 
   private static parseIntegerOrBooleanOption(value: unknown, min: number): boolean | number | null {
     return this.parseBoundedIntegerOption(value, min) ?? parseBooleanOptionOrNull(value);
-  }
-
-  private static parseNumberOption(value: unknown): number | null {
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      return value;
-    }
-
-    if (typeof value === 'string') {
-      const parsed = Number(value.trim());
-
-      return Number.isFinite(parsed) ? parsed : null;
-    }
-
-    return null;
   }
 
   private static parseDurationOption(value: unknown): string | null {

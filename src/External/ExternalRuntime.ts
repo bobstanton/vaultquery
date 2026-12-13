@@ -5,11 +5,15 @@ import { capacitorFileSystem } from './CapacitorFileSystem';
 import type { ExternalFileSystem } from './ExternalRootService';
 import type { ExternalRootRuntime } from './ExternalRootService';
 import type { ExternalWatch } from './ExternalRootService';
+import type { ExternalWatchListener } from './ExternalRootService';
 
 interface NodeFileSystemAccess {
-  fs?: { watch?: unknown };
-  fsPromises?: Record<string, unknown>;
+  fs: unknown;
+  fsPromises: unknown;
 }
+
+type NodeFilePromises = Pick<ExternalFileSystem, 'readdir' | 'stat' | 'realpath' | 'open'>;
+type NodeWatch = (path: string, options: { recursive: boolean }, listener: ExternalWatchListener) => WatchHandle;
 
 interface WatchHandle {
   close(): void;
@@ -40,38 +44,41 @@ function fileSystem(app: App): ExternalFileSystem | undefined {
 function nodeAccess(app: App): NodeFileSystemAccess | undefined {
   if (!Platform.isDesktopApp) return undefined;
 
-  return app.vault.adapter as unknown as NodeFileSystemAccess;
+  const adapter = app.vault.adapter;
+
+  return { fs: 'fs' in adapter ? adapter.fs : undefined, fsPromises: 'fsPromises' in adapter ? adapter.fsPromises : undefined };
+}
+
+function isNodeFilePromises(value: unknown): value is NodeFilePromises {
+  return typeof value === 'object' && value !== null && ['readdir', 'stat', 'realpath', 'open'].every(name => typeof Reflect.get(value, name) === 'function');
+}
+
+function isNodeWatch(value: unknown): value is NodeWatch {
+  return typeof value === 'function';
 }
 
 function nodeFileSystem(app: App): ExternalFileSystem | undefined {
   const promises = nodeAccess(app)?.fsPromises;
 
-  if (!promises) return undefined;
-
-  const call = <T>(name: string, ...args: unknown[]): Promise<T> => {
-    const method = promises[name];
-
-    if (typeof method !== 'function') throw new Error(`The file system does not provide ${name}.`);
-
-    return (method as (...values: unknown[]) => Promise<T>).call(promises, ...args);
-  };
+  if (!isNodeFilePromises(promises)) return undefined;
 
   return {
-    readdir: (path, options) => call('readdir', path, options),
-    stat: path => call('stat', path),
-    realpath: path => call('realpath', path),
-    open: (path, flags) => call('open', path, flags),
+    readdir: (path, options) => promises.readdir(path, options),
+    stat: path => promises.stat(path),
+    realpath: path => promises.realpath(path),
+    open: (path, flags) => promises.open(path, flags),
     readFile: async path => new Uint8Array(await FileSystemAdapter.readLocalFile(path)),
   };
 }
 
 function watch(app: App): ExternalWatch | undefined {
-  const watcher = nodeAccess(app)?.fs?.watch;
+  const fs = nodeAccess(app)?.fs;
+  const watcher: unknown = typeof fs === 'object' && fs !== null ? Reflect.get(fs, 'watch') : undefined;
 
-  if (typeof watcher !== 'function') return undefined;
+  if (!isNodeWatch(watcher)) return undefined;
 
   return (path, options, listener, onError) => {
-    const handle = (watcher as (...values: unknown[]) => WatchHandle)(path, options, listener);
+    const handle = watcher(path, options, listener);
 
     handle.on?.('error', error => {
       try {

@@ -1,4 +1,4 @@
-import { assertTextResults, delimitedHeaderLine, delimitedRowLine, formatResultsAsDelimited, formatResultsAsMarkdown, markdownHeaderLines, markdownRowLine, resultColumns, scalarFromResults } from './ResultFormatUtils';
+import { assertTextResults, delimitedHeaderLine, delimitedRowLine, formatResultsAsDelimited, markdownHeaderLines, markdownRowLine, resultColumns, scalarFromResults } from './ResultFormatUtils';
 
 export type ExportFormat = 'json' | 'csv' | 'tsv' | 'md' | 'scalar';
 
@@ -25,27 +25,10 @@ function project(results: Record<string, unknown>[], columns: readonly string[])
 
 export function formatResults(results: Record<string, unknown>[], format: ExportFormat, options: ResultFormatOptions = {}): string {
   assertTextResults(results);
-  const dataFileColumns = options.dataFileColumns;
-  const columns = options.columns ?? dataFileColumns;
 
-  if (format === 'json') {
-    return JSON.stringify(options.columns ? project(results, options.columns) : results, null, 2);
-  }
+  if (format === 'tsv') return formatResultsAsDelimited(results, '\t', { columns: options.columns ?? options.dataFileColumns });
 
-  if (format === 'csv') {
-    return formatResultsAsDelimited(results, ',', { columns, preserveText: Boolean(dataFileColumns) });
-  }
-
-  if (format === 'tsv') {
-    return formatResultsAsDelimited(results, '\t', { columns });
-  }
-
-  if (format === 'md') {
-    return formatResultsAsMarkdown(results, { formatValues: !dataFileColumns, scanAllRows: true,
-      columns: columns ? [...columns] : undefined, escapeColumnNames: Boolean(dataFileColumns) });
-  }
-
-  return scalarFromResults(results);
+  return format === 'scalar' ? scalarFromResults(results) : [...exportChunks(results, format, options)].join('');
 }
 
 export const EXPORT_CHUNK_ROWS = 1_000;

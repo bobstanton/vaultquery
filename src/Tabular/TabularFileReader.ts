@@ -1,7 +1,7 @@
 import { sha256Hex } from '../utils/Sha256';
 import { DataFileError, dataFileFormat } from './TabularTypes';
 import type { TabularDocument, TabularParseLimits } from './TabularTypes';
-import { checkDataFileSize, dataFileParseLimits } from './TabularLimits';
+import { checkDataFileSize } from './TabularLimits';
 import { decodeDataFileBytes } from './TabularByteDecoder';
 import { getErrorMessage } from '../utils/ErrorMessages';
 
@@ -32,7 +32,7 @@ export function vaultDataFileSource(adapter: DataFileAdapter, path: string, befo
   };
 }
 
-export async function readDataFileBytes(file: DataFileSource, limits: TabularParseLimits = dataFileParseLimits()): Promise<{ bytes: ArrayBuffer; mtime: number; revision: string }> {
+export async function readDataFileBytes(file: DataFileSource, limits: TabularParseLimits): Promise<{ bytes: ArrayBuffer; mtime: number; revision: string }> {
   const read = async <T>(operation: () => Promise<T>): Promise<T> => {
     try {
       return await operation();
@@ -60,7 +60,7 @@ export async function readDataFileBytes(file: DataFileSource, limits: TabularPar
   return { bytes, mtime: after.mtime, revision };
 }
 
-export async function readDataFile(file: DataFileSource, limits: TabularParseLimits = dataFileParseLimits()): Promise<{ document: TabularDocument; mtime: number; revision: string }> {
+export async function readDataFile(file: DataFileSource, limits: TabularParseLimits): Promise<{ document: TabularDocument; mtime: number; revision: string }> {
   const { bytes, mtime, revision } = await readDataFileBytes(file, limits);
 
   return { document: decodeDataFileBytes(bytes, file.path, dataFileFormat(file.path), limits), mtime, revision };

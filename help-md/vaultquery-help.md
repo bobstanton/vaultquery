@@ -11,6 +11,7 @@ title: VaultQuery Help
 - `vaultquery-chart` - Render query results as a chart
 - `vaultquery-calendar` - Render query results as a calendar
 - `vaultquery-markdown` - Render query results as a Markdown table
+- `vaultquery-parameters` - Declare query parameters for the whole note and render their controls
 - `vaultquery-schema` - Display VaultQuery schema as Markdown tables
 - `vaultquery-view` - Define custom SQL view for use in other queries
 - `vaultquery-function` - Define custom SQL functions in JavaScript for use in queries
@@ -312,6 +313,57 @@ SELECT * FROM recent_notes WHERE title LIKE '%project%'
 
 Set the view preview row limit in settings (default: 10; 0 disables previews). More examples are available in `vaultquery-examples`.
 
+# Query parameters
+
+~~~vaultquery
+SELECT path, title FROM notes
+WHERE path LIKE '{parameter.folder}%'
+LIMIT {parameter.limit}
+queryParameters:
+  - name: limit
+    type: int
+    min: 1
+    max: 50
+    default: 10
+  - name: folder
+    type: enum
+    optionsQuery: SELECT DISTINCT rtrim(path, replace(path, '/', '')) AS folder FROM notes WHERE folder <> '' ORDER BY folder
+~~~
+
+A `queryParameters:` section adds controls above the results. Changing one re-runs the query. Values reset when Obsidian restarts.
+
+| Setting           | Description                                                                                                                  | Examples                     |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| name              | Required. Referenced as `{parameter.name}`                                                                                   | `limit`                      |
+| type              | **string**, int, float, boolean, date, datetime, time, enum, list                                                            | `int`                        |
+| control           | Inferred when omitted. slider, range, number, text, combobox, dropdown, segmented, toggle, multiselect, date, datetime, time | `segmented`                  |
+| default           | Initial value. A range takes `20, 60`; a list takes a list, or `all`                                                         | `10`                         |
+| min / max / step  | Numeric bounds; `range: 0, 100` is shorthand                                                                                 | `1`                          |
+| scale / showValue | For `control: range`: **linear** or log spacing, and whether to show the min-max readout                                     | `log`                        |
+| options           | Choices for enum and list; suggestions for combobox                                                                          | `[open, done]`               |
+| optionsQuery      | SQL whose first column supplies the options; on a range, its smallest and largest number set the limits                      | `SELECT DISTINCT status ...` |
+| label / width     | Caption (defaults to the name) and size: a CSS length, or a percentage of the row                                            | `240px`                      |
+
+| Placeholder                                    | Value in SQL                                         |
+| ---------------------------------------------- | ---------------------------------------------------- |
+| `{parameter.limit}`                            | The value; text needs quotes: `'{parameter.folder}'` |
+| `{parameter.on}`                               | Booleans as `1` or `0`                               |
+| `IN ({parameter.tags})`                        | A list as a quoted sequence; `NULL` when empty       |
+| `{parameter.size.min}`, `{parameter.size.max}` | The ends of a range                                  |
+
+An `optionsQuery` can reference parameters declared before it; changing those re-runs it. `queryParametersLayout: vertical` and `queryParametersCollapsed: true` go in `config:`.
+
+## Parameters for the whole note
+
+~~~vaultquery-parameters
+queryParameters:
+  - name: status
+    type: enum
+    options: [open, done]
+~~~
+
+Every block in the note can read `{parameter.status}`, including blocks from other plugins. A block's own declaration of the same name takes precedence.
+
 # Write operations
 
 > [!important] Requirements
@@ -351,7 +403,7 @@ AND path = "Projects/My Project.md";
 
 ## Update properties through the view
 
-For list properties in `notes_with_properties`, write a JSON array or comma-separated text. New properties use the list type if already used as lists in other notes.
+Writes keep each property's type in the note. For a list, write a JSON array or comma-separated text. A new property becomes a number, `true`/`false` or a list when the value is one; otherwise text.
 
 ~~~vaultquery-write
 UPDATE notes_with_properties
@@ -519,6 +571,43 @@ config:
 markdown: title, body
 ~~~
 
+## Grid options
+
+~~~vaultquery
+SELECT path_parent(path) AS folder, title, size, path
+FROM notes
+ORDER BY folder, title
+
+config:
+group: folder
+totals: count, sum(size)
+filters: true
+pin: title
+widths: title=240
+~~~
+
+~~~vaultquery
+SELECT item_index, parent_index, content
+FROM list_items
+WHERE path = '{this.path}'
+
+config:
+tree: item_index, parent_index
+~~~
+
+| Option    | Value                                       | Result                                                            |
+| --------- | ------------------------------------------- | ----------------------------------------------------------------- |
+| `group`   | Columns, outermost first                    | A collapsible row per value, in `ORDER BY` order                  |
+| `tree`    | Id column, parent column                    | Each row under its parent; a missing parent makes a top-level row |
+| `totals`  | `count`, `sum(column)`, `avg`, `min`, `max` | A totals row per group and a footer row                           |
+| `filters` | `true`                                      | A filter box per column; totals follow the filters                |
+| `pin`     | Columns                                     | Columns stay at the left edge while scrolling                     |
+| `widths`  | `column=pixels`, comma-separated            | Fixed widths; other columns size to their content                 |
+
+`group` and `tree` columns are not shown as grid columns.
+
+Column names are case-insensitive; unknown names and invalid values are ignored.
+
 # Markdown output
 
 Use `vaultquery-markdown` to render query results as a Markdown table.
@@ -549,11 +638,11 @@ alignment: left, right
 
 ## Markdown config options
 
-| Setting     | Description                                                             | Examples                         |
-| ----------- | ----------------------------------------------------------------------- | -------------------------------- |
-| `columns`   | Comma-separated names; limits and reorders columns                      | `title, size`                    |
-| `alignment` | Comma-separated alignments, one per column                              | **`left`**, `center`, `right`    |
-| `markdown`  | Result columns to render as Markdown; case-insensitive names or aliases | `title, body`, `all`, **`none`** |
+| Setting     | Description                                                             | Examples                      |
+| ----------- | ----------------------------------------------------------------------- | ----------------------------- |
+| `columns`   | Comma-separated names; limits and reorders columns                      | `title, size`                 |
+| `alignment` | Comma-separated alignments, one per column                              | **`left`**, `center`, `right` |
+| `markdown`  | Result columns to render as Markdown; case-insensitive names or aliases | `title, body`, `all`          |
 
 # JavaScript rendering
 
@@ -687,21 +776,39 @@ Settings:
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | `id`          | Required. Starts with a letter; contains only letters, digits, and underscores.                                              | `sample_state_population`                                                      |
 | `url`         | Required. HTTPS CSV or JSON source.                                                                                          | `https://raw.githubusercontent.com/plotly/datasets/master/2014_usa_states.csv` |
-| `table`       | SQL table name. Defaults to `remote_csv_<id>` or `remote_json_<id>`. Uses the same naming rules as `id`.                           | `sample_state_population`                                                      |
-| `cache`       | Age before cached data becomes stale. Positive whole minutes (`m`), hours (`h`), or days (`d`). Does not schedule refreshes. | **`1h`**, `30m`, `2d`                                                          |
+| `table`       | SQL table name. Defaults to `remote_csv_<id>` or `remote_json_<id>`. Uses the same naming rules as `id`.                     | `sample_state_population`                                                      |
+| `cache`       | Age before cached data becomes stale. Seconds, minutes, hours, days, or weeks. Does not schedule refreshes.                  | **`1h`**, `30m`, `2d`, `1w`, `2 days`                                          |
 | `loadMode`    | When to fetch this source. Choose `eager` for loading during indexing or `lazy` for loading on the first query.              | **`eager`**, `lazy`                                                            |
 | `method`      | HTTP request method.                                                                                                         | **`GET`**, `POST`                                                              |
-| `body`        | JSON input for a POST request. Accepts inline or indented multiline JSON.                                  | `{"region":"{this.region}","limit":10}`                                        |
+| `body`        | JSON input for a POST request. Accepts inline or indented multiline JSON.                                                    | `{"region":"{this.region}","limit":10}`                                        |
 | `headers`     | HTTP request headers, one indented name and value per line.                                                                  | `Authorization: "Bearer YOUR_KEY"`                                             |
 | `rowProperty` | JSON only. Read rows from a top-level array property, or read one row from an object property.                               | `data`                                                                         |
+| `paging`      | GET only. Fetch every page into one table. Indent `offset`, `page`, or `cursor` with its query parameter.                    | `offset: resultOffset`                                                         |
 
 Use `{this.property}` in a URL path segment, query value, HTTP header value, or JSON body string to read frontmatter from the note containing the block. For example, `/stations/{this.station}?region={this.region}` encodes each value for the URL. A header such as `Accept-Language: {this.language}` uses plain text. Lists supply comma-separated values. After a property edit is indexed, a lazy table loads the updated request on its next read.
-
-Existing `vaultquery-web-json` blocks also accept these settings.
 
 For multiline JSON, put `body: |` on its own line and indent the JSON below it.
 
 Header values are stored in the Markdown note.
+
+Paging:
+
+~~~vaultquery-remote-json
+id: park_restrooms
+url: https://mapservices.nps.gov/arcgis/rest/services/NationalDatasets/NPS_Public_POIs/FeatureServer/0/query?where=POITYPE='Restroom'&outFields=POINAME,UNITNAME&resultRecordCount=2000&f=geojson
+rowProperty: features
+paging:
+  offset: resultOffset
+  maxPages: 5
+~~~
+
+| Paging   | Sends                                                     | Stops at                                     |
+| -------- | --------------------------------------------------------- | -------------------------------------------- |
+| `offset` | Rows received so far                                      | An empty page, or one shorter than the first |
+| `page`   | `1`, `2`, `3`…                                            | An empty page, or one shorter than the first |
+| `cursor` | The previous response's `next` property, e.g. `meta.next` | A response without `next`. JSON only         |
+
+`maxPages` stops after that many pages. All pages share the data file size limit.
 
 With `loadMode: lazy`, the first `SELECT * FROM sample_state_population` waits for the download if the table has no cached snapshot.
 

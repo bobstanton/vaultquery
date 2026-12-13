@@ -1,8 +1,9 @@
 import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
+import type { SqlRelationReferences } from '../utils/SQLParsingUtils';
 
 export interface CsvQueryDependenciesResult {
   readonly relations: readonly string[];
-  readonly hasEmptyView: boolean;
+  readonly incomplete: boolean;
 }
 
 interface SchemaRevision { readonly database: object; readonly version: number }
@@ -15,7 +16,7 @@ export class CsvQueryDependencies {
   private readonly limit = 200;
 
   public constructor(
-    private readonly references: (sql: string) => ReadonlySet<string>,
+    private readonly references: (sql: string) => SqlRelationReferences,
     private readonly knownTable: (name: string) => boolean,
     private readonly schemaRevision: () => Promise<SchemaRevision>,
     private readonly viewDefinition: (name: string) => Promise<string | undefined>,
@@ -24,7 +25,12 @@ export class CsvQueryDependencies {
   private cache<T>(map: Map<string, T>, key: string, value: T): void {
     map.delete(key);
     map.set(key, value);
-    if (map.size > this.limit) map.delete(map.keys().next().value!);
+
+    if (map.size > this.limit) {
+      const oldest = map.keys().next();
+
+      if (!oldest.done) map.delete(oldest.value);
+    }
   }
 
   public async revalidate(sql: string, result: CsvQueryDependenciesResult): Promise<CsvQueryDependenciesResult> {
@@ -44,10 +50,11 @@ export class CsvQueryDependencies {
   }
 
   public async resolve(sql: string, attempt = 0): Promise<CsvQueryDependenciesResult> {
-    const direct = Array.from(this.references(sql));
+    const references = this.references(sql);
+    const direct = Array.from(references.names);
 
     if (direct.every(this.knownTable)) {
-      const result = { relations: direct, hasEmptyView: false };
+      const result = { relations: direct, incomplete: references.dynamic };
 
       this.contexts.set(result, { sql });
 
@@ -74,10 +81,12 @@ export class CsvQueryDependencies {
     const queue = [...direct];
     const visited = new Set<string>();
     const relations: string[] = [];
-    let hasEmptyView = false;
+    let incomplete = references.dynamic;
 
     while (queue.length) {
-      const name = queue.pop()!;
+      const name = queue.pop();
+
+      if (name === undefined) break;
       const key = sqliteIdentifierKey(name);
 
       if (visited.has(key)) continue;
@@ -91,10 +100,10 @@ export class CsvQueryDependencies {
       }
 
       if (definition === undefined) { relations.push(name); continue; }
-      const references = this.references(definition);
+      const viewReferences = this.references(definition);
 
-      if (!references.size) hasEmptyView = true;
-      queue.push(...references);
+      if (!viewReferences.names.size || viewReferences.dynamic) incomplete = true;
+      for (const reference of viewReferences.names) queue.push(reference);
     }
 
     const after = await this.schemaRevision();
@@ -102,7 +111,7 @@ export class CsvQueryDependencies {
 
     if (!stable && attempt < 2) return this.resolve(sql, attempt + 1);
 
-    const result = { relations, hasEmptyView };
+    const result = { relations, incomplete };
 
     this.contexts.set(result, { sql, revision: stable ? revision : undefined });
     if (stable && this.revision === token) this.cache(this.queries, sql, result);

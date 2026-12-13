@@ -10,20 +10,24 @@ import type { VaultQuerySettings } from '../Settings/Settings';
 import { REMOTE_BODY_BLOCK, remoteBlockScanner } from './RemoteDataBlock';
 import type { ProviderDefinitionCompletionItem, ProviderRefreshDefinition, VaultQueryTableProvider } from './TableProviderTypes';
 import { hasRemoteDocument, remoteSourceUrl } from './RemoteDataTransport';
+import { downloadRemotePages, readRemotePaging } from './RemoteDataPaging';
+import type { FetchRemotePage, RemotePaging } from './RemoteDataPaging';
 import type { RemoteDataTransport } from './RemoteDataTransport';
 import { DataFileError } from '../Tabular/TabularTypes';
 import { getErrorMessage } from '../utils/ErrorMessages';
+import { parseDuration } from '../utils/Duration';
 import { validateSnapshotTableName } from './ProviderSnapshotOperations';
 
-export const remoteProviderId = (format: DataFileFormat): string => REMOTE_BLOCK_LANGUAGES[format].language;
+export const remoteProviderId = (format: DataFileFormat): string => REMOTE_BLOCK_LANGUAGES[format];
 
-type RemoteDataFields = { url: string; cacheDurationMs: number; method?: 'POST'; rowProperty?: string; headers?: Record<string, string>; body?: string };
+type RemoteDataFields = { url: string; cacheDurationMs: number; method?: 'POST'; rowProperty?: string; paging?: RemotePaging; headers?: Record<string, string>; body?: string };
 
 type RemoteDataRequest = Omit<RemoteDataFields, 'headers' | 'body'> & { headerDigest?: string; bodyDigest?: string; getHeaders?: () => Record<string, string>; getBody?: () => string };
 
 interface RemoteBlockFields {
   values: Map<string, string>;
   headers: Map<string, string>;
+  paging: Map<string, string>;
   body?: string;
 }
 
@@ -34,12 +38,22 @@ function remoteBlockKeys(format: DataFileFormat): ProviderDefinitionCompletionIt
     { label: 'id', detail: 'Required; starts with a letter; letters, digits and underscores only' },
     { label: 'url', detail: `HTTPS ${format.toUpperCase()} address` },
     { label: 'table', detail: `Defaults to remote_${format}_<id>` },
-    { label: 'cache', detail: 'Cache duration in m, h or d; defaults to 1h' },
+    { label: 'cache', detail: 'Cache duration such as 30m, 2h, 7d or 1w; defaults to 1h' },
     { label: 'loadMode', detail: 'When to download the source' },
     { label: 'headers', detail: 'Indented HTTP request headers' },
     { label: 'method', detail: 'Defaults to GET' },
     { label: 'body', detail: 'JSON input for POST requests' },
+    { label: 'paging', detail: 'Indented offset, page or cursor query parameter' },
     ...(format === 'json' ? [{ label: 'rowProperty', detail: 'Top-level property containing a row or an array of rows' }] : []),
+  ];
+}
+
+function pagingKeys(format: DataFileFormat): ProviderDefinitionCompletionItem[] {
+  return [
+    { label: 'offset', detail: 'Query parameter for the row offset' },
+    { label: 'page', detail: 'Query parameter for the page number, from 1' },
+    ...(format === 'json' ? [{ label: 'cursor', detail: 'Query parameter for the cursor' }, { label: 'next', detail: 'Response property holding the next cursor' }] : []),
+    { label: 'maxPages', detail: 'Stop after this many pages' },
   ];
 }
 
@@ -67,6 +81,7 @@ function readRemoteBlock(source: string, format: DataFileFormat): RemoteBlockFie
   const scan = remoteBlockScanner();
   const values = new Map<string, string>();
   const headers = new Map<string, string>();
+  const paging = new Map<string, string>();
   const bodyLines: string[] = [];
 
   for (const line of source.split(/\r?\n/)) {
@@ -83,20 +98,30 @@ function readRemoteBlock(source: string, format: DataFileFormat): RemoteBlockFie
       headers.set(name.toLowerCase(), readBlockValue(value.trim(), name.toLowerCase()));
     }
 
+    if (scanned.kind === 'paging') {
+      const [, name, value] = /^([A-Za-z]+):[ \t]*(.*)$/.exec(line.trimStart()) ?? [];
+
+      if (name === undefined) throw new Error('Remote paging requires one indented setting per line.');
+      if (paging.has(name)) throw new Error(`Duplicate remote paging setting: ${name}.`);
+      paging.set(name, readBlockValue(value.trim(), name));
+    }
+
     if (scanned.kind === 'entry') {
       const { key, value } = scanned;
 
       if (!keys.includes(key)) throw unknownKey();
       if (values.has(key)) throw new Error(`Duplicate remote ${label} key: ${key}.`);
       if (key === 'headers' && value) throw new Error('Indent HTTP headers on separate lines under headers.');
+      if (key === 'paging' && value) throw new Error('Indent paging settings on separate lines under paging.');
       values.set(key, key === 'body' ? value : readBlockValue(value, key));
     }
   }
 
   if (values.has('headers') && !headers.size) throw new Error('Indent at least one HTTP header under headers.');
+  if (values.has('paging') && !paging.size) throw new Error('Indent offset, page or cursor under paging.');
   const body = values.get('body');
 
-  return { values, headers, body: body === REMOTE_BODY_BLOCK ? bodyLines.join('\n') : body };
+  return { values, headers, paging, body: body === REMOTE_BODY_BLOCK ? bodyLines.join('\n') : body };
 }
 
 const renderUrlSuffix: TemplateRenderer = (strings, substitutions) => {
@@ -183,7 +208,7 @@ async function resolveHeaders(headers: Map<string, string>, resolve: ResolveNote
   return resolved;
 }
 
-export async function parseRemoteDataDefinition(source: string, format: DataFileFormat, resolve: ResolveNoteText = noteTextResolver()): Promise<ProviderRefreshDefinition & { request: RemoteDataFields }> {
+export async function parseRemoteDataDefinition(source: string, format: DataFileFormat, resolve: ResolveNoteText = noteTextResolver()): Promise<ProviderRefreshDefinition<RemoteDataFields>> {
   const label = format.toUpperCase();
   const fields = readRemoteBlock(source, format);
   const { values } = fields;
@@ -196,10 +221,10 @@ export async function parseRemoteDataDefinition(source: string, format: DataFile
   validateSnapshotTableName(table);
   if (new RegExp(`^${prefix}$`, 'i').test(table)) throw new Error(`The ${prefix} table name is reserved.`);
   const url = await resolveRemoteUrl(values.get('url') ?? '', resolve);
-  const age = /^(\d+)(m|h|d)$/.exec(values.get('cache') ?? '1h');
+  const age = parseDuration((values.get('cache') ?? '1h').trim().toLowerCase());
 
-  if (!age) throw new Error(`Remote ${label} cache must be a positive duration such as 30m, 1h, or 2d.`);
-  const cacheDurationMs = Number(age[1]) * ({ m: 60_000, h: 3_600_000, d: 86_400_000 }[age[2]] ?? 0);
+  if (age === null || age <= 0) throw new Error(`Remote ${label} cache must be a positive duration such as 30m, 1h, or 2d.`);
+  const cacheDurationMs = Math.round(age);
 
   if (!Number.isSafeInteger(cacheDurationMs) || cacheDurationMs <= 0 || !Number.isSafeInteger(Date.now() + cacheDurationMs)) throw new Error(`Remote ${label} cache is outside the supported range.`);
   const loadMode = values.get('loadMode');
@@ -210,28 +235,43 @@ export async function parseRemoteDataDefinition(source: string, format: DataFile
   if (rowProperty === '') throw new Error('Remote JSON rowProperty requires a property name.');
   if (method !== 'GET' && method !== 'POST') throw new Error('Remote request method must be GET or POST.');
   if (fields.body !== undefined && method !== 'POST') throw new Error('A remote request body requires method: POST.');
+  if (fields.paging.size && method !== 'GET') throw new Error('Remote paging requires method: GET.');
 
   const request: RemoteDataFields = { url, cacheDurationMs };
 
   if (method === 'POST') request.method = method;
   if (fields.body !== undefined) request.body = await resolveJsonBody(fields.body, resolve);
   if (rowProperty) request.rowProperty = rowProperty;
+  if (fields.paging.size) request.paging = readRemotePaging(fields.paging, format);
   if (fields.headers.size) request.headers = await resolveHeaders(fields.headers, resolve);
 
   return { id, loadMode, requestedTables: [table], request };
 }
 
-export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<VaultQuerySettings, 'dataFileMaxSizeMiB'>, transport: RemoteDataTransport): VaultQueryTableProvider {
+function rejectWrongDocument(bytes: Uint8Array, format: DataFileFormat): void {
+  const label = format.toUpperCase();
+  const prefix = new TextDecoder().decode(bytes.subarray(0, 2048)).trimStart();
+
+  if (/^(?:<!doctype\s+html[^>]*>\s*)?<html(?:\s[^>]*)?>[\s\S]*<(?:head|body)(?:\s|>)/i.test(prefix)) {
+    throw new Error(`The endpoint returned an HTML document instead of ${label}.`);
+  }
+
+  if (format === 'csv' && /^\{\s*"(?:error|errors)"\s*:/.test(prefix)) {
+    throw new Error('The endpoint returned an HTML or JSON error document instead of CSV.');
+  }
+}
+
+export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<VaultQuerySettings, 'dataFileMaxSizeMiB'>, transport: RemoteDataTransport): VaultQueryTableProvider<RemoteDataRequest> {
   const label = format.toUpperCase();
 
   return {
     id: remoteProviderId(format),
     displayName: `Remote ${label}`,
     tables: [],
-    definitionTables: { format, readOnly: true },
+    definitionTables: { format },
     whenIdle: () => transport.whenIdle(),
     definitionBlock: {
-      language: REMOTE_BLOCK_LANGUAGES[format].language,
+      language: REMOTE_BLOCK_LANGUAGES[format],
       noteParameters: true,
       parse: async (source, context) => {
         const definition = await parseRemoteDataDefinition(source, format, context.resolveNoteText);
@@ -250,17 +290,15 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
 
         return { ...definition, request };
       },
-      completions: { keys: remoteBlockKeys(format), values: { method: [{ label: 'GET', detail: 'Default' }, { label: 'POST' }], loadMode: [{ label: 'eager', detail: 'During indexing' }, { label: 'lazy', detail: 'On first query' }], cache: [{ label: '1h', detail: 'Default' }, { label: '30m' }, { label: '1d' }] } },
+      completions: { keys: remoteBlockKeys(format), nestedKeys: { headers: [], paging: pagingKeys(format) }, values: { method: [{ label: 'GET', detail: 'Default' }, { label: 'POST' }], loadMode: [{ label: 'eager', detail: 'During indexing' }, { label: 'lazy', detail: 'On first query' }], cache: [{ label: '1h', detail: 'Default' }, { label: '30m' }, { label: '1d' }] } },
     },
     refresh: async context => {
       const table = context.requestedTables?.[0];
 
       if (!table || context.requestedTables?.length !== 1) throw new Error(`Remote ${label} requires one reserved table.`);
-      const request = (context.request ?? {}) as Partial<RemoteDataRequest>;
-      const url = remoteSourceUrl(typeof request.url === 'string' ? request.url : '').href;
-      const cacheDurationMs = Number(request.cacheDurationMs);
+      const { request } = context;
+      const { url, cacheDurationMs } = request;
 
-      if (!Number.isSafeInteger(cacheDurationMs) || cacheDurationMs <= 0) throw new Error(`Remote ${label} refresh age is invalid.`);
       if (transport.busy) throw new Error(`A remote ${label} download is still in progress. Retry after it finishes.`);
       const limits = dataFileParseLimits(settings.dataFileMaxSizeMiB);
       const maxBytes = limits.maxFileBytes;
@@ -275,6 +313,27 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
       let received = false;
 
       try {
+        if (request.paging) {
+          const fetchPage: FetchRemotePage = async (pageUrl, pageBytes) => {
+            await transport.whenIdle();
+            const response = await transport.download({ url: pageUrl, format, maxBytes: pageBytes, headers: { ...customHeaders }, singleRequest: Boolean(customHeaders), signal: context.signal });
+
+            received = true;
+            if (!hasRemoteDocument(response.status)) throw new Error(`Remote ${label} request returned HTTP ${response.status}.`);
+            rejectWrongDocument(response.bytes, format);
+
+            return response.bytes;
+          };
+          const document = await downloadRemotePages(url, request.paging, format, table, limits, fetchPage, { rowProperty: request.rowProperty, emptyColumns: previous?.columns ?? [] }, context.signal);
+          const asOf = Date.now();
+          const metadata = { table, asOf, validatedAt: asOf, expiresAt: asOf + cacheDurationMs };
+          const revision = await sha256HexOfText(document.source);
+
+          if (previous?.revision === revision) return { tables: {}, unchangedSnapshots: [{ ...metadata, asOf: previous.asOf, revision }] };
+
+          return { tables: {}, snapshots: [{ kind: 'table', ...metadata, revision, document }] };
+        }
+
         let response = await transport.download({ url, format, maxBytes, headers, singleRequest: Boolean(customHeaders), signal: context.signal,
           ...(post && { method: 'POST', body }) });
 
@@ -301,17 +360,9 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
 
         if (response.status === 304 && previous) return { tables: {}, unchangedSnapshots: [{ ...metadata, asOf: previous.asOf, revision: previous.revision }] };
         if (!hasRemoteDocument(response.status)) throw new Error(`Remote ${label} request returned HTTP ${response.status}.`);
-        const prefix = new TextDecoder().decode(response.bytes.subarray(0, 2048)).trimStart();
+        rejectWrongDocument(response.bytes, format);
 
-        if (/^(?:<!doctype\s+html[^>]*>\s*)?<html(?:\s[^>]*)?>[\s\S]*<(?:head|body)(?:\s|>)/i.test(prefix)) {
-          throw new Error(`The endpoint returned an HTML document instead of ${label}.`);
-        }
-
-        if (format === 'csv' && /^\{\s*"(?:error|errors)"\s*:/.test(prefix)) {
-          throw new Error('The endpoint returned an HTML or JSON error document instead of CSV.');
-        }
-
-        const document = decodeDataFileBytes(response.bytes, table, format, limits, { rowProperty: request.rowProperty });
+        const document = decodeDataFileBytes(response.bytes, table, format, limits, { rowProperty: request.rowProperty, emptyColumns: previous?.columns ?? [] });
         const revision = await sha256Hex(response.bytes);
 
         if (previous?.revision === revision) return { tables: {}, unchangedSnapshots: [{ ...metadata, asOf: previous.asOf, revision }] };

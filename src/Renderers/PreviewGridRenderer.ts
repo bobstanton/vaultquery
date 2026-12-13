@@ -171,9 +171,8 @@ export class PreviewGridRenderer {
       return;
     }
 
-    const handleExpandClick = (e: Event) => {
-      const target = e.target as HTMLElement;
-      const cell = target.closest('.slick-cell') as HTMLElement;
+    const handleExpandClick = (e: UIEvent) => {
+      const cell = Array.from(gridContainer.querySelectorAll<HTMLElement>('.slick-cell')).find(candidate => candidate.contains(e.targetNode));
 
       if (!cell || !self.isChangeDetailsCell(cell, detailsColumnIndex)) {
         return;
@@ -182,7 +181,7 @@ export class PreviewGridRenderer {
       e.stopPropagation();
       e.preventDefault();
 
-      const row = cell.closest('.slick-row') as HTMLElement;
+      const row = cell.closest<HTMLElement>('.slick-row');
 
       if (!row) return;
 
@@ -205,7 +204,7 @@ export class PreviewGridRenderer {
 
       cells.forEach(cell => {
         if (self.isChangeDetailsCell(cell, detailsColumnIndex)) {
-          (cell as HTMLElement).addClass('vaultquery-clickable-cell');
+          cell.addClass('vaultquery-clickable-cell');
         }
       });
     }, 100);
@@ -216,7 +215,7 @@ export class PreviewGridRenderer {
 
     if (!operationData) return;
 
-    const existingDetails = gridContainer.querySelector(`[data-details-for="${rowIndex}"]`);
+    const existingDetails = gridContainer.querySelector<HTMLElement>(`[data-details-for="${rowIndex}"]`);
 
     if (existingDetails) {
       this.removeOperationDetails(existingDetails);
@@ -225,7 +224,7 @@ export class PreviewGridRenderer {
       return;
     }
 
-    const allDetails = gridContainer.querySelectorAll('[data-details-for]');
+    const allDetails = gridContainer.querySelectorAll<HTMLElement>('[data-details-for]');
 
     allDetails.forEach(el => {
       const detailsFor = Number(el.getAttribute('data-details-for'));
@@ -286,11 +285,8 @@ export class PreviewGridRenderer {
     this.updateOperationDetailsLabel(gridContainer, rowIndex, true, detailsColumnIndex);
   }
 
-  private static removeOperationDetails(element: Element): void {
-    if (element.instanceOf(HTMLElement)) {
-      SlickGridRenderer.cleanupContainer(element);
-    }
-
+  private static removeOperationDetails(element: HTMLElement): void {
+    SlickGridRenderer.cleanupContainer(element);
     element.remove();
   }
 
@@ -351,10 +347,7 @@ export class PreviewGridRenderer {
       }
 
       cell.textContent = label;
-
-      if (cell.instanceOf(HTMLElement)) {
-        cell.addClass('vaultquery-clickable-cell');
-      }
+      cell.addClass('vaultquery-clickable-cell');
     });
   }
 

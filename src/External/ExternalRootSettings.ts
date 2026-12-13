@@ -63,14 +63,15 @@ export function isAbsoluteRootPath(path: string): boolean {
   return /^\//.test(path) || /^[A-Za-z]:\//.test(path);
 }
 
-export function normalizeExternalRoots(value: unknown): ExternalRoot[] {
+export function normalizeExternalRoots(value: unknown): Required<ExternalRoot>[] {
   if (!Array.isArray(value)) return [];
+  const entries: unknown[] = value;
   const seen = new Set<string>();
-  const roots: ExternalRoot[] = [];
+  const roots: Required<ExternalRoot>[] = [];
 
-  for (const entry of value) {
+  for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
-    const record = entry as Partial<ExternalRoot>;
+    const record: Partial<Record<keyof ExternalRoot, unknown>> = entry;
 
     if (typeof record.path !== 'string') continue;
     const path = normalizeRootPath(record.path);

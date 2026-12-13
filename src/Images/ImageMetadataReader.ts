@@ -1,7 +1,6 @@
 import { prefixBytesFor } from './ImageSettings';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { ImageReadSession } from './ImageReadSession';
-import { parseImagePrefix } from './ImageMetadataParser';
 import type { ImagePrefixProcessor, ImagePrefixResult } from './ImageMetadataParser';
 import type { ForwardReader } from '../utils/ForwardStream';
 
@@ -27,8 +26,8 @@ export interface ImageReadTiming {
   readCalls: number;
 }
 
-export async function readImageMetadata(source: ImageReadSource, cancelled: () => boolean = () => false, processPrefix?: ImagePrefixProcessor): Promise<ImageReadResult> {
-  const session = new ImageReadSession(source, cancelled);
+export async function readImageMetadata(source: ImageReadSource, canceled: () => boolean, processPrefix: ImagePrefixProcessor): Promise<ImageReadResult> {
+  const session = new ImageReadSession(source, canceled);
   const timing: ImageReadTiming = { readMs: 0, parseMs: 0, normalizeMs: 0, prefixReads: 0, readCalls: 0 };
   let wanted = Math.min(prefixBytesFor(source.extension), source.size);
 
@@ -39,7 +38,7 @@ export async function readImageMetadata(source: ImageReadSource, cancelled: () =
         const started = performance.now();
 
         try {
-          if (cancelled()) throw new Error('Image indexing was canceled.');
+          if (canceled()) throw new Error('Image indexing was canceled.');
           timing.prefixReads++;
           buffer = await session.read(wanted);
           if (buffer.byteLength < wanted || buffer.byteLength > source.size) throw new Error('The image changed or its read was incomplete.');
@@ -47,17 +46,12 @@ export async function readImageMetadata(source: ImageReadSource, cancelled: () =
           timing.readMs += performance.now() - started;
         }
 
-        if (cancelled()) throw new Error('Image indexing was canceled.');
-        let parsed: ImagePrefixResult;
+        if (canceled()) throw new Error('Image indexing was canceled.');
+        const { buffer: restored, result: parsed } = await processPrefix(buffer, source.extension, source.size);
 
-        if (processPrefix) {
-          const reply = await processPrefix(buffer, source.extension, source.size);
-
-          session.restoreBuffer(reply.buffer);
-          parsed = reply.result;
-        } else parsed = parseImagePrefix(buffer, source.extension, source.size);
+        session.restoreBuffer(restored);
         timing.parseMs += parsed.parseMs; timing.normalizeMs += parsed.normalizeMs;
-        if (cancelled()) throw new Error('Image indexing was canceled.');
+        if (canceled()) throw new Error('Image indexing was canceled.');
         if (!parsed.nextBytes) return { tags: parsed.tags, header: parsed.header, normalized: parsed.normalized,
           status: parsed.status, error: parsed.error, bytesRead: session.bytesRead, timing };
         wanted = parsed.nextBytes;

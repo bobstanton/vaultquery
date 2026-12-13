@@ -11,15 +11,7 @@ export function scalarFromResults(results: Record<string, unknown>[]): string {
     return '';
   }
 
-  const firstColumn = Object.keys(firstRow)[0];
-
-  if (!firstColumn) {
-    return '';
-  }
-
-  const value = firstRow[firstColumn];
-
-  return formatUnknownValue(value);
+  return formatUnknownValue(Object.values(firstRow)[0]);
 }
 
 export function formatUnknownValue(value: unknown): string {
@@ -40,6 +32,14 @@ export function formatUnknownValue(value: unknown): string {
     return Object.prototype.toString.call(value);
   }
 }
+
+export function toFiniteNumber(value: unknown): number | undefined {
+  const number = typeof value === 'number' || typeof value === 'bigint' || typeof value === 'string' && value.trim() ? Number(value) : NaN;
+
+  return Number.isFinite(number) ? number : undefined;
+}
+
+export const epochMilliseconds = (value: number): number => value < 1_000_000_000_000 ? value * 1000 : value;
 
 export interface ResultColumnOptions {
   columns?: readonly string[];
@@ -195,7 +195,7 @@ export function formatTimestampValue(value: unknown): string {
     return 'N/A';
   }
 
-  const date = new Date(timestamp);
+  const date = new Date(epochMilliseconds(timestamp));
 
   if (isNaN(date.getTime())) {
     return 'Invalid Date';
@@ -215,4 +215,10 @@ export function formatIsoDateString(dateStr: string): string {
   }
 
   return dateStr;
+}
+
+export function decimalPlaces(value: number): number {
+  const [mantissa, exponent] = String(value).split('e');
+
+  return Math.max(0, (mantissa.split('.')[1]?.length ?? 0) - Number(exponent ?? 0));
 }

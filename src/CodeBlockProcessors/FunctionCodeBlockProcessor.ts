@@ -1,6 +1,6 @@
 import { MarkdownPostProcessorContext } from 'obsidian';
 import { BaseUserDefinedProcessor } from './BaseUserDefinedProcessor';
-import { parseFunctionName, validateFunctionSyntax } from '../utils/SQLParsingUtils';
+import { parseFunctionName } from '../utils/SQLParsingUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
 
 export class FunctionCodeBlockProcessor extends BaseUserDefinedProcessor {
@@ -16,15 +16,6 @@ export class FunctionCodeBlockProcessor extends BaseUserDefinedProcessor {
     }
 
     const trimmedSource = source.trim();
-
-    const validation = validateFunctionSyntax(trimmedSource);
-
-    if (!validation.valid) {
-      this.renderError(container, validation.error!);
-
-      return;
-    }
-
     const functionName = parseFunctionName(trimmedSource);
 
     if (!functionName) {
@@ -50,19 +41,9 @@ export class FunctionCodeBlockProcessor extends BaseUserDefinedProcessor {
   private renderSuccess(container: HTMLElement, functionName: string, source: string): void {
     const header = container.createDiv({ cls: 'vaultquery-sql-preview-section' });
 
-    const signatureMatch = source.match(/function\s+\w+\s*\([^)]*\)/);
+    const signature = source.match(/function\s+\w+\s*\([^)]*\)/)?.[0] ?? functionName;
 
-    if (signatureMatch) {
-      header.createEl('code', {
-        text: signatureMatch[0]
-      });
-
-      header.appendText(' registered');
-    }
-    else {
-      header.createSpan({
-        text: `Function "${functionName}" registered`
-      });
-    }
+    header.createEl('code', { text: signature });
+    header.appendText(' registered');
   }
 }

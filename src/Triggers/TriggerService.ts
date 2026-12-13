@@ -1,7 +1,7 @@
-import { parseFrontmatterValue } from '../utils/FrontmatterValueParser';
+import { toFrontmatterValue } from '../utils/FrontmatterValueParser';
 import { App, TFile, Notice, normalizePath } from 'obsidian';
 import { assertNever } from './TriggerFunctions';
-import type { TriggerFunctions, PendingAction, SetPropertyParams, RemovePropertyParams, RenameNoteParams, SetContentParams, ReplaceContentParams, UpdateTaskParams, CompleteTaskParams, AddTaskParams, DeleteTaskParams, UpdateHeadingParams, AddHeadingParams, DeleteHeadingParams, UpdateListItemParams, AddListItemParams, DeleteListItemParams, AddTableRowParams, SetTableCellParams, DeleteTableRowParams, CreateNoteParams } from './TriggerFunctions';
+import type { TriggerFunctions, PendingAction, SetPropertyParams, RemovePropertyParams, RenameNoteParams, SetContentParams, ReplaceContentParams, UpdateTaskParams, CompleteTaskParams, AddTaskParams, DeleteTaskParams, UpdateHeadingParams, AddHeadingParams, DeleteHeadingParams, UpdateListItemParams, AddListItemParams, DeleteListItemParams, AddTableRowParams, UpdateTableRowParams, SetTableCellParams, DeleteTableRowParams, CreateNoteParams } from './TriggerFunctions';
 import { logger as rootLogger } from '../utils/logger';
 import { createFileWithFolders, resolveVaultFile } from '../utils/VaultUtils';
 import { MarkdownTableUtils } from '../utils/MarkdownTableUtils';
@@ -156,9 +156,6 @@ export class TriggerService {
       while (this.triggerFunctions.hasPendingActions() && cascadeDepth < MAX_CASCADE_DEPTH) {
         cascadeDepth++;
         const actions = this.triggerFunctions.getPendingActions();
-
-        if (actions.length === 0) break;
-
         const affectedPaths = new Set<string>();
 
         for (const action of actions) {
@@ -298,6 +295,11 @@ export class TriggerService {
 
         return { affectedPath: action.params.path };
 
+      case 'update_table_row':
+        await this.updateTableRow(action.params);
+
+        return { affectedPath: action.params.path };
+
       case 'set_table_cell':
         await this.setTableCell(action.params);
 
@@ -325,9 +327,7 @@ export class TriggerService {
 
     await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
       this.deps.assertAccess();
-      const type = Array.isArray(fm[key]) ? 'list' : typeof fm[key];
-
-      fm[key] = parseFrontmatterValue(value, type);
+      fm[key] = toFrontmatterValue(value, null, fm[key]);
     });
   }
 
@@ -350,17 +350,9 @@ export class TriggerService {
     const extension = file.extension;
     const newPath = folder ? `${folder}/${newName}.${extension}` : `${newName}.${extension}`;
 
-    try {
-      await this.app.fileManager.renameFile(file, newPath);
+    await this.app.fileManager.renameFile(file, newPath);
 
-      return newPath;
-    }
-    catch (error) {
-      logger.error('Trigger: failed to rename note', { path, newPath }, error);
-      this.runIssues.push(`rename_note: failed to rename ${path} - ${errorMessage(error)}`);
-
-      return null;
-    }
+    return newPath;
   }
 
   private async setContent({ path, content }: SetContentParams): Promise<void> {
@@ -593,6 +585,18 @@ export class TriggerService {
     await this.transformMarkdownTable(path, tableIndex, 'add_table_row', (header, rows) => [...rows, header.map(column => values[column] || '')]);
   }
 
+  private async updateTableRow({ path, tableIndex, rowIndex, values }: UpdateTableRowParams): Promise<void> {
+    await this.transformMarkdownTable(path, tableIndex, 'update_table_row', (header, rows) => {
+      if (rowIndex < 0 || rowIndex >= rows.length) {
+        this.reportIssue('update_table_row', `invalid row index ${rowIndex}`);
+
+        return null;
+      }
+
+      return rows.map((row, index) => index === rowIndex ? header.map(column => values[column] ?? '') : row);
+    });
+  }
+
   private async setTableCell({ path, tableIndex, rowIndex, columnName, value }: SetTableCellParams): Promise<void> {
     await this.transformMarkdownTable(path, tableIndex, 'set_table_cell', (header, rows) => {
       const columnIndex = header.indexOf(columnName);
@@ -639,11 +643,6 @@ export class TriggerService {
       return;
     }
 
-    try {
-      await createFileWithFolders(this.app.vault, path, content);
-    } catch (error) {
-      logger.error('Trigger: failed to create note', path, error);
-      this.runIssues.push(`create_note: failed to create ${path} - ${errorMessage(error)}`);
-    }
+    await createFileWithFolders(this.app.vault, path, content);
   }
 }

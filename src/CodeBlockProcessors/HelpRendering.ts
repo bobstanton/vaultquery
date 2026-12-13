@@ -12,13 +12,13 @@ export function createHelpRenderContext(app: App, component: Component, renderDy
   return { app, component, renderDynamic, setIcon: (element, iconId) => { setIcon(element, iconId); } };
 }
 
-export async function renderHelpSchema(app: App, plugin: VaultQueryPluginContext, component: Component, container: HTMLElement, loadingMessage = ''): Promise<void> {
+export async function renderHelpSchema(app: App, plugin: VaultQueryPluginContext, component: Component, container: HTMLElement): Promise<void> {
   const api = plugin.api;
 
   if (!api) {
     container.createDiv({
       cls: 'vaultquery-help-loading',
-      text: `${loadingMessage ? `${loadingMessage} ` : ''}VaultQuery is initializing. Reopen this note to load the schema.`
+      text: 'VaultQuery is initializing. Reopen this note to load the schema.'
     });
 
     return;

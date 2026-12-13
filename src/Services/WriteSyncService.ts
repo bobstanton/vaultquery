@@ -9,6 +9,7 @@ import type { TextFileSource } from '../WriteSync/FileWriteOperations';
 import type { IntentCreationResult } from '../WriteSync/ObsidianEditIntentFactory';
 import { createDirectlyApplicableIntents, NOTE_DELETION_DISABLED } from '../WriteSync/ObsidianEditIntentFactory';
 import { expandListItemViewDeletesAsync } from '../WriteSync/ListItemDescendants';
+import { readRecord } from '../Database/QueryValues';
 import { transformDynamicViewToTableCells, transformDynamicViewToTableRows } from '../WriteSync/DynamicTableViewTransform';
 import { logger as rootLogger } from '../utils/logger';
 import type { VaultQuerySettings } from '../Settings/Settings';
@@ -45,14 +46,11 @@ export class WriteSyncService {
       [path, listIndex]
     );
 
-    return results.map(row => ({
-      line_number: row.line_number as number | null,
-      item_index: row.item_index as number
-    }));
+    return results.map(row => readRecord(row, { line_number: 'nullableNumber', item_index: 'number' }));
   }
 
-  private async queryDatabase<T>(sql: string, params?: (string | number | null)[]): Promise<T[]> {
-    return await this.database.all(sql, params) as T[];
+  private async queryDatabase(sql: string, params?: (string | number | null)[]): Promise<Record<string, unknown>[]> {
+    return await this.database.all(sql, params);
   }
 
   private async queryListItemDescendants(rows: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
@@ -62,32 +60,29 @@ export class WriteSyncService {
   public async prepareChanges(previewResult: PreviewResult): Promise<PreparedMarkdownChanges> {
     const sources = new Map<string, TextFileSource>();
 
-    const capture = async (path: string, frontmatterOnly = false): Promise<string | null> => {
+    const capture = async (path: string, frontmatterOnly = false): Promise<TextFileSource> => {
       path = normalizePath(path);
+      const source = sources.get(path) ?? await readTextFileSource(this.app.vault, path, frontmatterOnly);
 
-      if (!sources.has(path)) {
-        const source = await readTextFileSource(this.app.vault, path, frontmatterOnly);
+      sources.set(path, source);
 
-        sources.set(path, source);
-      }
-
-      return sources.get(path)!.content;
+      return source;
     };
 
     const result = await createDirectlyApplicableIntents(this.app, this.normalizeDirectPreviewResult(previewResult), this.settings.allowDeleteNotes,
-      this.queryListItemDescendants.bind(this), this.queryDatabase.bind(this), capture);
+      this.queryListItemDescendants.bind(this), this.queryDatabase.bind(this), async path => (await capture(path)).content);
 
     if (!result) throw new WriteOperationError(`Unsupported write target: ${previewResult.table}`, 'preview');
 
     const bodyPaths = new Set(result.intents.filter(intent => intent.type !== 'setProperty' && intent.type !== 'deleteProperty')
-      .map(intent => normalizePath('location' in intent ? intent.location.path : intent.path)));
+      .map(intent => normalizePath(intent.path)));
 
     for (const intent of result.intents) {
-      const path = normalizePath('location' in intent ? intent.location.path : intent.path);
+      const path = normalizePath(intent.path);
 
-      await capture(path, !bodyPaths.has(path));
+      const { file } = await capture(path, !bodyPaths.has(path));
 
-      if (intent.type === 'createNote' ? sources.get(path)!.file !== null : sources.get(path)!.file === null
+      if (intent.type === 'createNote' ? file !== null : file === null
         && !result.intents.some(item => item.type === 'createNote' && normalizePath(item.path) === path)) {
         throw new FilePreviewStaleError(`File creation or deletion conflicts with the preview: ${path}`);
       }

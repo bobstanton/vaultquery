@@ -1,6 +1,6 @@
-import { MarkdownPostProcessorContext, MarkdownRenderer } from 'obsidian';
+import { MarkdownPostProcessorContext } from 'obsidian';
 import { BaseUserDefinedProcessor } from './BaseUserDefinedProcessor';
-import { parseSQLObjectName, validateSQLObjectStart } from '../utils/SQLParsingUtils';
+import { parseSQLObjectName } from '../utils/SQLParsingUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { quoteIdentifier, escapeSqlString } from '../utils/SqlIdentifierUtils';
 import { SlickGridRenderer } from '../Renderers/SlickGridRenderer';
@@ -19,16 +19,10 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
   protected async processContent(container: HTMLElement, source: string, ctx: MarkdownPostProcessorContext, renderVersion: number): Promise<void> {
     const sql = source.trim();
 
-    if (!validateSQLObjectStart(sql, 'VIEW')) {
-      this.renderError(container, 'vaultquery-view blocks must start with a CREATE VIEW statement');
-
-      return;
-    }
-
     const viewName = parseSQLObjectName(sql, 'VIEW');
 
     if (!viewName) {
-      this.renderError(container, 'Could not parse view name from CREATE VIEW statement');
+      this.renderError(container, 'vaultquery-view blocks must start with a CREATE VIEW ... AS statement');
 
       return;
     }
@@ -120,8 +114,6 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
         container,
         app: this.app,
         openFile: createOpenFileHandler(this.app),
-        MarkdownRenderer,
-        pluginContext: this.component,
         settings: this.plugin.settings
       };
 

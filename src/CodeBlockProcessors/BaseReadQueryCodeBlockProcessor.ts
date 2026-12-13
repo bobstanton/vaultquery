@@ -1,11 +1,11 @@
 import { resolveOutputParameters } from './OutputParameters';
 import { processQueryBlock } from './QueryBlockLifecycle';
-import { App, MarkdownPostProcessorContext, MarkdownRenderer } from 'obsidian';
+import { App, MarkdownPostProcessorContext, MarkdownRenderChild } from 'obsidian';
 import { parseQueryBlock } from '../utils/QueryParsingUtils';
 import { BaseRenderer } from '../Renderers/BaseRenderer';
 import { QueryRenderer, RenderContext } from '../Renderers/QueryRenderer';
 import { cleanupRenderedOutput } from '../Renderers/RendererCleanup';
-import { createOpenFileHandler, RenderVersionGuard } from './ProcessorUtils';
+import { createOpenFileHandler, isBlockUnloaded, RenderVersionGuard } from './ProcessorUtils';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import type { ParsedQuery, ParseQueryBlockOptions } from '../utils/QueryParsingUtils';
 import { logger as rootLogger } from '../utils/logger';
@@ -16,16 +16,27 @@ import type { VaultQueryAPI, QueryResult } from '../VaultQueryAPI';
 import { ProviderSnapshotUnavailableError } from '../Providers/ProviderSnapshotUnavailableError';
 import { isProviderTableArriving, renderProviderFreshness, renderProviderWaiting } from '../Renderers/ProviderStatusNotice';
 import type { ProviderWaitingHandle } from '../Renderers/ProviderStatusNotice';
+import { referencedNames, referencesRoot } from '../Parameters/ParameterOptions';
+import { parameterControlsOptions } from '../Parameters/ParameterDefinitions';
+import type { ParameterScope } from '../Parameters/ParameterTypes';
 
 const logger = rootLogger.scope('QueryPerformance');
 
 type ReadQueryOutputKind = NonNullable<ParseQueryBlockOptions['forceOutputKind']>;
 
 const inFlightQueries = new Map<string, { revision: number; rows: Promise<QueryResult[]> }>();
+const PARAMETER_REFRESH_DELAY_MS = 150;
+
+function usesParameters(parsed: ParsedQuery): boolean {
+  return parsed.parameters !== undefined || referencesRoot(parsed.query, 'parameter');
+}
 
 export abstract class BaseReadQueryCodeBlockProcessor {
   private renderGuard = new RenderVersionGuard();
   private renderedContainers = new WeakSet<HTMLElement>();
+  private parameterScopes = new WeakMap<HTMLElement, Promise<ParameterScope | null>>();
+
+  protected readonly language: string = 'vaultquery';
 
   public constructor(protected app: App, protected plugin: VaultQueryPluginContext) {}
 
@@ -33,22 +44,18 @@ export abstract class BaseReadQueryCodeBlockProcessor {
     return {};
   }
 
-  protected validateParsedQuery(_container: HTMLElement, _parsed: ParsedQuery): boolean {
-    return true;
-  }
-
   protected afterRender(_container: HTMLElement): void {
     return;
   }
 
-  protected executeQuery(api: VaultQueryAPI, query: string, sourcePath: string): Promise<QueryResult[]> {
-    const key = `${sourcePath}\u0000${query}`;
+  protected executeQuery(api: VaultQueryAPI, query: string, sourcePath: string, scope: ParameterScope | null): Promise<QueryResult[]> {
+    const key = `${sourcePath}\u0000${query}\u0000${scope ? JSON.stringify(scope.values(referencedNames(query, 'parameter') ?? undefined)) : ''}`;
     const revision = QueryRefreshRegistry.dataRevision();
     const shared = inFlightQueries.get(key);
 
     if (shared && shared.revision === revision) return shared.rows;
 
-    const rows = api.query(query, sourcePath);
+    const rows = scope ? api.query(query, sourcePath, { scope }) : api.query(query, sourcePath);
 
     inFlightQueries.set(key, { revision, rows });
     const release = (): void => { if (inFlightQueries.get(key)?.rows === rows) inFlightQueries.delete(key); };
@@ -60,10 +67,11 @@ export abstract class BaseReadQueryCodeBlockProcessor {
 
   public async process(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
     await processQueryBlock(source, el, ctx, {
+      language: this.language,
       app: this.app,
       plugin: this.plugin,
       prepare: container => {
-        const parsed = parseQueryBlock(source, this.getParseOptions());
+        const parsed = parseQueryBlock(source, this.language, this.getParseOptions());
 
         if (!parsed.query) {
           container.createDiv({
@@ -71,10 +79,6 @@ export abstract class BaseReadQueryCodeBlockProcessor {
             text: 'No query provided. Use ```vaultquery-help``` for examples.'
           });
 
-          return;
-        }
-
-        if (!this.validateParsedQuery(container, parsed)) {
           return;
         }
 
@@ -99,8 +103,11 @@ export abstract class BaseReadQueryCodeBlockProcessor {
       if (!await waitForConnected(container, () => this.renderGuard.isCurrent(container, renderVersion))) return;
       const queryHash = hashString(parsed.query);
       const isFirstRender = !this.renderedContainers.has(container);
+      const scope = await this.parameterScope(container, parsed, ctx);
+
+      if (isBlockUnloaded(container) || !this.renderGuard.isCurrent(container, renderVersion)) return;
       const queryStartedAt = performance.now();
-      const results = await this.executeQuery(api, parsed.query, ctx.sourcePath);
+      const results = await this.executeQuery(api, parsed.query, ctx.sourcePath, scope);
       const dataFileColumns = await api.getDataFileColumnNames(results);
       const renderedQuery = await resolveOutputParameters(parsed, this.app, ctx.sourcePath);
       const queryMs = performance.now() - queryStartedAt;
@@ -116,8 +123,6 @@ export abstract class BaseReadQueryCodeBlockProcessor {
         container,
         app: this.app,
         openFile: createOpenFileHandler(this.app),
-        MarkdownRenderer,
-        pluginContext: this.plugin,
         settings: this.plugin.settings,
         sourcePath: ctx.sourcePath,
         onRefresh: async () => {
@@ -161,7 +166,7 @@ export abstract class BaseReadQueryCodeBlockProcessor {
 
       if (error instanceof ProviderSnapshotUnavailableError) {
         if (!await this.showProviderWaiting(container, error)) {
-          BaseRenderer.renderQueryError(this.app, container, error, parsed.query);
+          BaseRenderer.renderQueryError(this.app, container, error, parsed.query, this.language);
         }
 
         QueryRefreshRegistry.register(container, {
@@ -173,8 +178,45 @@ export abstract class BaseReadQueryCodeBlockProcessor {
       }
 
       this.waitStartedAt.delete(container);
-      BaseRenderer.renderQueryError(this.app, container, error, parsed.query);
+      BaseRenderer.renderQueryError(this.app, container, error, parsed.query, this.language);
     }
+  }
+
+  private parameterScope(container: HTMLElement, parsed: ParsedQuery, ctx: MarkdownPostProcessorContext): Promise<ParameterScope | null> {
+    let scope = this.parameterScopes.get(container);
+
+    if (!scope) {
+      scope = usesParameters(parsed) ? this.openParameterScope(container, parsed, ctx) : Promise.resolve(null);
+      this.parameterScopes.set(container, scope);
+    }
+
+    return scope;
+  }
+
+  private async openParameterScope(container: HTMLElement, parsed: ParsedQuery, ctx: MarkdownPostProcessorContext): Promise<ParameterScope> {
+    const owner = new MarkdownRenderChild(container);
+
+    ctx.addChild(owner);
+    const scope = await this.plugin.parameters.openScope({ sourcePath: ctx.sourcePath, owner, declarations: parsed.parameters, order: ctx.getSectionInfo?.(container)?.lineStart });
+
+    if (isBlockUnloaded(container)) return scope;
+
+    if (parsed.parameters !== undefined && container.parentElement) {
+      const host = createDiv({ cls: 'vaultquery-params-host' });
+      const options = parsed.output?.options;
+
+      container.parentElement.insertBefore(host, container);
+      scope.renderControls(host, parameterControlsOptions(options?.queryparameterslayout, options?.queryparameterscollapsed));
+      owner.register(() => host.remove());
+    }
+
+    const names = referencedNames(parsed.query, 'parameter');
+
+    scope.onChange(change => {
+      if (!names || [...change.names].some(name => names.has(name))) void this.processQueryInContainer(container, parsed, ctx);
+    }, { delayMs: PARAMETER_REFRESH_DELAY_MS });
+
+    return scope;
   }
 
   private async showProviderWaiting(container: HTMLElement, error: ProviderSnapshotUnavailableError): Promise<boolean> {
@@ -188,9 +230,9 @@ export abstract class BaseReadQueryCodeBlockProcessor {
       const key = error.tableName.toLowerCase();
       const status = statuses.find(candidate => candidate.tableName.toLowerCase() === key);
 
-      if (!isProviderTableArriving(status, Date.now() - startedAt)) return false;
+      if (!status || !isProviderTableArriving(status, Date.now() - startedAt)) return false;
       this.waitStartedAt.set(container, startedAt);
-      this.waiting.set(container, renderProviderWaiting(container, status!, startedAt));
+      this.waiting.set(container, renderProviderWaiting(container, status, startedAt));
 
       return true;
     }
@@ -209,6 +251,8 @@ export abstract class BaseReadQueryCodeBlockProcessor {
 
 export function createForcedOutputProcessor(outputKind: ReadQueryOutputKind) {
   return class ForcedOutputCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
+    protected readonly language = `vaultquery-${outputKind}`;
+
     protected getParseOptions(): ParseQueryBlockOptions {
       return { forceOutputKind: outputKind };
     }

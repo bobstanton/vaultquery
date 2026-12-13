@@ -1,3 +1,4 @@
+import { appendAll } from '../utils/ArrayUtils';
 import type { App } from 'obsidian';
 import { generateFileLink, formatWikiLink } from '../utils/MarkdownLinkUtils';
 import { stringifyYaml } from 'obsidian';
@@ -9,19 +10,21 @@ import { appendCellsFromTableRows } from './TableUtils';
 import { formatUnknownValue } from '../utils/ResultFormatUtils';
 import { ContentLocationService } from '../Services/ContentLocationService';
 import { INSERT_NEW_LINE } from '../EditPlanner';
-import { getPropertyColumns, parsePropertyViewValue, propertyListShapes, propertyViewKey } from '../utils/PropertyViewUtils';
+import { getPropertyColumns, propertyViewKey } from '../utils/PropertyViewUtils';
+import { convertWrittenValue } from '../utils/FrontmatterValueParser';
+import { isOneOf, numberValue, textValue } from '../Database/QueryValues';
 
 import type { PreviewResult } from '../Services/PreviewService';
-import type { PropertyColumn, PropertyListShapeRow } from '../utils/PropertyViewUtils';
-import type { ObsidianEditIntent, ObsidianEntityLocation } from './ObsidianEditIntent';
+import type { ObsidianEditIntent } from './ObsidianEditIntent';
 import type { HeadingRow, ListItemRow, Range, TableCellRow, TaskRow } from '../Services/ContentLocationService';
 
 const logger = rootLogger.scope('WriteSync');
+const LIST_TYPES = ['bullet', 'number'] as const;
 
 export const NOTE_DELETION_DISABLED = 'DELETE FROM notes is disabled. Enable "Allow file deletion" in VaultQuery settings to delete files.';
 
 type QueryDescendants = (rows: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
-type QueryDatabase = <T>(sql: string, params?: (string | number | null)[]) => Promise<T[]>;
+type QueryDatabase = (sql: string, params?: (string | number | null)[]) => Promise<Record<string, unknown>[]>;
 type ReadNoteContent = (path: string) => Promise<string | null>;
 type TableCellMapByTable = Map<string, Map<string, TableCellRow>>;
 type TableCellKeySetByTable = Map<string, Set<string>>;
@@ -36,7 +39,7 @@ export interface IntentCreationResult {
 interface PropertyRow {
   path: string;
   key: string;
-  value: string | null;
+  value: string;
   type: string | null;
 }
 
@@ -101,7 +104,7 @@ function createPropertyIntents(previewResult: PreviewResult): ObsidianEditIntent
   return previewResult.after.map(row => createSetPropertyIntent(toPropertyRow(row)));
 }
 
-async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes: boolean, queryDatabase?: QueryDatabase): Promise<ObsidianEditIntent[]> {
+async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes: boolean, queryDatabase: QueryDatabase): Promise<ObsidianEditIntent[]> {
   if (previewResult.op === 'delete') {
     if (!allowDeleteNotes) {
       throw new Error(NOTE_DELETION_DISABLED);
@@ -130,7 +133,6 @@ async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes:
   if (previewResult.op === 'insert') {
     const isFromPropertiesView = previewResult.table === 'notes_with_properties';
     const propertyColumns = isFromPropertiesView ? await readPropertyColumns(queryDatabase) : [];
-    const isList = isFromPropertiesView ? await readPropertyListShapes(queryDatabase, propertyViewKeys(previewResult, propertyColumns)) : undefined;
 
     return previewResult.after.map(row => {
       const path = asStr(row.path);
@@ -143,13 +145,13 @@ async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes:
       }
 
       if (isFromPropertiesView) {
-        const properties: Record<string, string | unknown[]> = {};
+        const properties: Record<string, unknown> = {};
 
         for (const [key, value] of Object.entries(row)) {
           if (!NOTES_CORE_COLUMNS.includes(key) && value !== null && value !== undefined) {
             const originalKey = propertyViewKey(propertyColumns, key);
 
-            properties[originalKey] = parsePropertyViewValue(formatUnknownValue(value), isList?.(path, originalKey) ?? false);
+            properties[originalKey] = convertWrittenValue(formatUnknownValue(value), null);
           }
         }
 
@@ -176,8 +178,7 @@ function canDirectlyApplyPreviewResult(previewResult: PreviewResult): boolean {
   return DIRECT_TABLES.has(previewResult.table);
 }
 
-export async function createDirectlyApplicableIntents(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants?: QueryDescendants,
-  queryDatabase?: QueryDatabase, readNoteContent?: ReadNoteContent): Promise<IntentCreationResult | null> {
+export async function createDirectlyApplicableIntents(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent): Promise<IntentCreationResult | null> {
   if (!canDirectlyApplyPreviewResult(previewResult)) {
     return null;
   }
@@ -192,13 +193,8 @@ export async function createDirectlyApplicableIntents(app: App, previewResult: P
   return { intents, warnings };
 }
 
-async function createIntentsForResult(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants | undefined,
-  queryDatabase: QueryDatabase | undefined, readNoteContent: ReadNoteContent | undefined, warnings: string[]): Promise<ObsidianEditIntent[] | null> {
+async function createIntentsForResult(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[] | null> {
   if (previewResult.op === 'multi') {
-    if (!queryDatabase) {
-      throw new Error('Multi-statement writes require database lookup.');
-    }
-
     return await createMultiStatementIntents(app, previewResult, allowDeleteNotes, queryListItemDescendants, queryDatabase, readNoteContent, warnings);
   }
 
@@ -220,10 +216,6 @@ async function createIntentsForResult(app: App, previewResult: PreviewResult, al
 
   if (previewResult.table === 'list_items' || previewResult.table === 'list_items_view') {
     if (previewResult.table === 'list_items_view' && previewResult.op === 'delete') {
-      if (!queryListItemDescendants) {
-        throw new Error('DELETE FROM list_items_view requires descendant lookup.');
-      }
-
       const rowsToDelete = await queryListItemDescendants(previewResult.before);
 
       return createListItemIntents({ ...previewResult, before: rowsToDelete }, warnings);
@@ -233,34 +225,21 @@ async function createIntentsForResult(app: App, previewResult: PreviewResult, al
   }
 
   if (previewResult.table === 'table_cells' || previewResult.table === 'table_rows') {
-    if (!queryDatabase) {
-      throw new Error(`${previewResult.table} writes require table cell lookup.`);
-    }
-
     return await createTableRewriteIntents(previewResult, queryDatabase, warnings);
   }
 
   if (previewResult.table === 'tags') {
-    if (!queryDatabase || !readNoteContent) {
-      throw new Error('tags writes require note content and tag lookup.');
-    }
-
     return await createTagIntents(previewResult, queryDatabase, readNoteContent, warnings);
   }
 
   if (previewResult.table === 'links') {
-    if (!readNoteContent) {
-      throw new Error('links writes require note content lookup.');
-    }
-
     return await createLinkIntents(app, previewResult, readNoteContent, warnings);
   }
 
   return createPropertyIntents(previewResult);
 }
 
-async function createMultiStatementIntents(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants | undefined,
-  queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent | undefined, warnings: string[]): Promise<ObsidianEditIntent[] | null> {
+async function createMultiStatementIntents(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[] | null> {
   const intents: ObsidianEditIntent[] = [];
   const changedCellsByTable: TableCellMapByTable = new Map();
   const deletedCellsByTable: TableCellKeySetByTable = new Map();
@@ -280,8 +259,7 @@ async function createMultiStatementIntents(app: App, previewResult: PreviewResul
         newRowsByTable,
         async (path, tableIndex) => {
           return await queryMaxTableRow(queryDatabase, path, tableIndex);
-        },
-        'ObsidianEditIntentFactory'
+        }
       );
 
       continue;
@@ -293,12 +271,12 @@ async function createMultiStatementIntents(app: App, previewResult: PreviewResul
       return null;
     }
 
-    intents.push(...resultIntents);
+    appendAll(intents, resultIntents);
   }
 
   const tableCells = await buildMultiStatementTableCells(affectedTables, changedCellsByTable, deletedCellsByTable, newRowsByTable, queryDatabase, warnings);
 
-  intents.push(...createTableRewriteIntentsFromCells(tableCells));
+  appendAll(intents, createTableRewriteIntentsFromCells(tableCells));
 
   return intents;
 }
@@ -356,53 +334,27 @@ async function buildMultiStatementTableCells(affectedTables: Set<string>, change
     const deletedCells = deletedCellsByTable.get(tableKey) || new Set<string>();
     const existingCellRows = await queryExistingTableCells(path, tableIndex, queryDatabase, warnings);
 
-    allTableCells.push(...mergeExistingCells(existingCellRows, changedCells, deletedCells));
+    appendAll(allTableCells, mergeExistingCells(existingCellRows, changedCells, deletedCells));
 
     const newRows = newRowsByTable.get(tableKey);
 
     if (newRows) {
-      allTableCells.push(...newRows);
+      appendAll(allTableCells, newRows);
     }
   }
 
   return allTableCells;
 }
 
-async function readPropertyColumns(queryDatabase?: QueryDatabase) {
-  if (!queryDatabase) throw new Error('Property view writes require frontmatter key lookup.');
-  const rows = await queryDatabase<{ key: string }>('SELECT DISTINCT key FROM properties ORDER BY key');
+async function readPropertyColumns(queryDatabase: QueryDatabase) {
+  const rows = await queryDatabase('SELECT DISTINCT key FROM properties ORDER BY key');
 
-  return getPropertyColumns(rows.map(row => row.key));
+  return getPropertyColumns(rows.map(row => textValue(row.key)));
 }
 
-function propertyViewKeys(previewResult: PreviewResult, propertyColumns: PropertyColumn[]): string[] {
-  const keys = new Set<string>();
-
-  for (const row of previewResult.after) {
-    for (const column of Object.keys(row)) {
-      if (NOTES_CORE_COLUMNS.includes(column)) continue;
-
-      for (const key of propertyColumns.find(candidate => candidate.columnName === column)?.keys ?? []) {
-        keys.add(key);
-      }
-    }
-  }
-
-  return [...keys];
-}
-
-async function readPropertyListShapes(queryDatabase: QueryDatabase | undefined, keys: string[]): Promise<(path: string, key: string) => boolean> {
-  if (!queryDatabase) throw new Error('Property view writes require frontmatter key lookup.');
-  if (keys.length === 0) return propertyListShapes([]);
-  const sql = `SELECT path, key, MAX(array_index IS NOT NULL) AS is_list FROM properties WHERE key IN (${keys.map(() => '?').join(', ')}) GROUP BY path, key`;
-
-  return propertyListShapes(await queryDatabase<PropertyListShapeRow>(sql, keys));
-}
-
-async function createNotesWithPropertiesUpdateIntents(previewResult: PreviewResult, queryDatabase?: QueryDatabase): Promise<ObsidianEditIntent[]> {
+async function createNotesWithPropertiesUpdateIntents(previewResult: PreviewResult, queryDatabase: QueryDatabase): Promise<ObsidianEditIntent[]> {
   const intents: ObsidianEditIntent[] = [];
   const propertyColumns = await readPropertyColumns(queryDatabase);
-  const isList = await readPropertyListShapes(queryDatabase, propertyViewKeys(previewResult, propertyColumns));
 
   for (let i = 0; i < previewResult.after.length; i++) {
     const afterRow = previewResult.after[i];
@@ -434,15 +386,7 @@ async function createNotesWithPropertiesUpdateIntents(previewResult: PreviewResu
         intents.push({ type: 'deleteProperty', path, key: originalKey });
       }
       else {
-        const value = parsePropertyViewValue(formatUnknownValue(afterValue), isList(path, originalKey));
-
-        intents.push({
-          type: 'setProperty',
-          path,
-          key: originalKey,
-          value: Array.isArray(value) ? JSON.stringify(value) : value,
-          valueType: Array.isArray(value) ? 'array' : null
-        });
+        intents.push({ type: 'setProperty', path, key: originalKey, value: formatUnknownValue(afterValue), valueType: null });
       }
     }
   }
@@ -595,17 +539,11 @@ async function createTagInsertIntents(previewResult: PreviewResult, queryDatabas
     }))), warnings, true);
 
   for (const [path, newTags] of frontmatterTagsByPath) {
-    const existingTagsResult = await queryDatabase<{ tag_name: string }>('SELECT DISTINCT tag_name FROM tags WHERE path = ?', [path]);
-    const existingTags = existingTagsResult.map(r => r.tag_name.startsWith('#') ? r.tag_name.slice(1) : r.tag_name);
+    const existingTagsResult = await queryDatabase('SELECT DISTINCT tag_name FROM tags WHERE path = ?', [path]);
+    const existingTags = existingTagsResult.map(r => textValue(r.tag_name).replace(/^#/, ''));
     const allTags = [...new Set([...existingTags, ...newTags])];
 
-    intents.push({
-      type: 'setProperty',
-      path,
-      key: 'tags',
-      value: JSON.stringify(allTags),
-      valueType: 'tags'
-    });
+    intents.push({ type: 'setProperty', path, key: 'tags', value: allTags, valueType: 'tags' });
   }
 
   return intents;
@@ -811,15 +749,21 @@ async function createLinkInsertIntents(app: App, previewResult: PreviewResult, r
     (content, links) => insertLineItems(content, links), warnings, true);
 }
 
-function insertLineItems(content: string, items: Array<{ value: string; lineNumber: number | null; insertPosition: string }>): string {
+interface LineItem {
+  value: string;
+  lineNumber: number | null;
+  insertPosition: string;
+}
+
+function insertLineItems(content: string, items: LineItem[]): string {
   const lines = content.split('\n');
-  const itemsWithPosition = items.filter(item => item.lineNumber !== null);
+  const itemsWithPosition = items.filter((item): item is LineItem & { lineNumber: number } => item.lineNumber !== null);
   const itemsToAppend = items.filter(item => item.lineNumber === null);
 
-  itemsWithPosition.sort((a, b) => (b.lineNumber as number) - (a.lineNumber as number));
+  itemsWithPosition.sort((a, b) => b.lineNumber - a.lineNumber);
 
   for (const item of itemsWithPosition) {
-    const lineIdx = (item.lineNumber as number) - 1;
+    const lineIdx = item.lineNumber - 1;
 
     if (lineIdx >= 0 && lineIdx < lines.length) {
       switch (item.insertPosition) {
@@ -883,16 +827,18 @@ async function buildCellsForTableRowsInsert(previewResult: PreviewResult, queryD
     newCellsByTable,
     async (path, tableIndex) => {
       return await queryMaxTableRow(queryDatabase, path, tableIndex);
-    },
-    'ObsidianEditIntentFactory'
+    }
   );
 
   for (const tableKey of affectedTables) {
     const { path, tableIndex } = parseTableKey(tableKey);
     const existingCellRows = await queryExistingTableCells(path, tableIndex, queryDatabase, warnings);
     const newCells = newCellsByTable.get(tableKey) || [];
-    const explicitRowIndices = newCells.map(c => c.row_index).filter(idx => idx !== undefined && idx !== null);
-    const insertAtIndex = explicitRowIndices.length > 0 ? Math.min(...explicitRowIndices) : null;
+    let insertAtIndex: number | null = null;
+
+    for (const { row_index } of newCells) {
+      if (row_index != null && (insertAtIndex === null || row_index < insertAtIndex)) insertAtIndex = row_index;
+    }
 
     for (const cell of existingCellRows) {
       if (insertAtIndex !== null && cell.row_index >= insertAtIndex) {
@@ -902,7 +848,7 @@ async function buildCellsForTableRowsInsert(previewResult: PreviewResult, queryD
       allCells.push(cell);
     }
 
-    allCells.push(...newCells);
+    appendAll(allCells, newCells);
   }
 
   return allCells;
@@ -933,13 +879,13 @@ async function buildCellsForTableCellsOperation(previewResult: PreviewResult, qu
         }
       }
 
-      allCells.push(...mergeExistingCells(existingCellRows, changedCellMap, new Set<string>()));
+      appendAll(allCells, mergeExistingCells(existingCellRows, changedCellMap, new Set<string>()));
       continue;
     }
 
     if (previewResult.op === 'insert') {
-      allCells.push(...existingCellRows);
-      allCells.push(...changedCells.filter(cell => cell.path === path && cell.table_index === tableIndex));
+      appendAll(allCells, existingCellRows);
+      appendAll(allCells, changedCells.filter(cell => cell.path === path && cell.table_index === tableIndex));
       continue;
     }
 
@@ -952,7 +898,7 @@ async function buildCellsForTableCellsOperation(previewResult: PreviewResult, qu
         }
       }
 
-      allCells.push(...mergeExistingCells(existingCellRows, new Map<string, TableCellRow>(), deletedCellKeys));
+      appendAll(allCells, mergeExistingCells(existingCellRows, new Map<string, TableCellRow>(), deletedCellKeys));
     }
   }
 
@@ -960,15 +906,15 @@ async function buildCellsForTableCellsOperation(previewResult: PreviewResult, qu
 }
 
 async function queryExistingTableCells(path: string, tableIndex: number, queryDatabase: QueryDatabase, warnings: string[]): Promise<TableCellRow[]> {
-  const rows = await queryDatabase<Record<string, unknown>>('SELECT * FROM table_cells WHERE path = ? AND table_index = ? ORDER BY row_index, column_name', [path, tableIndex]);
+  const rows = await queryDatabase('SELECT * FROM table_cells WHERE path = ? AND table_index = ? ORDER BY row_index, column_name', [path, tableIndex]);
 
   return convertRows(rows, row => toTableCellRow(row, warnings));
 }
 
 async function queryMaxTableRow(queryDatabase: QueryDatabase, path: string, tableIndex: number): Promise<number> {
-  const rows = await queryDatabase<{ max_row: number }>('SELECT COALESCE(MAX(row_index), -1) as max_row FROM table_cells WHERE path = ? AND table_index = ?', [path, tableIndex]);
+  const rows = await queryDatabase('SELECT COALESCE(MAX(row_index), -1) as max_row FROM table_cells WHERE path = ? AND table_index = ?', [path, tableIndex]);
 
-  return rows[0].max_row + 1;
+  return numberValue(rows[0].max_row) + 1;
 }
 
 function createTableRewriteIntentsFromCells(cells: TableCellRow[]): ObsidianEditIntent[] {
@@ -993,14 +939,10 @@ function createTaskIntents(previewResult: PreviewResult, warnings: string[]): Ob
   if (previewResult.op === 'delete') {
     return convertRows(previewResult.before, row => toTaskRow(row, warnings)).map(task => ({
       type: 'deleteTask',
-      location: entityLocation(task),
+      path: task.path,
       task
     }));
   }
-
-  const isNewTasks = previewResult.before.length === 0 ||
-    previewResult.after.every(afterRow => !previewResult.before.some(beforeRow => beforeRow.id === afterRow.id)
-    );
 
   const intents: ObsidianEditIntent[] = [];
 
@@ -1012,13 +954,8 @@ function createTaskIntents(previewResult: PreviewResult, warnings: string[]): Ob
     }
 
     const beforeRow = previewResult.before.find(before => before.id === row.id);
-    const hasMatchingBefore = !!beforeRow;
 
-    if (beforeRow) {
-      copyMissingLocationFields(task, beforeRow);
-    }
-
-    if (isNewTasks || !hasMatchingBefore) {
+    if (!beforeRow) {
       if (task.line_number == null) {
         task.line_number = INSERT_NEW_LINE;
       }
@@ -1026,16 +963,17 @@ function createTaskIntents(previewResult: PreviewResult, warnings: string[]): Ob
       intents.push({
         type: 'insertTask',
         path: task.path,
-        lineNumber: task.line_number,
         task
       });
 
       continue;
     }
 
+    copyMissingLocationFields(task, beforeRow);
+
     intents.push({
       type: 'replaceTask',
-      location: entityLocation(task),
+      path: task.path,
       task
     });
   }
@@ -1047,7 +985,7 @@ function createHeadingIntents(previewResult: PreviewResult, warnings: string[]):
   if (previewResult.op === 'delete') {
     return convertRows(previewResult.before, row => toHeadingRow(row, warnings)).map(heading => ({
       type: 'deleteHeading',
-      location: entityLocation(heading),
+      path: heading.path,
       heading
     }));
   }
@@ -1069,7 +1007,6 @@ function createHeadingIntents(previewResult: PreviewResult, warnings: string[]):
       intents.push({
         type: 'insertHeading',
         path: heading.path,
-        lineNumber: heading.line_number,
         heading
       });
 
@@ -1078,7 +1015,7 @@ function createHeadingIntents(previewResult: PreviewResult, warnings: string[]):
 
     intents.push({
       type: 'replaceHeading',
-      location: entityLocation(heading),
+      path: heading.path,
       heading
     });
   }
@@ -1090,7 +1027,7 @@ function createListItemIntents(previewResult: PreviewResult, warnings: string[])
   if (previewResult.op === 'delete') {
     return convertRows(previewResult.before, row => toListItemRow(row, warnings)).map(listItem => ({
       type: 'deleteListItem',
-      location: entityLocation(listItem),
+      path: listItem.path,
       listItem
     }));
   }
@@ -1098,19 +1035,11 @@ function createListItemIntents(previewResult: PreviewResult, warnings: string[])
   if (previewResult.op === 'insert') {
     const intents: ObsidianEditIntent[] = [];
 
-    for (let index = 0; index < previewResult.after.length; index++) {
-      const listItem = toListItemRow(previewResult.after[index], warnings);
+    for (const row of previewResult.after) {
+      const listItem = toListItemRow(row, warnings);
 
       if (!listItem) {
         continue;
-      }
-
-      if (listItem.list_index == null) {
-        listItem.list_index = 0;
-      }
-
-      if (listItem.item_index == null) {
-        listItem.item_index = index;
       }
 
       if (listItem.line_number == null) {
@@ -1120,7 +1049,6 @@ function createListItemIntents(previewResult: PreviewResult, warnings: string[])
       intents.push({
         type: 'insertListItem',
         path: listItem.path,
-        lineNumber: listItem.line_number,
         listItem
       });
     }
@@ -1145,7 +1073,7 @@ function createListItemIntents(previewResult: PreviewResult, warnings: string[])
 
     intents.push({
       type: 'replaceListItem',
-      location: entityLocation(listItem),
+      path: listItem.path,
       listItem
     });
   }
@@ -1154,13 +1082,11 @@ function createListItemIntents(previewResult: PreviewResult, warnings: string[])
 }
 
 function toPropertyRow(row: Row): PropertyRow {
-  const valueType = asStr(row.value_type, null) ?? asStr(row.type, null);
-
   return {
     path: asStr(row.path),
     key: asStr(row.key),
-    value: asStr(row.value, null),
-    type: valueType
+    value: asStr(row.value),
+    type: asStr(row.value_type, null) ?? asStr(row.type, null)
   };
 }
 
@@ -1240,16 +1166,6 @@ function copyMissingLocationFields(row: { start_offset?: number | null; end_offs
   row.block_id ??= beforeLocation.block_id;
 }
 
-function entityLocation(row: { path: string; block_id?: string | null; start_offset?: number | null; end_offset?: number | null; line_number?: number | null; }): ObsidianEntityLocation {
-  return {
-    path: row.path,
-    blockId: row.block_id,
-    startOffset: row.start_offset,
-    endOffset: row.end_offset,
-    lineNumber: row.line_number
-  };
-}
-
 function toHeadingRow(row: Row, warnings: string[]): HeadingRow | null {
   const path = readRequiredPath(row, 'toHeadingRow', warnings);
 
@@ -1279,7 +1195,7 @@ function toListItemRow(row: Row, warnings: string[]): ListItemRow | null {
     item_index: asNum(row.item_index, 0),
     parent_index: asNum(row.parent_index, null),
     content: asStr(row.content),
-    list_type: (row.list_type as 'bullet' | 'number') || 'bullet',
+    list_type: isOneOf(LIST_TYPES, row.list_type) ? row.list_type : 'bullet',
     indent_level: asNum(row.indent_level, 0),
     ...readLocationFields(row)
   };

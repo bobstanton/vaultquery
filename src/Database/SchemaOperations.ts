@@ -62,13 +62,9 @@ export function createIndexes(db: Database, features: EnabledFeatures | undefine
   }
 }
 
-export function runPragmaStatements(db: Database, onWarn: (error: unknown) => void): void {
-  try {
-    for (const pragma of PRAGMA_STATEMENTS) {
-      db.run(pragma);
-    }
-  } catch (error) {
-    onWarn(error);
+export function runPragmaStatements(db: Database): void {
+  for (const pragma of PRAGMA_STATEMENTS) {
+    db.run(pragma);
   }
 }
 

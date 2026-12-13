@@ -1,7 +1,6 @@
 import { debounce, sanitizeHTMLToDom } from 'obsidian';
-import { mergeHelpers } from 'placeholder-resolver/core';
+import { compileUserFunction, mergeHelpers } from 'placeholder-resolver/core';
 import { obsidianHelpers } from 'placeholder-resolver/obsidian';
-import { renderUserHtmlTemplate } from 'user-template-renderer';
 import { BaseRenderer } from './BaseRenderer';
 import { logger as rootLogger } from '../utils/logger';
 import { getErrorMessage } from '../utils/ErrorMessages';
@@ -95,20 +94,14 @@ export class JavaScriptRenderer extends BaseRenderer {
 
       container.empty();
 
-      renderUserHtmlTemplate({
-        template,
-        mode: 'function-body',
-        args: [
-          { name: 'results', value: context.results },
-          { name: 'query', value: context.query },
-          { name: 'count', value: context.count },
-          { name: 'h', value: helpers },
-        ],
-        container,
-        sanitize: sanitizeHTMLToDom,
-        clearContainer: false,
-        setupRoot: (root) => this.setupInternalLinks(root, openFile),
-      });
+      const html = compileUserFunction(template, ['results', 'query', 'count', 'h'])(context.results, context.query, context.count, helpers);
+
+      if (typeof html !== 'string') {
+        throw new Error('Template must return an HTML string');
+      }
+
+      container.append(sanitizeHTMLToDom(html));
+      this.setupInternalLinks(container, openFile);
     }
     catch (error: unknown) {
       logger.error('JavaScript rendering failed', error);

@@ -1,7 +1,8 @@
-import { TFile, EventRef } from 'obsidian';
+import { TFile, Component, EventRef } from 'obsidian';
 export { EventRef } from 'obsidian';
 
 type QueryValue = string | number | boolean | null | Uint8Array;
+type SqlParameter = number | string | Uint8Array | null;
 
 interface CsvFormat {
     readonly kind: 'csv';
@@ -21,18 +22,19 @@ interface JsonFormat {
 }
 type TabularFormat = CsvFormat | JsonFormat;
 type DataFileFormat = TabularFormat['kind'];
-type TabularColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON';
+declare const TABULAR_COLUMN_TYPES: readonly ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"];
+type TabularColumnType = typeof TABULAR_COLUMN_TYPES[number];
 interface TabularColumn {
     readonly name: string;
     readonly type: TabularColumnType;
 }
 type TabularValue = string | number | null;
 type TabularRows = readonly (readonly TabularValue[])[];
-interface TabularDocument {
+interface TabularDocument<Format extends TabularFormat = TabularFormat> {
     readonly path: string;
     readonly columns: readonly TabularColumn[];
     readonly rows: TabularRows;
-    readonly format: TabularFormat;
+    readonly format: Format;
     readonly source: string;
     readonly sourceBytes: number;
 }
@@ -44,7 +46,7 @@ interface TabularParseLimits {
 type Row = Record<string, unknown>;
 type SqlAndParams = {
     sql: string;
-    params?: unknown[];
+    params?: SqlParameter[];
 };
 type PreviewResult = {
     op: "insert" | "update" | "delete" | "multi";
@@ -60,6 +62,7 @@ type PreviewResult = {
     dataFileColumns?: readonly string[];
 };
 
+declare const DATA_FILE_STATUSES: readonly ["ready", "unvalidated", "unavailable"];
 interface IndexedDataFile {
     readonly path: string;
     readonly relationName: string | null;
@@ -68,7 +71,7 @@ interface IndexedDataFile {
     readonly mtime: number;
     readonly sourceBytes: number;
     readonly format: TabularFormat | null;
-    readonly status: 'ready' | 'unvalidated' | 'unavailable';
+    readonly status: typeof DATA_FILE_STATUSES[number];
     readonly error: string | null;
 }
 
@@ -80,6 +83,32 @@ interface TemplateSubstitution {
 type TemplateRenderer = (strings: readonly string[], substitutions: readonly TemplateSubstitution[]) => string;
 
 type ResolveNoteText = (text: string, format?: (value: string) => string, render?: TemplateRenderer) => Promise<string>;
+
+interface ParameterRange {
+    min: number;
+    max: number;
+}
+type ParameterValue = number | string | boolean | string[] | ParameterRange;
+type ParameterScale = 'linear' | 'log';
+interface ParameterDefinition {
+    readonly name: string;
+    readonly type: string;
+    readonly control: string;
+    readonly label: string;
+    readonly defaultValue: ParameterValue;
+    readonly min?: number;
+    readonly max?: number;
+    readonly step?: number;
+    readonly scale?: ParameterScale;
+    readonly showValue?: boolean;
+    readonly width?: string;
+    readonly options?: readonly string[];
+    readonly rows?: readonly Readonly<Record<string, unknown>>[];
+    readonly optionsQuery?: string;
+    readonly defaultAll?: boolean;
+    readonly defaultFromOptions?: boolean;
+    readonly extra: Readonly<Record<string, unknown>>;
+}
 
 type ProviderColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BLOB';
 interface ProviderColumnDefinition {
@@ -102,12 +131,12 @@ interface ProviderTableDefinition {
     defaultStaleAfterMs?: number;
 }
 type ProviderLoadMode = 'eager' | 'lazy';
-interface ProviderRefreshDefinition {
+interface ProviderRefreshDefinition<Request = Record<string, unknown>> {
     id: string;
     displayName?: string;
     loadMode?: ProviderLoadMode;
     requestedTables?: string[];
-    request: Record<string, unknown>;
+    request: Request;
 }
 interface ProviderDefinitionBlockContext {
     resolveNoteText?: ResolveNoteText;
@@ -115,10 +144,10 @@ interface ProviderDefinitionBlockContext {
     blockIndex: number;
     blockHash: string;
 }
-interface ProviderDefinitionBlock {
+interface ProviderDefinitionBlock<Request = Record<string, unknown>> {
     noteParameters?: boolean;
     language: string;
-    parse: (source: string, context: ProviderDefinitionBlockContext) => Promise<ProviderRefreshDefinition> | ProviderRefreshDefinition;
+    parse: (source: string, context: ProviderDefinitionBlockContext) => Promise<ProviderRefreshDefinition<Request>> | ProviderRefreshDefinition<Request>;
     completions?: ProviderDefinitionCompletionConfig;
 }
 interface ProviderDefinitionCompletionItem {
@@ -131,14 +160,15 @@ interface ProviderDefinitionCompletionConfig {
     keys: ProviderDefinitionCompletionItem[];
     values?: Record<string, ProviderDefinitionCompletionItem[]>;
     multiValueKeys?: string[];
+    nestedKeys?: Record<string, ProviderDefinitionCompletionItem[]>;
 }
-interface ProviderRefreshContext {
+interface ProviderRefreshContext<Request = Record<string, unknown>> {
     providerId: string;
     definitionId: string;
     requestedTables?: string[];
-    request?: Record<string, unknown>;
+    request: Request;
     existingStatus: TableProviderStatus[];
-    existingSnapshots?: ProviderSnapshotMetadata[];
+    existingSnapshots?: ProviderExistingSnapshot[];
     signal?: AbortSignal;
 }
 interface ProviderSnapshotMetadata {
@@ -149,6 +179,9 @@ interface ProviderSnapshotMetadata {
     expiresAt: number;
     etag?: string;
     lastModified?: string;
+}
+interface ProviderExistingSnapshot extends ProviderSnapshotMetadata {
+    columns?: readonly TabularColumn[];
 }
 interface ProviderTableSnapshot extends ProviderSnapshotMetadata {
     kind: 'table';
@@ -171,17 +204,16 @@ interface ProviderTablesChangedEvent {
     definitionId: string;
     tables: string[];
 }
-interface VaultQueryTableProvider {
+interface VaultQueryTableProvider<Request = Record<string, unknown>> {
     id: string;
     displayName: string;
     loadMode?: ProviderLoadMode;
     tables: ProviderTableDefinition[];
     definitionTables?: {
         format: 'csv' | 'json';
-        readOnly: true;
     };
-    definitionBlock: ProviderDefinitionBlock;
-    refresh: (context: ProviderRefreshContext) => Promise<ProviderRefreshResult>;
+    definitionBlock: ProviderDefinitionBlock<Request>;
+    refresh(context: ProviderRefreshContext<Request>): Promise<ProviderRefreshResult>;
     whenIdle?: () => Promise<void>;
 }
 interface TableProviderRegistration {
@@ -265,10 +297,11 @@ declare class QueryIterationInvalidatedError extends Error {
     constructor();
 }
 
-interface SqlSyntax {
-    readonly keywords: ReadonlySet<string>;
-    readonly functions: ReadonlySet<string>;
-    readonly types: ReadonlySet<string>;
+type SqlHighlightKind = 'comment' | 'string' | 'number' | 'keyword' | 'function' | 'type' | 'name' | 'operator';
+interface SqlHighlightToken {
+    readonly from: number;
+    readonly to: number;
+    readonly kind: SqlHighlightKind;
 }
 
 interface SqlCompletionRequest {
@@ -290,6 +323,110 @@ interface SqlCompletionResult {
     from: number;
     to: number;
     items: SqlCompletionItem[];
+}
+
+interface ParameterDraft {
+    readonly name: string;
+    readonly type: string;
+    readonly control: string;
+}
+interface ParameterControlContext {
+    readonly definition: ParameterDefinition;
+    readonly key: string;
+    getValue(): ParameterValue;
+    report(raw: unknown, options?: {
+        continuous?: boolean;
+    }): void;
+    register(cleanup: () => void): void;
+}
+type ParameterDisplay = (value: ParameterValue) => void;
+interface ParameterTypeExtension {
+    readonly type: string;
+    readonly controls?: readonly string[];
+    defaultControl(draft: {
+        min?: number;
+        max?: number;
+        hasOptions: boolean;
+    }): string;
+    coerce(raw: unknown, definition: ParameterDefinition): ParameterValue | undefined;
+    emptyValue(definition: ParameterDefinition): ParameterValue;
+}
+interface ParameterControlExtension {
+    readonly control: string;
+    readonly types?: readonly string[];
+    readonly freeEntry?: boolean;
+    coerce?(raw: unknown, definition: ParameterDefinition): ParameterValue | undefined;
+    validate?(definition: ParameterDefinition, hasOptionsQuery: boolean): string | undefined;
+    render(item: HTMLElement, context: ParameterControlContext): ParameterDisplay;
+}
+interface ParameterKeyInfo {
+    readonly key: string;
+    readonly description?: string;
+    readonly apply?: string;
+    readonly choices?: readonly string[];
+    readonly choiceDetails?: Readonly<Record<string, string>>;
+    readonly examples?: readonly string[];
+}
+interface ParameterKeyExtension {
+    readonly key: string;
+    readonly description?: string;
+    readonly apply?: string;
+    readonly choices?: readonly string[];
+    readonly choiceDetails?: Readonly<Record<string, string>>;
+    readonly examples?: readonly string[];
+    parse(raw: unknown, draft: ParameterDraft): {
+        value: unknown;
+    } | {
+        error: string;
+    };
+    decorate?(item: HTMLElement, context: ParameterControlContext): void;
+}
+interface ParameterChange {
+    readonly names: ReadonlySet<string>;
+    readonly continuous: boolean;
+    readonly origin?: object;
+    readonly definitions: boolean;
+}
+interface ParameterSetOptions {
+    continuous?: boolean;
+    origin?: object;
+}
+interface ParameterControlsOptions {
+    layout?: 'horizontal' | 'vertical';
+    collapsed?: boolean;
+}
+interface RenderedParameterControls {
+    dispose(): void;
+}
+interface ParameterScope {
+    readonly definitions: readonly ParameterDefinition[];
+    readonly errors: readonly string[];
+    values(names?: Iterable<string>): Record<string, ParameterValue>;
+    set(changes: Record<string, unknown>, options?: ParameterSetOptions): void;
+    publish(values: Record<string, unknown>, options?: {
+        origin?: object;
+    }): void;
+    provideBindings(root: string, values: Record<string, unknown>): void;
+    refreshOptions?(queries: ReadonlySet<string>, origin?: object): Promise<void>;
+    onChange(listener: (change: ParameterChange) => void, options?: {
+        delayMs?: number;
+    }): () => void;
+    renderControls(host: HTMLElement, options?: ParameterControlsOptions): RenderedParameterControls;
+}
+interface ParameterScopeRequest {
+    sourcePath: string;
+    owner: Component;
+    declarations?: unknown;
+    noteScoped?: boolean;
+    order?: number;
+    bindings?: Record<string, Record<string, unknown>>;
+}
+interface VaultQueryParameterAPI {
+    registerType(extension: ParameterTypeExtension): () => void;
+    registerControl(extension: ParameterControlExtension): () => void;
+    registerKey(extension: ParameterKeyExtension): () => void;
+    keys(): ParameterKeyInfo[];
+    openScope(request: ParameterScopeRequest): Promise<ParameterScope>;
 }
 
 interface SchemaColumnDoc {
@@ -347,12 +484,14 @@ interface FileIndexedEvent {
     path: string;
     isUpdate: boolean;
     source: FileIndexedSource;
+    tables?: string[];
 }
 type FileIndexedSource = 'note' | 'other-file' | 'image' | 'csv';
 interface FilesIndexedEvent {
     paths: string[];
     isUpdate: boolean;
     source: FileIndexedSource;
+    tables?: string[];
 }
 interface ExternalRootsChangedEvent {
     roots: ExternalRootStatus[];
@@ -416,9 +555,10 @@ interface QueryMirrorStatus {
 }
 interface QueryTemplateOptions {
     bindings?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+    scope?: ParameterScope;
 }
 interface IVaultQueryAPI {
-    readonly sqlSyntax?: SqlSyntax;
+    readonly parameters: VaultQueryParameterAPI;
     iterateQueryBatches(sql: string, noteSource?: NoteSource, options?: QueryIterationOptions & QueryTemplateOptions): AsyncIterableIterator<QueryResult[]>;
     /**
      * Run a single SELECT against the indexed vault data, excluding action functions.
@@ -447,7 +587,7 @@ interface IVaultQueryAPI {
      * Useful before a plugin runs queries that need the full vault, not a
      * partially built startup index. Rejects if timeoutMs expires before it is ready.
      */
-    waitForIndexing(timeoutMs?: number): Promise<void>;
+    waitForIndexing(timeoutMs?: number, signal?: AbortSignal): Promise<void>;
     /**
      * Check whether the database is currently usable.
      */
@@ -481,6 +621,7 @@ interface IVaultQueryAPI {
      */
     getAutocompleteSchema(): Promise<AutocompleteSchemaShape>;
     getSqlCompletions(request: SqlCompletionRequest): Promise<SqlCompletionResult | null>;
+    highlightSql(sql: string): SqlHighlightToken[];
     /**
      * True when a file passes the indexing filters in settings.
      */
@@ -570,7 +711,6 @@ interface WaitForAPIOptions {
     /** If true, also waits for indexing to complete before returning (default: false) */
     waitForReady?: boolean;
 }
-type VaultQueryProviderRegistrationState = 'registered' | 'vaultquery-unavailable' | 'feature-disabled' | 'failed' | 'disposed';
 interface VaultQueryProviderRegistrationLogger {
     debug?: (message: string) => void;
     info?: (message: string) => void;
@@ -581,24 +721,11 @@ interface RegisterVaultQueryTableProvidersOptions {
     /** Stable plugin id used in log messages */
     pluginId: string;
     /** Provider objects to register with VaultQuery */
-    providers: VaultQueryTableProvider[] | (() => VaultQueryTableProvider[]);
+    providers: VaultQueryTableProvider[];
     /** Optional logger; defaults to console */
     logger?: VaultQueryProviderRegistrationLogger;
-    /** Initial VaultQuery wait settings */
-    wait?: WaitForAPIOptions;
-    /** Retry when VaultQuery is unavailable or temporarily fails. Defaults to true. */
-    retry?: boolean;
-    /** Delay before background retry attempts. Defaults to 5000ms. */
-    retryDelayMs?: number;
-    /** Maximum background retry attempts. Omit for unlimited retries while not disposed. */
-    maxRetryAttempts?: number;
 }
 interface ManagedVaultQueryTableProviderRegistration {
-    readonly state: VaultQueryProviderRegistrationState;
-    readonly registrations: TableProviderRegistration[];
-    readonly lastError?: unknown;
-    getStatus(providerId?: string): Promise<TableProviderStatus[]>;
-    retryNow(): Promise<VaultQueryProviderRegistrationState>;
     dispose(): Promise<void>;
 }
 type VaultQueryAppLike = object & {
@@ -690,4 +817,4 @@ interface VaultQueryPlugin {
 }
 
 export { FilePreviewStaleError, FileWriteApplyError, QueryIterationInvalidatedError, VAULTQUERY_API_READY_EVENT, declareVaultQueryProviderBlockLanguages, getVaultQueryAPI, isVaultQueryEnabled, registerVaultQueryTableProviders, retainsRows, waitForVaultQueryAPI };
-export type { AutocompleteSchemaColumnInfo, AutocompleteSchemaRelationInfo, AutocompleteSchemaShape, CsvFormat, DataFileFormat, DatabaseHealth, DatabaseLostEvent, DatabaseRestoredEvent, ExternalRoot, ExternalRootFailure, ExternalRootState, ExternalRootStatus, ExternalRootsChangedEvent, FileIndexedEvent, FileIndexedSource, FileRemovedEvent, FileWritePhase, FilesIndexedEvent, IVaultQueryAPI, IndexedProviderDefinitionBlock, IndexingStats, JsonFormat, ManagedVaultQueryTableProviderRegistration, NoteSource, PreviewResult, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, QueryIterationOptions, QueryMirrorStatus, QueryRelations, QueryResult, QueryTemplateOptions, QueryValue, RegisterVaultQueryTableProvidersOptions, SchemaColumnDoc, SchemaTable, SqlCompletionItem, SqlCompletionRequest, SqlCompletionResult, SqlSyntax, TableProviderRegistration, TableProviderStatus, TabularColumn, TabularColumnType, TabularDocument, TabularFormat, TabularParseLimits, TabularValue, VaultIndexedEvent, VaultQueryAppLike, VaultQueryCapabilities, VaultQueryPlugin, VaultQueryProviderRegistrationLogger, VaultQueryProviderRegistrationState, VaultQueryTableProvider, WaitForAPIOptions };
+export type { AutocompleteSchemaColumnInfo, AutocompleteSchemaRelationInfo, AutocompleteSchemaShape, CsvFormat, DataFileFormat, DatabaseHealth, DatabaseLostEvent, DatabaseRestoredEvent, ExternalRoot, ExternalRootFailure, ExternalRootState, ExternalRootStatus, ExternalRootsChangedEvent, FileIndexedEvent, FileIndexedSource, FileRemovedEvent, FileWritePhase, FilesIndexedEvent, IVaultQueryAPI, IndexedProviderDefinitionBlock, IndexingStats, JsonFormat, ManagedVaultQueryTableProviderRegistration, NoteSource, ParameterChange, ParameterControlContext, ParameterControlExtension, ParameterControlsOptions, ParameterDefinition, ParameterDisplay, ParameterDraft, ParameterKeyExtension, ParameterKeyInfo, ParameterRange, ParameterScale, ParameterScope, ParameterScopeRequest, ParameterSetOptions, ParameterTypeExtension, ParameterValue, PreviewResult, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderExistingSnapshot, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, QueryIterationOptions, QueryMirrorStatus, QueryRelations, QueryResult, QueryTemplateOptions, QueryValue, RegisterVaultQueryTableProvidersOptions, RenderedParameterControls, SchemaColumnDoc, SchemaTable, SqlCompletionItem, SqlCompletionRequest, SqlCompletionResult, SqlHighlightKind, SqlHighlightToken, TableProviderRegistration, TableProviderStatus, TabularColumn, TabularColumnType, TabularDocument, TabularFormat, TabularParseLimits, TabularValue, VaultIndexedEvent, VaultQueryAppLike, VaultQueryCapabilities, VaultQueryParameterAPI, VaultQueryPlugin, VaultQueryProviderRegistrationLogger, VaultQueryTableProvider, WaitForAPIOptions };

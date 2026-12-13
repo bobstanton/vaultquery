@@ -16,7 +16,7 @@ const TASK_TEXT_STRIP_PATTERNS: readonly RegExp[] = [
   globalStrip(TASK_DATE_REGEXES.startDate),
   globalStrip(TASK_DATE_REGEXES.dueDate),
   globalStrip(TASK_DATE_REGEXES.doneDate),
-  globalStrip(TASK_DATE_REGEXES.cancelledDate),
+  globalStrip(TASK_DATE_REGEXES.canceledDate),
   new RegExp(`🔁\\s*[^${TASK_RECURRENCE_TERMINATORS}]*`, 'gu'),
   globalStrip(TASK_ON_COMPLETION_REGEX),
   globalStrip(TASK_ID_REGEX),

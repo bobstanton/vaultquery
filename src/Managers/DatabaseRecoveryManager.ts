@@ -1,6 +1,7 @@
 import { App, Notice } from 'obsidian';
 import { VaultQueryAPI } from '../VaultQueryAPI';
 import type { VaultQuerySettings } from '../Settings/Settings';
+import type { ParameterService } from '../Parameters/ParameterService';
 import { logger as rootLogger } from '../utils/logger';
 
 const logger = {
@@ -12,6 +13,7 @@ const logger = {
 interface DatabaseRecoveryManagerOptions {
   app: App;
   settings: VaultQuerySettings;
+  parameters: ParameterService;
   getApi: () => VaultQueryAPI | null;
   setApi: (api: VaultQueryAPI) => void;
   onApiRecreated: () => void;
@@ -25,15 +27,7 @@ export class DatabaseRecoveryManager {
 
   public constructor(private readonly options: DatabaseRecoveryManagerOptions) {}
 
-  public async recordCurrentHealth(): Promise<void> {
-    const api = this.options.getApi();
-
-    if (!api) {
-      this.lastHealthCheck = null;
-
-      return;
-    }
-
+  public async recordCurrentHealth(api: VaultQueryAPI): Promise<void> {
     const health = await api.checkDatabaseHealthAsync();
 
     this.lastHealthCheck = {
@@ -115,13 +109,16 @@ export class DatabaseRecoveryManager {
       // subscriptions keep working on the replacement API instance.
       const api = await VaultQueryAPI.create(this.options.app, this.options.settings, {
         eventBus: currentApi?.getEventBus(),
+        parameters: this.options.parameters,
       });
 
       this.options.setApi(api);
       logger.lifecycle.info(`API recreated after database loss: enableThirdPartyProviderTables=${this.options.settings.enableThirdPartyProviderTables}`);
       this.options.onApiRecreated();
 
-      for (const provider of registeredProviders) {
+      const restoredIds = new Set(api.getRegisteredTableProviders().map(provider => provider.id));
+
+      for (const provider of registeredProviders.filter(provider => !restoredIds.has(provider.id))) {
         try {
           await api.registerTableProvider(provider);
         }

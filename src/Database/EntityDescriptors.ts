@@ -254,14 +254,25 @@ function defineEntity<TInput, TColumns extends Record<string, ColumnDef>>(spec: 
   };
 }
 
-export function mapEntityRow<TInput, TRow extends SqlRecord>(entity: EntityDescriptor<TInput, TRow>, row: SqlValue[]): EntityRow<TRow> {
+function columnValueMatches(column: ColumnDef | undefined, value: SqlValue | undefined): boolean {
+  if (!column || value === undefined) return false;
+  if (value === null) return column.nullable;
+
+  return column.type === 'text' ? typeof value === 'string' : typeof value === 'number';
+}
+
+function isEntityRow<TInput, TRow extends SqlRecord>(entity: EntityDescriptor<TInput, TRow>, row: Record<string, SqlValue>): row is EntityRow<TRow> {
+  return typeof row.id === 'number' && entity.columnNames.every(name => columnValueMatches(entity.columns[name], row[name]));
+}
+
+export function mapEntityRow<TInput, TRow extends SqlRecord>(entity: EntityDescriptor<TInput, TRow>, row: SqlValue[]): EntityRow<TRow> | undefined {
   const mapped: Record<string, SqlValue> = { id: row[0] };
 
   for (let i = 0; i < entity.columnNames.length; i++) {
     mapped[entity.columnNames[i]] = row[i + 1];
   }
 
-  return mapped as EntityRow<TRow>;
+  return isEntityRow(entity, mapped) ? mapped : undefined;
 }
 
 export function entityInsertRow<TInput, TRow extends SqlRecord>(entity: InsertEntityDescriptor<TInput, TRow>, path: string, row: TRow): SqlParam[] {
@@ -548,6 +559,18 @@ export const BLOCKS_ENTITY = defineInsertEntity<InputBlockData, typeof BLOCK_COL
   columns: BLOCK_COLUMNS,
   normalize: block => block,
 });
+
+export function tableInsertRow(path: string, table: NonNullable<IndexNoteData['tables']>[number]): SqlParam[] {
+  return [
+    path,
+    table.table_index,
+    table.table_name || null,
+    table.block_id || null,
+    table.start_offset ?? null,
+    table.end_offset ?? null,
+    table.line_number
+  ];
+}
 
 export const TABLES_SQL = {
   SELECT: 'SELECT table_index, table_name, block_id, start_offset, end_offset, line_number FROM tables WHERE path = ? ORDER BY table_index',

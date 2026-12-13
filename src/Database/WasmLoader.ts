@@ -11,18 +11,18 @@ interface WasmLoadResult {
   fromCdn: boolean;
 }
 
-export async function loadWasmBinary(adapter: VaultFileAdapter | null, pluginDir: string | undefined, wasmSettings?: WasmSettings): Promise<WasmLoadResult> {
-  const source = wasmSettings?.source ?? 'auto';
+export async function loadWasmBinary(adapter: VaultFileAdapter, pluginDir: string, wasmSettings: WasmSettings): Promise<WasmLoadResult> {
+  const source = wasmSettings.source;
   const filename = source === 'local' ? 'sql-wasm.wasm' : WASM_CACHE_FILENAME;
-  const localPath = wasmSettings?.customPath?.trim() || (pluginDir ? `${pluginDir}/${filename}` : null);
+  const localPath = wasmSettings.customPath.trim() || `${pluginDir}/${filename}`;
 
   if (source !== 'cdn') {
-    if (localPath && adapter && await adapter.exists(localPath)) {
+    if (await adapter.exists(localPath)) {
       return { wasmBinary: await adapter.readBinary(localPath), fromCdn: false };
     }
 
     if (source === 'local') {
-      throw new Error(`WASM source is set to 'local' but file not found at: ${localPath || '(no path configured)'}`);
+      throw new Error(`WASM source is set to 'local' but file not found at: ${localPath}`);
     }
   }
 
@@ -33,8 +33,8 @@ export async function loadWasmBinary(adapter: VaultFileAdapter | null, pluginDir
   return { wasmBinary: response.arrayBuffer, fromCdn: true };
 }
 
-export async function cacheWasmBinaryIfNeeded(result: WasmLoadResult, adapter: VaultFileAdapter | null, pluginDir: string | undefined, wasmSettings: WasmSettings | undefined): Promise<void> {
-  if (!result.fromCdn || !wasmSettings?.cacheLocally || !adapter || !pluginDir) return;
+export async function cacheWasmBinaryIfNeeded(result: WasmLoadResult, adapter: VaultFileAdapter, pluginDir: string, wasmSettings: WasmSettings): Promise<void> {
+  if (!result.fromCdn || !wasmSettings.cacheLocally) return;
 
   try {
     await adapter.writeBinary(`${pluginDir}/${WASM_CACHE_FILENAME}`, result.wasmBinary);

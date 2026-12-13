@@ -7,6 +7,8 @@
 
 import type { NoteRecord, UserViewData, UserFunctionData, UserTriggerData } from '../types';
 
+const INSERT_PROPERTY_BASE = 'INSERT INTO properties (path, key, value, value_type, array_index) VALUES ';
+
 export const INDEXING_SQL = {
   // Notes - see insertNoteCore in IndexingOperations.ts for why these are
   // separate INSERT/UPDATE statements rather than an UPSERT.
@@ -27,7 +29,8 @@ export const INDEXING_SQL = {
   // Properties - Use separate INSERT/UPDATE for proper trigger semantics
   SELECT_PROPERTIES_FOR_PATH: 'SELECT key, value, value_type, array_index FROM properties WHERE path = ?',
   SELECT_NOTE_PROPERTY_KEYS: 'SELECT DISTINCT key FROM properties WHERE path = ?',
-  INSERT_PROPERTY: 'INSERT INTO properties (path, key, value, value_type, array_index) VALUES (?, ?, ?, ?, ?)',
+  INSERT_PROPERTY_BASE,
+  INSERT_PROPERTY: INSERT_PROPERTY_BASE + '(?, ?, ?, ?, ?)',
   UPDATE_PROPERTY_BY_KEY: 'UPDATE properties SET key = ?, value = ?, value_type = ?, array_index = ? WHERE path = ? AND key = ? AND COALESCE(array_index, -1) = ?',
   DELETE_PROPERTY_BY_KEY: 'DELETE FROM properties WHERE path = ? AND key = ? AND COALESCE(array_index, -1) = ?',
   DELETE_PROPERTIES: 'DELETE FROM properties WHERE path = ?',

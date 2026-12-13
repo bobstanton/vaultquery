@@ -7,11 +7,14 @@ import { INDEXING_SQL, noteToParams, noteToUpdateParams, propertyToParams, userV
 import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import type { InputPropertyData } from './IndexingQueries';
 import { hashString } from '../utils/StringUtils';
-import { TASKS_ENTITY, HEADINGS_ENTITY, LIST_ITEMS_ENTITY, LINKS_ENTITY, TAGS_ENTITY, TABLE_CELLS_ENTITY, EMBEDS_ENTITY, BLOCKS_ENTITY, UNRESOLVED_LINKS_ENTITY, TABLES_SQL, detectEntityChanges, entityInsertRow, entityUpdatePlan, mapEntityRow } from './EntityDescriptors';
+import { readRows, textValue } from './QueryValues';
+import { TASKS_ENTITY, HEADINGS_ENTITY, LIST_ITEMS_ENTITY, LINKS_ENTITY, TAGS_ENTITY, TABLE_CELLS_ENTITY, EMBEDS_ENTITY, BLOCKS_ENTITY, UNRESOLVED_LINKS_ENTITY, TABLES_SQL, tableInsertRow, detectEntityChanges, entityInsertRow, entityUpdatePlan, mapEntityRow } from './EntityDescriptors';
 import type { EntityDescriptor, InsertEntityDescriptor, SqlParam, SqlResult } from './EntityDescriptors';
 import { detectPropertyChanges } from './ChangeDetection';
-import type { PropertyData, PropertyChanges } from './ChangeDetection';
+import type { PropertyData } from './ChangeDetection';
 import type { IndexNoteData, UserViewData, UserFunctionData, UserTriggerData } from '../types';
+
+export type IndexBatchMode = 'rebuild' | 'incremental' | 'realtime';
 
 export interface IndexingLogger {
   debug(message: string, ...data: unknown[]): void;
@@ -25,9 +28,9 @@ export interface IndexingLogger {
  */
 export interface IndexingDbAdapter {
   /** Execute a query and return results */
-  exec(sql: string, params?: unknown[]): SqlResult;
+  exec(sql: string, params?: SqlParam[]): SqlResult;
   /** Run a statement (no results) */
-  run(sql: string, params: unknown[]): void;
+  run(sql: string, params: SqlParam[]): void;
   /** Run with prepared statement caching */
   runPrepared(sql: string, params: (string | number | null)[]): void;
   /** Batch delete rows by ID */
@@ -38,7 +41,7 @@ export interface IndexingDbAdapter {
 
 type SqlRow = SqlResult[number]['values'][number];
 
-function execRows<T>(adapter: IndexingDbAdapter, sql: string, params: unknown[], mapRow: (row: SqlRow) => T): T[] {
+function execRows<T>(adapter: IndexingDbAdapter, sql: string, params: SqlParam[], mapRow: (row: SqlRow) => T): T[] {
   const result = adapter.exec(sql, params);
 
   if (result.length === 0) {
@@ -51,7 +54,7 @@ function execRows<T>(adapter: IndexingDbAdapter, sql: string, params: unknown[],
 interface IndexingOperationHandlers {
   insertNote(note: IndexNoteData['note']): void;
   replaceProperties(path: string, frontmatterData: IndexNoteData['frontmatterData'], skipDeletes: boolean): void;
-  propertiesMatRefreshSql?(): { deleteSql: string; insertSql: string } | null;
+  propertiesMatRefreshSql(): { deleteSql: string; insertSql: string } | null;
   replaceTasks(path: string, tasks: IndexNoteData['tasks'], skipDeletes: boolean): void;
   replaceHeadings(path: string, headings: IndexNoteData['headings'], skipDeletes: boolean): void;
   replaceListItems(path: string, listItems: IndexNoteData['listItems'], skipDeletes: boolean): void;
@@ -74,15 +77,17 @@ export function insertNoteCore(adapter: IndexingDbAdapter, note: IndexNoteData['
   }
 }
 
-export function performIndexingOperationsCore(adapter: IndexingDbAdapter, data: IndexNoteData, skipDeletes: boolean, handlers: IndexingOperationHandlers, logger: IndexingLogger): void {
+export function performIndexingOperationsCore(adapter: IndexingDbAdapter, data: IndexNoteData, mode: IndexBatchMode, handlers: IndexingOperationHandlers, logger: IndexingLogger): void {
   const { note, frontmatterData, tables, tableCells, tasks, headings, links, unresolvedLinks, embeds, tags, listItems, blocks, userViews, userFunctions, userTriggers } = data;
+
+  const skipDeletes = mode === 'rebuild';
 
   handlers.insertNote(note);
 
   const replacements: Array<[unknown[] | undefined, () => void]> = [
     [frontmatterData, () => {
       handlers.replaceProperties(note.path, frontmatterData, skipDeletes);
-      const matRefresh = handlers.propertiesMatRefreshSql?.();
+      const matRefresh = mode === 'realtime' ? handlers.propertiesMatRefreshSql() : null;
 
       if (matRefresh) {
         adapter.run(matRefresh.deleteSql, [note.path]);
@@ -125,7 +130,7 @@ export function replaceEntityCore<TInput, TRow extends Record<string, SqlParam>>
     return;
   }
 
-  const existing = execRows(adapter, entity.selectSql, [path], row => mapEntityRow(entity, row));
+  const existing = execRows(adapter, entity.selectSql, [path], row => mapEntityRow(entity, row)).filter(row => row !== undefined);
   const file = items.map(entity.normalize);
 
   const changes = detectEntityChanges(entity, file, existing);
@@ -203,19 +208,14 @@ function replaceTablesCore(adapter: IndexingDbAdapter, path: string, tables: Ind
     return;
   }
 
-  const existingRows: TableDbRow[] = execRows(
-    adapter,
-    TABLES_SQL.SELECT,
-    [path],
-    row => ({
-      table_index: row[0] as number,
-      table_name: row[1] as string | null,
-      block_id: row[2] as string | null,
-      start_offset: row[3] as number | null,
-      end_offset: row[4] as number | null,
-      line_number: row[5] as number | null
-    })
-  );
+  const existingRows: TableDbRow[] = readRows(adapter.exec(TABLES_SQL.SELECT, [path])[0], {
+    table_index: 'number',
+    table_name: 'nullableText',
+    block_id: 'nullableText',
+    start_offset: 'nullableNumber',
+    end_offset: 'nullableNumber',
+    line_number: 'nullableNumber'
+  });
 
   const sortedFileTables = [...tables].sort((a, b) => a.table_index - b.table_index);
 
@@ -276,50 +276,22 @@ function replaceTablesCore(adapter: IndexingDbAdapter, path: string, tables: Ind
   }
 
   if (inserts.length > 0) {
-    const rows = inserts.map(table => [
-      path,
-      table.table_index,
-      table.table_name || null,
-      table.block_id || null,
-      table.start_offset ?? null,
-      table.end_offset ?? null,
-      table.line_number
-    ]);
+    const rows = inserts.map(table => tableInsertRow(path, table));
 
     adapter.runMultiRowInsert(TABLES_SQL.INSERT_BASE, TABLES_SQL.INSERT_COLUMNS, rows);
   }
 }
 
-/** Result of property replacement for caller to handle deletes */
-interface ReplacePropertiesResult {
-  existing: PropertyData[];
-  changes: PropertyChanges;
-}
-
-/**
- * Returns changes so callers can handle deletes with DatabaseService-specific
- * auto-sync and trigger protections.
- */
-export function replacePropertiesCore(adapter: IndexingDbAdapter, path: string, propertiesData: InputPropertyData[] | undefined, skipDeletes: boolean): ReplacePropertiesResult | null {
+export function replacePropertiesCore(adapter: IndexingDbAdapter, path: string, propertiesData: InputPropertyData[] | undefined, skipDeletes: boolean): void {
   if (!propertiesData?.length) {
     if (!skipDeletes) {
       adapter.runPrepared(INDEXING_SQL.DELETE_PROPERTIES, [path]);
     }
 
-    return null;
+    return;
   }
 
-  const existing: PropertyData[] = execRows(
-    adapter,
-    INDEXING_SQL.SELECT_PROPERTIES_FOR_PATH,
-    [path],
-    row => ({
-      key: row[0] as string,
-      value: row[1] as string,
-      value_type: row[2] as string,
-      array_index: row[3] as number | null
-    })
-  );
+  const existing: PropertyData[] = readRows(adapter.exec(INDEXING_SQL.SELECT_PROPERTIES_FOR_PATH, [path])[0], { key: 'text', value: 'text', value_type: 'text', array_index: 'nullableNumber' });
 
   const file: PropertyData[] = propertiesData.map(p => ({
     key: p.key,
@@ -363,8 +335,6 @@ export function replacePropertiesCore(adapter: IndexingDbAdapter, path: string, 
       );
     }
   }
-
-  return { existing, changes };
 }
 
 interface UserEntityKind<T> {
@@ -384,7 +354,7 @@ function replaceUserEntitiesCore<T>(adapter: IndexingDbAdapter, path: string, it
 
   if (!skipDeletes) {
     const existingNames = kind.dropStep
-      ? adapter.exec(kind.dropStep.selectForPathSql, [path])[0]?.values?.map(row => row[0] as string) ?? []
+      ? adapter.exec(kind.dropStep.selectForPathSql, [path])[0]?.values?.map(row => textValue(row[0])) ?? []
       : [];
 
     adapter.runPrepared(kind.deleteForPathSql, [path]);

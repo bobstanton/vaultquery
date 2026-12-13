@@ -31,12 +31,12 @@ export function stageOtherFileWrites(db: Database, sql: string, params: unknown[
 
   if (sql.includes('\0')) throw new Error('File write SQL cannot contain NUL.');
 
-  for (const value of params) {
+  const sqlParams = params.map((value): SqlParameter => {
     if (typeof value === 'string') fileContentBytes(value);
-    else if (value !== null && !(value instanceof Uint8Array) && (typeof value !== 'number' || !Number.isFinite(value))) {
-      throw new Error('SQL parameters must be text, binary, finite numbers, or NULL.');
-    }
-  }
+    if (typeof value === 'string' || value === null || value instanceof Uint8Array || (typeof value === 'number' && Number.isFinite(value))) return value;
+
+    throw new Error('SQL parameters must be text, binary, finite numbers, or NULL.');
+  });
 
   const existing = db.exec("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='other_files' COLLATE NOCASE")[0]?.values ?? [];
 
@@ -90,7 +90,7 @@ export function stageOtherFileWrites(db: Database, sql: string, params: unknown[
         UPDATE _vq_file_stage SET output=NEW.content WHERE path=NEW.path; ${metadata} END;`);
 
     for (const statement of statements) {
-      db.run(stripReturningClause(statement.sql), params as SqlParameter[]);
+      db.run(stripReturningClause(statement.sql), sqlParams);
     }
 
     // Read content bytes explicitly: sql.js's string decoder strips a leading BOM.

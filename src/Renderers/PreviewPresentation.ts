@@ -40,7 +40,7 @@ export function previewPresentation(result: PreviewResult, options: PreviewOptio
   if (op !== 'update') return present((op === 'insert' ? after : before)
     .map(row => Object.fromEntries(columns.map(column => [column, row[column] ?? '']))));
   const keyed = rowKey ? new Map(after.map(row => [row[rowKey], row])) : undefined;
-  const pairs = before.map((row, index) => [row, (keyed ? keyed.get(row[rowKey!]) : after[index]) ?? {}]);
+  const pairs = before.map((row, index) => [row, (keyed && rowKey ? keyed.get(row[rowKey]) : after[index]) ?? {}]);
   const changed = new Set(columns.filter(column => pairs.some(([a, b]) => !equalValues(a[column], b[column]))));
 
   if (!changed.size) return present([], 0, []);

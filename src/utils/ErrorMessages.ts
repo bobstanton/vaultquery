@@ -42,7 +42,7 @@ export function getErrorMessage(error: unknown): string {
   return JSON.stringify(error);
 }
 
-export function friendlySqliteError(error: unknown, context?: { table?: string }): string {
+export function friendlySqliteError(error: unknown, context: { table?: string }): string {
   const message = getErrorMessage(error);
 
   if (message.includes('FOREIGN KEY constraint failed')) {

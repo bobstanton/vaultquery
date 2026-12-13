@@ -1,4 +1,5 @@
 import type { Database } from 'sql.js';
+import { textValue } from '../Database/QueryValues';
 import { registerSyncHandler } from '../Database/SyncHandlers';
 import { logger as rootLogger } from '../utils/logger';
 import { formatUnknownValue } from '../utils/ResultFormatUtils';
@@ -12,11 +13,16 @@ interface DeferTimer {
 }
 
 type TriggerArgumentType = 'string' | 'number';
-type TriggerArgumentValues = Record<string, string | number>;
 
 interface TriggerArgumentSpec {
   name: string;
   type: TriggerArgumentType;
+}
+
+type TriggerArgumentValues<S extends readonly TriggerArgumentSpec[]> = { [P in S[number] as P['name']]: P['type'] extends 'string' ? string : number };
+
+function hasArguments<const S extends readonly TriggerArgumentSpec[]>(values: Record<string, string | number>, specs: S): values is Record<string, string | number> & TriggerArgumentValues<S> {
+  return specs.every(spec => typeof values[spec.name] === spec.type);
 }
 
 declare const activeWindow: Window;
@@ -70,8 +76,6 @@ export class TriggerFunctions {
 
   private guarded(fn: () => PendingAction | null, allowInPreview = false): 0 | 1 {
     const options: QueueOptions = allowInPreview ? { duringPreview: 'allow' } : {};
-
-    if (!this.canQueue(options)) return 0;
     const action = fn();
 
     if (action === null) return 0;
@@ -79,20 +83,16 @@ export class TriggerFunctions {
     return this.queueAction(action, options) ? 1 : 0;
   }
 
-  private actionFromArgs(functionName: string, args: unknown[], specs: TriggerArgumentSpec[], build: (values: TriggerArgumentValues) => PendingAction | null): PendingAction | null {
-    const values: TriggerArgumentValues = {};
+  private actionFromArgs<const S extends readonly TriggerArgumentSpec[]>(functionName: string, args: unknown[], specs: S, build: (values: TriggerArgumentValues<S>) => PendingAction | null): PendingAction | null {
+    const values: Record<string, string | number> = {};
     const invalidValues: Record<string, unknown> = {};
 
     for (let index = 0; index < specs.length; index++) {
       const spec = specs[index];
       const value = args[index];
 
-      if (typeof value !== spec.type) {
-        invalidValues[spec.name] = value;
-        continue;
-      }
-
-      values[spec.name] = value as string | number;
+      if ((typeof value === 'string' || typeof value === 'number') && typeof value === spec.type) values[spec.name] = value;
+      else invalidValues[spec.name] = value;
     }
 
     if (Object.keys(invalidValues).length > 0) {
@@ -100,6 +100,8 @@ export class TriggerFunctions {
 
       return null;
     }
+
+    if (!hasArguments(values, specs)) return null;
 
     return build(values);
   }
@@ -134,13 +136,13 @@ export class TriggerFunctions {
     db.create_function('vq_set_property', (path: unknown, key: unknown, value: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_set_property', [path, key], [{ name: 'path', type: 'string' }, { name: 'key', type: 'string' }], values => ({
         type: 'set_property',
-        params: { path: values.path as string, key: values.key as string, value: formatUnknownValue(value) }
+        params: { path: values.path, key: values.key, value: formatUnknownValue(value) }
       })))
     );
 
     db.create_function('vq_remove_property', (path: unknown, key: unknown) => this.guarded(() => this.actionFromArgs('vq_remove_property', [path, key], [{ name: 'path', type: 'string' }, { name: 'key', type: 'string' }], values => ({
         type: 'remove_property',
-        params: { path: values.path as string, key: values.key as string }
+        params: { path: values.path, key: values.key }
       })))
     );
 
@@ -161,20 +163,20 @@ export class TriggerFunctions {
 
     db.create_function('vq_rename_note', (path: unknown, newName: unknown) => this.guarded(() => this.actionFromArgs('vq_rename_note', [path, newName], [{ name: 'path', type: 'string' }, { name: 'newName', type: 'string' }], values => ({
         type: 'rename_note',
-        params: { path: values.path as string, newName: values.newName as string }
+        params: { path: values.path, newName: values.newName }
       })))
     );
 
     db.create_function('vq_set_content', (path: unknown, content: unknown) => this.guarded(() => this.actionFromArgs('vq_set_content', [path], [{ name: 'path', type: 'string' }], values => ({
         type: 'set_content',
-        params: { path: values.path as string, content: formatUnknownValue(content) }
+        params: { path: values.path, content: formatUnknownValue(content) }
       })))
     );
 
     db.create_function('vq_replace_content', (path: unknown, search: unknown, replacement: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_replace_content', [path, search], [{ name: 'path', type: 'string' }, { name: 'search', type: 'string' }], values => ({
         type: 'replace_content',
-        params: { path: values.path as string, search: values.search as string, replacement: formatUnknownValue(replacement) }
+        params: { path: values.path, search: values.search, replacement: formatUnknownValue(replacement) }
       })))
     );
 
@@ -192,13 +194,13 @@ export class TriggerFunctions {
 
       const result = db.exec('SELECT content FROM notes WHERE path = ?', [path]);
 
-      if (result.length === 0 || !result[0].values || result[0].values.length === 0) {
+      if (result.length === 0) {
         logger.warn('vq_sync_content: note not found', { path });
 
         return 0;
       }
 
-      const content = result[0].values[0][0] as string;
+      const content = textValue(result[0].values[0][0]);
 
       return this.queueAction({ type: 'set_content', params: { path, content } }) ? 1 : 0;
     });
@@ -261,7 +263,7 @@ export class TriggerFunctions {
         const deferred = this.deferredActionsByKey.get(key);
 
         if (deferred && deferred.length > 0) {
-          this.pendingActions.push(...deferred);
+          for (const action of deferred) this.pendingActions.push(action);
           this.deferredActionsByKey.delete(key);
 
           if (this.onDeferredReady) {
@@ -278,55 +280,55 @@ export class TriggerFunctions {
     db.create_function('vq_complete_task', (path: unknown, lineNumber: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_complete_task', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'complete_task',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number, status: 'DONE' }
+        params: { path: values.path, lineNumber: values.lineNumber, status: 'DONE' }
       })))
     );
 
     db.create_function('vq_uncomplete_task', (path: unknown, lineNumber: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_uncomplete_task', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'complete_task',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number, status: 'TODO' }
+        params: { path: values.path, lineNumber: values.lineNumber, status: 'TODO' }
       })))
     );
 
     db.create_function('vq_set_task_status', (path: unknown, lineNumber: unknown, status: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_set_task_status', [path, lineNumber, status], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }, { name: 'status', type: 'string' }], values => ({
         type: 'complete_task',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number, status: values.status as string }
+        params: { path: values.path, lineNumber: values.lineNumber, status: values.status }
       })))
     );
 
     db.create_function('vq_set_task_text', (path: unknown, lineNumber: unknown, text: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_set_task_text', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'update_task',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number, status: null, taskText: formatUnknownValue(text) }
+        params: { path: values.path, lineNumber: values.lineNumber, status: null, taskText: formatUnknownValue(text) }
       })))
     );
 
     db.create_function('vq_add_task', (path: unknown, text: unknown, afterLine: unknown) => this.guarded(() => this.actionFromArgs('vq_add_task', [path], [{ name: 'path', type: 'string' }], values => ({
         type: 'add_task',
-        params: { path: values.path as string, text: formatUnknownValue(text), afterLine: typeof afterLine === 'number' ? afterLine : 0 }
+        params: { path: values.path, text: formatUnknownValue(text), afterLine: typeof afterLine === 'number' ? afterLine : 0 }
       })))
     );
 
     db.create_function('vq_delete_task', (path: unknown, lineNumber: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_delete_task', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'delete_task',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number }
+        params: { path: values.path, lineNumber: values.lineNumber }
       })))
     );
 
     db.create_function('vq_set_heading_text', (path: unknown, lineNumber: unknown, text: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_set_heading_text', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'update_heading',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number, level: null, headingText: formatUnknownValue(text) }
+        params: { path: values.path, lineNumber: values.lineNumber, level: null, headingText: formatUnknownValue(text) }
       })))
     );
 
     db.create_function('vq_set_heading_level', (path: unknown, lineNumber: unknown, level: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_set_heading_level', [path, lineNumber, level], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }, { name: 'level', type: 'number' }], values => ({
         type: 'update_heading',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number, level: Math.max(1, Math.min(6, values.level as number)), headingText: null }
+        params: { path: values.path, lineNumber: values.lineNumber, level: values.level, headingText: null }
       })))
     );
 
@@ -334,8 +336,8 @@ export class TriggerFunctions {
       this.guarded(() => this.actionFromArgs('vq_add_heading', [path, level], [{ name: 'path', type: 'string' }, { name: 'level', type: 'number' }], values => ({
         type: 'add_heading',
         params: {
-          path: values.path as string,
-          level: Math.max(1, Math.min(6, values.level as number)),
+          path: values.path,
+          level: values.level,
           text: formatUnknownValue(text),
           afterLine: typeof afterLine === 'number' ? afterLine : 0
         }
@@ -345,33 +347,33 @@ export class TriggerFunctions {
     db.create_function('vq_delete_heading', (path: unknown, lineNumber: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_delete_heading', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'delete_heading',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number }
+        params: { path: values.path, lineNumber: values.lineNumber }
       })))
     );
 
     db.create_function('vq_set_list_item_text', (path: unknown, lineNumber: unknown, text: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_set_list_item_text', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'update_list_item',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number, itemText: formatUnknownValue(text) }
+        params: { path: values.path, lineNumber: values.lineNumber, itemText: formatUnknownValue(text) }
       })))
     );
 
     db.create_function('vq_add_list_item', (path: unknown, text: unknown, afterLine: unknown) => this.guarded(() => this.actionFromArgs('vq_add_list_item', [path], [{ name: 'path', type: 'string' }], values => ({
         type: 'add_list_item',
-        params: { path: values.path as string, text: formatUnknownValue(text), afterLine: typeof afterLine === 'number' ? afterLine : 0 }
+        params: { path: values.path, text: formatUnknownValue(text), afterLine: typeof afterLine === 'number' ? afterLine : 0 }
       })))
     );
 
     db.create_function('vq_delete_list_item', (path: unknown, lineNumber: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_delete_list_item', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
         type: 'delete_list_item',
-        params: { path: values.path as string, lineNumber: values.lineNumber as number }
+        params: { path: values.path, lineNumber: values.lineNumber }
       })))
     );
 
     db.create_function('vq_add_table_row', (path: unknown, tableIndex: unknown, valuesJson: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_add_table_row', [path, tableIndex, valuesJson], [{ name: 'path', type: 'string' }, { name: 'tableIndex', type: 'number' }, { name: 'valuesJson', type: 'string' }], values => {
-        const parsedValues = parseStringRecord(values.valuesJson as string);
+        const parsedValues = parseStringRecord(values.valuesJson);
 
         if (!parsedValues) {
           logger.warn('vq_add_table_row: JSON must be an object with string values', { valuesJson });
@@ -379,28 +381,28 @@ export class TriggerFunctions {
           return null;
         }
 
-        return { type: 'add_table_row', params: { path: values.path as string, tableIndex: values.tableIndex as number, values: parsedValues } };
+        return { type: 'add_table_row', params: { path: values.path, tableIndex: values.tableIndex, values: parsedValues } };
       }))
     );
 
     db.create_function('vq_set_table_cell', (path: unknown, tableIndex: unknown, rowIndex: unknown, columnName: unknown, value: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_set_table_cell', [path, tableIndex, rowIndex, columnName], [{ name: 'path', type: 'string' }, { name: 'tableIndex', type: 'number' }, { name: 'rowIndex', type: 'number' }, { name: 'columnName', type: 'string' }], values => ({
         type: 'set_table_cell',
-        params: { path: values.path as string, tableIndex: values.tableIndex as number, rowIndex: values.rowIndex as number, columnName: values.columnName as string, value: formatUnknownValue(value) }
+        params: { path: values.path, tableIndex: values.tableIndex, rowIndex: values.rowIndex, columnName: values.columnName, value: formatUnknownValue(value) }
       })))
     );
 
     db.create_function('vq_delete_table_row', (path: unknown, tableIndex: unknown, rowIndex: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_delete_table_row', [path, tableIndex, rowIndex], [{ name: 'path', type: 'string' }, { name: 'tableIndex', type: 'number' }, { name: 'rowIndex', type: 'number' }], values => ({
         type: 'delete_table_row',
-        params: { path: values.path as string, tableIndex: values.tableIndex as number, rowIndex: values.rowIndex as number }
+        params: { path: values.path, tableIndex: values.tableIndex, rowIndex: values.rowIndex }
       })))
     );
 
     // If the note already exists, this does nothing (use vq_set_content to overwrite)
     db.create_function('vq_create_note', (path: unknown, content: unknown) => this.guarded(() => this.actionFromArgs('vq_create_note', [path], [{ name: 'path', type: 'string' }], values => ({
         type: 'create_note',
-        params: { path: values.path as string, content: formatUnknownValue(content) }
+        params: { path: values.path, content: formatUnknownValue(content) }
       })))
     );
 
@@ -455,10 +457,9 @@ export class TriggerFunctions {
         return 0;
       }
 
-      // The schema trigger already handled the database side
       return this.queueAction({
-        type: 'add_table_row',
-        params: { path, tableIndex, values }
+        type: 'update_table_row',
+        params: { path, tableIndex, rowIndex, values }
       }, { duringProcessing: 'allow' }) ? 1 : 0;
     });
 
@@ -488,6 +489,7 @@ export class TriggerFunctions {
       case 'delete_list_item':
       case 'set_table_cell':
       case 'add_table_row':
+      case 'update_table_row':
       case 'delete_table_row':
         return 1;
 
@@ -524,7 +526,7 @@ export class TriggerFunctions {
 
   /** Row index for table actions, for ordering within one table. */
   private getActionTablePosition(action: PendingAction): { tableIndex: number; rowIndex: number } | null {
-    if (action.type === 'set_table_cell' || action.type === 'delete_table_row') {
+    if (action.type === 'set_table_cell' || action.type === 'update_table_row' || action.type === 'delete_table_row') {
       return { tableIndex: action.params.tableIndex, rowIndex: action.params.rowIndex };
     }
 

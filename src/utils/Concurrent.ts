@@ -1,10 +1,9 @@
 type Completion<T, R> = { index: number; item: T } & ({ ok: true; value: R } | { ok: false; error: unknown });
 
 export async function* mapConcurrent<T, R>(items: Iterable<T>, concurrency: number, map: (item: T, index: number) => Promise<R>,
-  cancelled: () => boolean = () => false): AsyncGenerator<{ item: T; index: number; value: R }> {
+  canceled: () => boolean = () => false): AsyncGenerator<{ item: T; index: number; value: R }> {
   const iterator = items[Symbol.iterator]();
   const completed: Completion<T, R>[] = [];
-  const limit = Math.max(1, Math.trunc(concurrency) || 1);
   let nextIndex = 0;
   let outstanding = 0;
   let wake: (() => void) | undefined;
@@ -19,7 +18,7 @@ export async function* mapConcurrent<T, R>(items: Iterable<T>, concurrency: numb
   };
 
   const fill = () => {
-    while (!done && outstanding < limit && !cancelled()) {
+    while (!done && outstanding < concurrency && !canceled()) {
       const next = iterator.next();
 
       if (next.done) { done = true; break; }
@@ -40,8 +39,10 @@ export async function* mapConcurrent<T, R>(items: Iterable<T>, concurrency: numb
 
     while (outstanding) {
       if (!completed.length) await new Promise<void>(resolve => { wake = resolve; });
-      if (cancelled()) return;
-      const result = completed.shift()!;
+      if (canceled()) return;
+      const result = completed.shift();
+
+      if (!result) continue;
 
       outstanding--;
       if (!result.ok) throw result.error;

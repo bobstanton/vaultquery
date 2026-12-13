@@ -2,17 +2,16 @@ import { syntaxTree } from '@codemirror/language';
 import { RangeSetBuilder, EditorState, Transaction, Prec } from '@codemirror/state';
 import type { SyntaxNode } from '@lezer/common';
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate } from '@codemirror/view';
-import { CONFIG_CAPABLE_LANGUAGES, PROVIDER_DEFINITION_LANGUAGES, VAULTQUERY_LANGUAGES } from '../Constants/EditorConstants';
+import { PROVIDER_DEFINITION_LANGUAGES, VAULTQUERY_LANGUAGES, YAML_BLOCK_LANGUAGES } from '../Constants/EditorConstants';
 import { REMOTE_DATA_LANGUAGES } from '../Constants/RemoteDataLanguages';
-import { SQL_KEYWORD_TOKENS as SQL_KEYWORDS, SQL_FUNCTION_TOKENS as SQL_FUNCTIONS, SQL_TYPE_TOKENS as SQL_TYPES } from '../Constants/SqlCatalog';
 import { CHART_TYPES, CHART_RENDERERS } from '../Constants/BlockConfigCatalog';
-import { tokenizeSqlStatement } from '../utils/SQLParsingUtils';
+import { highlightSql } from './SqlHighlightTokens';
+import type { SqlHighlightKind } from './SqlHighlightTokens';
 import { parseFenceLine } from '../utils/MarkdownFenceUtils';
 import { REMOTE_BODY_BLOCK, remoteBlockScanner } from '../Providers/RemoteDataBlock';
 import type { RemoteBlockLine } from '../Providers/RemoteDataBlock';
 import { skipWhitespace } from '../utils/StringUtils';
-
-const SQL_OPERATORS = new Set(['=', '<>', '!=', '<', '>', '<=', '>=', '||', '+', '-', '*', '/', '%']);
+import { findQuerySections } from '../utils/QueryParsingUtils';
 
 const JS_KEYWORDS = new Set([
   'return', 'const', 'let', 'var', 'if', 'else', 'for', 'while', 'do',
@@ -39,6 +38,17 @@ const numberMark = Decoration.mark({ class: 'cm-number' });
 const operatorMark = Decoration.mark({ class: 'cm-operator' });
 const commentMark = Decoration.mark({ class: 'cm-comment' });
 const propertyMark = Decoration.mark({ class: 'cm-property cm-propertyName' });
+
+const SQL_HIGHLIGHT_MARKS: Record<SqlHighlightKind, Decoration> = {
+  comment: commentMark,
+  string: stringMark,
+  number: numberMark,
+  keyword: keywordMark,
+  function: functionMark,
+  type: typeMark,
+  name: propertyMark,
+  operator: operatorMark,
+};
 const labelMark = Decoration.mark({ class: 'cm-meta' });
 
 const noSpellcheckMark = Decoration.mark({
@@ -155,23 +165,6 @@ function addJsIdentifier(text: string, start: number, end: number, sink: TokenSi
   }
 }
 
-function addSqlIdentifier(text: string, start: number, end: number, sink: TokenSink): void {
-  const lowerWord = text.slice(start, end).toLowerCase();
-
-  if (SQL_KEYWORDS.has(lowerWord)) {
-    sink.add(start, end, keywordMark);
-  }
-  else if (SQL_FUNCTIONS.has(lowerWord)) {
-    sink.add(start, end, functionMark);
-  }
-  else if (SQL_TYPES.has(lowerWord)) {
-    sink.add(start, end, typeMark);
-  }
-  else {
-    sink.add(start, end, propertyMark);
-  }
-}
-
 type TokenRule = (text: string, pos: number, sink: TokenSink) => number | null;
 
 function tokenizeCharacterStream(text: string, sink: TokenSink, rules: TokenRule[]): void {
@@ -220,36 +213,7 @@ function numberOrIdentifierRule(isNumberStart: (text: string, pos: number) => bo
 }
 
 function tokenizeSql(text: string, sink: TokenSink): void {
-  const tokens = tokenizeSqlStatement(text, true);
-
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index];
-
-    switch (token.kind) {
-      case 'comment': sink.add(token.start, token.end, commentMark); break;
-      case 'literal':
-      case 'blob':
-      case 'placeholder': sink.add(token.start, token.end, stringMark); break;
-      case 'identifier':
-      case 'parameter': sink.add(token.start, token.end, propertyMark); break;
-      case 'number': sink.add(token.start, token.end, numberMark); break;
-      case 'word': addSqlIdentifier(text, token.start, token.end, sink); break;
-      case 'punctuation': {
-        const next = tokens[index + 1];
-
-        if (next?.start === token.end && SQL_OPERATORS.has(token.value + next.value)) {
-          sink.add(token.start, next.end, operatorMark);
-          index++;
-        }
-        else if (SQL_OPERATORS.has(token.value)) sink.add(token.start, token.end, operatorMark);
-        break;
-      }
-    }
-  }
-}
-
-function tokenizeJavaScriptCollect(text: string, baseOffset: number, ranges: DecorationRange[]): void {
-  tokenizeJavaScriptTokens(text, rangeTokenSink(baseOffset, ranges), false);
+  for (const token of highlightSql(text)) sink.add(token.from, token.to, SQL_HIGHLIGHT_MARKS[token.kind]);
 }
 
 function tokenizeJavaScriptTokens(text: string, sink: TokenSink, parseTemplates: boolean): void {
@@ -295,7 +259,6 @@ function tokenizeJavaScriptTokens(text: string, sink: TokenSink, parseTemplates:
 
 function tokenizeTemplateString(text: string, pos: number, sink: TokenSink): number {
   const len = text.length;
-  const templateRanges: Array<{ from: number; to: number; mark: Decoration }> = [];
   let stringStart = pos;
 
   pos++;
@@ -306,10 +269,10 @@ function tokenizeTemplateString(text: string, pos: number, sink: TokenSink): num
     }
     else if (text[pos] === '$' && text[pos + 1] === '{') {
       if (pos > stringStart) {
-        templateRanges.push({ from: stringStart, to: pos, mark: stringMark });
+        sink.add(stringStart, pos, stringMark);
       }
 
-      templateRanges.push({ from: pos, to: pos + 2, mark: operatorMark });
+      sink.add(pos, pos + 2, operatorMark);
       pos += 2;
 
       let braceDepth = 1;
@@ -322,14 +285,11 @@ function tokenizeTemplateString(text: string, pos: number, sink: TokenSink): num
       }
 
       if (pos > exprStart) {
-        const exprRanges: DecorationRange[] = [];
-
-        tokenizeJavaScriptCollect(text.slice(exprStart, pos), exprStart, exprRanges);
-        templateRanges.push(...exprRanges.map(r => ({ from: r.from, to: r.to, mark: r.mark })));
+        tokenizeJavaScriptTokens(text.slice(exprStart, pos), { add: (from, to, mark) => sink.add(from + exprStart, to + exprStart, mark) }, false);
       }
 
       if (pos < len && text[pos] === '}') {
-        templateRanges.push({ from: pos, to: pos + 1, mark: operatorMark });
+        sink.add(pos, pos + 1, operatorMark);
         pos++;
       }
 
@@ -339,7 +299,7 @@ function tokenizeTemplateString(text: string, pos: number, sink: TokenSink): num
       pos++;
 
       if (pos > stringStart) {
-        templateRanges.push({ from: stringStart, to: pos, mark: stringMark });
+        sink.add(stringStart, pos, stringMark);
       }
 
       break;
@@ -347,12 +307,6 @@ function tokenizeTemplateString(text: string, pos: number, sink: TokenSink): num
     else {
       pos++;
     }
-  }
-
-  templateRanges.sort((a, b) => a.from - b.from);
-
-  for (const range of templateRanges) {
-    sink.add(range.from, range.to, range.mark);
   }
 
   return pos;
@@ -424,7 +378,7 @@ function classifyConfigYamlValue(key: string, value: string): Decoration {
 }
 
 function classifyGenericYamlValue(_key: string, value: string): Decoration {
-  if (/^(true|false|yes|no)$/i.test(value)) {
+  if (/^(true|false)$/i.test(value)) {
     return keywordMark;
   }
 
@@ -509,28 +463,22 @@ function buildDecorations(view: EditorView): DecorationSet {
         const lastLine = doc.lineAt(node.from).number - 1;
 
         if (currentBlock && currentBlock.openingLine < lastLine) {
-          const isProviderDefinitionBlock = PROVIDER_DEFINITION_LANGUAGES.has(currentBlock.language);
+          const isProviderDefinitionBlock = PROVIDER_DEFINITION_LANGUAGES.has(currentBlock.language) || YAML_BLOCK_LANGUAGES.has(currentBlock.language);
           const isRemoteBlock = REMOTE_DATA_LANGUAGES.has(currentBlock.language);
-          const isConfigCapableBlock = CONFIG_CAPABLE_LANGUAGES.has(currentBlock.language);
-          const isQueryBlock = currentBlock.language === 'vaultquery';
-
-          let inTemplate = false;
-          let inConfig = false;
           const scanRemoteLine = remoteBlockScanner();
+          const first = doc.line(currentBlock.openingLine + 1).from;
+          const lines = doc.sliceString(first, doc.line(lastLine).to).split('\n');
+          const sections = isProviderDefinitionBlock ? [] : findQuerySections(lines, currentBlock.language);
           const sqlRanges: DecorationRange[] = [];
           let sqlRangeIndex = 0;
-          const first = doc.line(currentBlock.openingLine + 1).from;
-          const last = doc.line(lastLine).to;
+          let sectionIndex = 0;
 
-          if (!isProviderDefinitionBlock) tokenizeSql(doc.sliceString(first, last), rangeTokenSink(first, sqlRanges));
+          if (!isProviderDefinitionBlock) tokenizeSql(lines.slice(0, sections[0].end).join('\n'), rangeTokenSink(first, sqlRanges));
 
           for (let number = currentBlock.openingLine + 1; number <= lastLine; number++) {
             const line = doc.line(number);
             const content = line.text;
-            const trimmed = content.trim();
-
-            while (sqlRanges[sqlRangeIndex]?.to <= line.from) sqlRangeIndex++;
-            const continuesSqlToken = !inTemplate && !inConfig && sqlRanges[sqlRangeIndex]?.from < line.from;
+            const lineIndex = number - currentBlock.openingLine - 1;
 
             builder.add(line.from, line.from, codeBlockLineMark);
 
@@ -548,44 +496,27 @@ function buildDecorations(view: EditorView): DecorationSet {
               continue;
             }
 
-            if (!continuesSqlToken && isConfigCapableBlock && trimmed.startsWith('config:')) {
-              const configStart = content.indexOf('config:');
+            while (sections[sectionIndex + 1]?.start <= lineIndex) sectionIndex++;
+            const section = sections[sectionIndex];
 
-              builder.add(line.from + configStart, line.from + configStart + 7, labelMark);
-              inConfig = true;
-              continue;
-            }
+            if (section.name === 'body') {
+              while (sqlRanges[sqlRangeIndex]?.to <= line.from) sqlRangeIndex++;
 
-            if (inConfig) {
-              tokenizeYamlConfigLine(content, line.from, builder, classifyConfigYamlValue);
-              continue;
-            }
-
-            if (!continuesSqlToken && isQueryBlock && trimmed.startsWith('template:')) {
-              const templateStart = content.indexOf('template:');
-
-              builder.add(line.from + templateStart, line.from + templateStart + 9, labelMark);
-
-              const afterTemplate = content.slice(templateStart + 9);
-
-              if (afterTemplate.trim()) {
-                tokenizeJavaScript(afterTemplate, line.from + templateStart + 9, builder);
-              }
-
-              inTemplate = true;
-              continue;
-            }
-
-            if (inTemplate) {
-              tokenizeJavaScript(content, line.from, builder);
-            }
-            else {
               for (let index = sqlRangeIndex; index < sqlRanges.length && sqlRanges[index].from < line.to; index++) {
                 const range = sqlRanges[index];
 
                 builder.add(Math.max(line.from, range.from), Math.min(line.to, range.to), range.mark);
               }
+
+              continue;
             }
+
+            const bodyStart = section.start === lineIndex ? section.markerTo : 0;
+
+            if (bodyStart) builder.add(line.from + content.length - content.trimStart().length, line.from + bodyStart, labelMark);
+
+            if (section.name === 'template') tokenizeJavaScript(content.slice(bodyStart), line.from + bodyStart, builder);
+            else tokenizeYamlConfigLine(content.slice(bodyStart), line.from + bodyStart, builder, section.name === 'config' ? classifyConfigYamlValue : classifyGenericYamlValue);
           }
         }
 

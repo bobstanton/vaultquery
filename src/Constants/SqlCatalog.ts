@@ -29,18 +29,6 @@ export const SQL_TYPE_TOKENS = new Set([
   'char', 'float', 'double', 'decimal', 'date', 'datetime', 'timestamp',
 ]);
 
-export interface SqlSyntax {
-  readonly keywords: ReadonlySet<string>;
-  readonly functions: ReadonlySet<string>;
-  readonly types: ReadonlySet<string>;
-}
-
-export const SQL_SYNTAX: SqlSyntax = {
-  keywords: SQL_KEYWORD_TOKENS,
-  functions: SQL_FUNCTION_TOKENS,
-  types: SQL_TYPE_TOKENS,
-};
-
 export const SQL_COMPLETION_KEYWORD_PHRASES = [
   'SELECT', 'FROM', 'WHERE', 'ORDER BY', 'GROUP BY', 'HAVING', 'LIMIT', 'OFFSET',
   'JOIN', 'LEFT JOIN', 'INNER JOIN', 'CROSS JOIN', 'ON', 'AS', 'DISTINCT',

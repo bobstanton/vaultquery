@@ -1,9 +1,8 @@
-import { logger as rootLogger } from '../utils/logger';
-
-const logger = rootLogger.scope('IndexedFiles');
+import { readRecord } from './QueryValues';
+import type { QueryRow } from './QueryValues';
 
 interface IndexedFilesDatabase {
-  all(sql: string, params?: (string | number | null)[]): Promise<Record<string, unknown>[]>;
+  all(sql: string, params?: (string | number | null)[]): Promise<QueryRow[]>;
 }
 
 interface IndexedFileRecord {
@@ -12,17 +11,7 @@ interface IndexedFileRecord {
 }
 
 export async function getIndexedFilesFromDatabase(database: IndexedFilesDatabase): Promise<IndexedFileRecord[]> {
-  try {
-    const results = await database.all('SELECT path, modified FROM notes');
+  const results = await database.all('SELECT path, modified FROM notes');
 
-    return results.map(row => ({
-      path: row.path as string,
-      modified: row.modified as number
-    }));
-  }
-  catch (error) {
-    logger.error('Error getting indexed files', error);
-
-    return [];
-  }
+  return results.map(row => readRecord(row, { path: 'text', modified: 'number' }));
 }

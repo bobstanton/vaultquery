@@ -10,7 +10,7 @@ export function mergeExternalRefreshScope(pending: Map<string, ExternalRefreshSc
   const requested = normalizeRootPath(scope.file ?? scope.directory ?? root);
   const valid = isWithin(root, requested);
   const normalized: ExternalRefreshScope = valid && scope.file ? { root, file: requested } : { root, directory: valid ? requested : root };
-  const path = normalized.file ?? normalized.directory!;
+  const path = valid ? requested : root;
   const rootKey = comparablePath(root);
 
   for (const [key, entry] of pending) {

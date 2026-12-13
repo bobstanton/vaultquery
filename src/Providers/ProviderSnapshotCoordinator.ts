@@ -1,4 +1,5 @@
 import { SerialQueue } from '../utils/SerialQueue';
+import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
 import { DataFileError } from '../Tabular/TabularTypes';
 import { checkDataFileSize } from '../Tabular/TabularLimits';
 import type { TabularParseLimits } from '../Tabular/TabularTypes';
@@ -21,7 +22,7 @@ export interface SnapshotDatabase {
   hasProviderSnapshots?(): Promise<boolean>;
 }
 
-const key = (name: string): string => name.toLowerCase();
+const DIRTY_PATH_WAIT_MS = 10_000;
 
 interface PreparedRuntime extends SnapshotRuntime {
   readonly key: string;
@@ -29,30 +30,58 @@ interface PreparedRuntime extends SnapshotRuntime {
   readonly fingerprint: string;
 }
 
-function copyDefinitionValue<T>(value: T): T {
-  if (value instanceof Date) return new Date(value.getTime()) as T;
-  if (Array.isArray(value)) return Object.freeze(value.map(item => copyDefinitionValue(item as unknown))) as T;
+function copyValue(value: unknown): unknown {
+  if (value instanceof Date) return new Date(value.getTime());
+
+  if (Array.isArray(value)) {
+    const copy = value.map(copyValue);
+
+    Object.freeze(copy);
+
+    return copy;
+  }
 
   if (value && typeof value === 'object') {
     const prototype: unknown = Object.getPrototypeOf(value);
 
-    if (prototype === Object.prototype || prototype === null) {
-      const copy: Record<string, unknown> = Object.create(prototype) as Record<string, unknown>;
-
-      for (const [name, child] of Object.entries(value)) {
-        Object.defineProperty(copy, name, { value: copyDefinitionValue(child as unknown), enumerable: true });
-      }
-
-      return Object.freeze(copy) as T;
-    }
+    if (prototype === Object.prototype || prototype === null) return copyRecord(value);
   }
 
   return value;
 }
 
+function copyRecord(value: object): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+
+  if (Object.getPrototypeOf(value) === null) Object.setPrototypeOf(copy, null);
+
+  for (const [name, child] of Object.entries(value)) {
+    Object.defineProperty(copy, name, { value: copyValue(child), enumerable: true });
+  }
+
+  Object.freeze(copy);
+
+  return copy;
+}
+
+function copyDefinition(definition: ProviderRefreshDefinition): ProviderRefreshDefinition {
+  const copy: ProviderRefreshDefinition = { ...definition, request: copyRecord(definition.request) };
+
+  if (definition.requestedTables) {
+    const tables = [...definition.requestedTables];
+
+    Object.freeze(tables);
+    copy.requestedTables = tables;
+  }
+
+  Object.freeze(copy);
+
+  return copy;
+}
+
 function prepareRuntime(runtime: SnapshotRuntime): PreparedRuntime {
   return Object.freeze({ ...runtime,
-    definition: copyDefinitionValue(runtime.definition),
+    definition: copyDefinition(runtime.definition),
     key: JSON.stringify([runtime.providerId, runtime.definition.id]),
     signature: JSON.stringify([runtime.sourcePath, runtime.blockHash, runtime.definition]),
     fingerprint: JSON.stringify([runtime.providerId, runtime.definition.id, runtime.definition.requestedTables, runtime.definition.request]),
@@ -86,6 +115,7 @@ export class ProviderSnapshotCoordinator {
   private readonly retries = new Map<string, { attempts: number; next: number }>();
   private registeredProviders?: Set<string>;
   private readonly dirtyPaths = new Map<string, number>();
+  private readonly pathWaiters = new Map<string, { promise: Promise<void>; resolve: () => void }>();
   private readonly pendingMoves = new Map<string, { path: string; indexed: boolean }>();
   private readonly schemaChanges = new Map<string, boolean>();
   private readonly queue = new SerialQueue();
@@ -99,7 +129,7 @@ export class ProviderSnapshotCoordinator {
   public get hasDefinitions(): boolean { return this.definitions.length > 0 || this.stored.size > 0 || this.unvalidatedNames.size > 0; }
   public reservePersistedNames(names: string[]): void {
     for (const name of names) {
-      this.unvalidatedNames.set(key(name), name);
+      this.unvalidatedNames.set(sqliteIdentifierKey(name), name);
     }
 
     if (names.length) this.restorationPending = true;
@@ -109,10 +139,14 @@ export class ProviderSnapshotCoordinator {
 
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
-    if (!enabled) this.invalidate();
+
+    if (!enabled) {
+      this.invalidate();
+      this.settleAllPaths();
+    }
   }
 
-  public dispose(): void { this.disposed = true; this.invalidate(); this.pendingMoves.clear(); }
+  public dispose(): void { this.disposed = true; this.invalidate(); this.pendingMoves.clear(); this.settleAllPaths(); }
   public waitForIdle(): Promise<void> { return this.queue.waitForIdle(this.downloads); }
 
   public setRegisteredProviders(ids: string[]): void { this.registeredProviders = new Set(ids); }
@@ -148,8 +182,39 @@ export class ProviderSnapshotCoordinator {
   public confirmIndexedPath(path: string, revision: number | undefined): string[] {
     if (this.dirtyPaths.get(path) !== revision) return [];
     this.dirtyPaths.delete(path);
+    this.settlePath(path);
 
     return this.definitions.filter(runtime => runtime.sourcePath === path).flatMap(runtime => runtime.definition.requestedTables ?? []);
+  }
+
+  private whenPathIndexed(path: string): Promise<void> {
+    if (!this.dirtyPaths.has(path)) return Promise.resolve();
+    let waiter = this.pathWaiters.get(path);
+
+    if (!waiter) {
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+
+      waiter = { promise, resolve };
+      this.pathWaiters.set(path, waiter);
+    }
+
+    let timer: number | undefined;
+    const bound = new Promise<void>(done => { timer = window.setTimeout(done, DIRTY_PATH_WAIT_MS); });
+
+    return Promise.race([waiter.promise, bound]).finally(() => window.clearTimeout(timer));
+  }
+
+  private settlePath(path: string): void {
+    const waiter = this.pathWaiters.get(path);
+
+    if (!waiter) return;
+    this.pathWaiters.delete(path);
+    waiter.resolve();
+  }
+
+  private settleAllPaths(): void {
+    for (const path of [...this.pathWaiters.keys()]) this.settlePath(path);
   }
 
   private invalidate(): void {
@@ -177,8 +242,10 @@ export class ProviderSnapshotCoordinator {
     for (const runtime of definitions) {
       const id = runtimeKey(runtime);
 
-      if (!signatures.has(id)) signatures.set(id, new Set());
-      signatures.get(id)!.add(runtimeSignature(runtime));
+      const group = signatures.get(id) ?? new Set<string>();
+
+      group.add(runtimeSignature(runtime));
+      signatures.set(id, group);
       counts.set(id, (counts.get(id) ?? 0) + 1);
     }
 
@@ -205,7 +272,7 @@ export class ProviderSnapshotCoordinator {
 
     for (const runtime of definitions) {
       for (const table of runtime.definition.requestedTables ?? []) {
-        const tableKey = key(table);
+        const tableKey = sqliteIdentifierKey(table);
         const ambiguous = this.tableRuntimes.has(tableKey) || counts.get(runtimeKey(runtime)) !== 1;
 
         this.tableRuntimes.set(tableKey, ambiguous ? null : runtime);
@@ -219,13 +286,13 @@ export class ProviderSnapshotCoordinator {
   }
 
   public owns(name: string): boolean {
-    const tableKey = key(name);
+    const tableKey = sqliteIdentifierKey(name);
 
     return this.tableRuntimes.has(tableKey) || this.stored.has(tableKey)
       || this.unvalidatedNames.has(tableKey);
   }
 
-  private runtimeFor(name: string): PreparedRuntime | undefined { return this.tableRuntimes.get(key(name)) ?? undefined; }
+  private runtimeFor(name: string): PreparedRuntime | undefined { return this.tableRuntimes.get(sqliteIdentifierKey(name)) ?? undefined; }
 
   private isCurrent(runtime: PreparedRuntime, generation: number, controller?: AbortController): boolean {
     return !this.disposed && this.enabled && !controller?.signal.aborted && generation === this.generation
@@ -236,7 +303,7 @@ export class ProviderSnapshotCoordinator {
   public ready(name: string): StoredProviderSnapshot | undefined {
     if (!this.enabled || this.disposed || this.restorationPending || this.initializationError || this.initialized !== this.database()) return undefined;
     const runtime = this.runtimeFor(name);
-    const record = this.stored.get(key(name));
+    const record = this.stored.get(sqliteIdentifierKey(name));
 
     if (!runtime || !record || this.dirtyPaths.has(runtime.sourcePath) || this.pendingMoves.has(record.sourcePath)) return undefined;
     const owner = ownerFor(runtime, record.table);
@@ -263,7 +330,7 @@ export class ProviderSnapshotCoordinator {
         definitionId: runtime.definition.id, rowCount: record?.rowCount ?? 0, dataAsOf: record?.asOf,
         lastRefreshAt: record?.validatedAt ?? record?.asOf, expiresAt: record?.expiresAt, active: Boolean(record),
         lastValidatedAt: record?.validatedAt ?? record?.asOf, snapshotRevision: record?.revision,
-        schemaChanged: this.schemaChanges.get(key(table)),
+        schemaChanged: this.schemaChanges.get(sqliteIdentifierKey(table)),
         snapshotState: this.snapshotState(runtime, record, error),
         lastError: error ?? (this.runtimeFor(table) ? undefined : 'Duplicate provider definition or table name.') };
     }));
@@ -301,10 +368,6 @@ export class ProviderSnapshotCoordinator {
     const records = await database.withProviderSnapshots(operations => {
       const records = operations.list();
 
-      for (const record of records) {
-        operations.validateStored(record);
-      }
-
       if (force) for (const record of records) {
         operations.remove(record);
       }
@@ -324,14 +387,14 @@ export class ProviderSnapshotCoordinator {
     }
 
     for (const record of records) {
-      this.stored.set(key(record.table), record);
+      this.stored.set(sqliteIdentifierKey(record.table), record);
 
       try {
         this.checkRecordLimits(record);
       }
       catch (error) {
         await database.withProviderSnapshots(operations => operations.remove(record));
-        this.stored.delete(key(record.table));
+        this.stored.delete(sqliteIdentifierKey(record.table));
         await this.publish([record.table]);
         this.errors.set(JSON.stringify([record.providerId, record.definitionId]), getErrorMessage(error));
       }
@@ -380,6 +443,7 @@ export class ProviderSnapshotCoordinator {
     if (path !== undefined) {
       if (this.dirtyPaths.get(path) !== pathRevision) return;
       this.dirtyPaths.delete(path);
+      this.settlePath(path);
     }
 
     const database = this.database();
@@ -396,7 +460,7 @@ export class ProviderSnapshotCoordinator {
       for (const record of this.stored.values()) {
         if (record.sourcePath !== previousPath) continue;
         if (this.registeredProviders && !this.registeredProviders.has(record.providerId)) { waiting = true; continue; }
-        if (this.tableRuntimes.get(key(record.table)) === null) { waiting = true; continue; }
+        if (this.tableRuntimes.get(sqliteIdentifierKey(record.table)) === null) { waiting = true; continue; }
         const runtime = this.runtimeFor(record.table);
         const owner = runtime ? ownerFor(runtime, record.table) : undefined;
 
@@ -414,10 +478,10 @@ export class ProviderSnapshotCoordinator {
         if (result === undefined) { waiting = true; continue; }
 
         if (result) {
-          this.stored.set(key(record.table), result);
+          this.stored.set(sqliteIdentifierKey(record.table), result);
           relocations.push({ previous: record, current: result });
         } else {
-          this.stored.delete(key(record.table));
+          this.stored.delete(sqliteIdentifierKey(record.table));
           removed.push(record.table);
         }
       }
@@ -431,13 +495,13 @@ export class ProviderSnapshotCoordinator {
       if (this.pendingMoves.has(record.sourcePath)) continue;
       if (this.registeredProviders && !this.registeredProviders.has(record.providerId)) continue;
       if (path !== undefined && record.sourcePath !== path) continue;
-      if (this.tableRuntimes.get(key(record.table)) === null) continue;
+      if (this.tableRuntimes.get(sqliteIdentifierKey(record.table)) === null) continue;
       const runtime = this.runtimeFor(record.table);
       const owner = runtime ? ownerFor(runtime, record.table) : undefined;
 
       if (owner && sameSnapshotOwner(record, owner) && record.fingerprint === owner.fingerprint) continue;
       await database.withProviderSnapshots(operations => operations.remove(record));
-      this.stored.delete(key(record.table));
+      this.stored.delete(sqliteIdentifierKey(record.table));
       removed.push(record.table);
     }
 
@@ -469,14 +533,22 @@ export class ProviderSnapshotCoordinator {
     for (const name of names) {
       if (!this.owns(name)) continue;
       if (this.ready(name)) continue;
-      const runtime = this.runtimeFor(name);
+      let runtime = this.runtimeFor(name);
+
+      if (runtime && this.dirtyPaths.has(runtime.sourcePath)) {
+        await this.whenPathIndexed(runtime.sourcePath);
+        if (this.ready(name)) continue;
+        runtime = this.runtimeFor(name);
+      }
+
       const pending = runtime ? this.pending.get(runtimeKey(runtime)) : undefined;
 
       if (pending && runtime && this.controllers.has(runtimeKey(runtime))) await pending.catch(() => {});
 
       if (!this.ready(name)) {
+        const reindexing = runtime && this.dirtyPaths.has(runtime.sourcePath) ? `Its definition in ${runtime.sourcePath} is still being indexed.` : undefined;
         const detail = this.initializationError ?? (runtime
-          ? this.errors.get(runtimeKey(runtime)) ?? 'The initial snapshot is waiting to load.'
+          ? this.errors.get(runtimeKey(runtime)) ?? reindexing ?? 'The initial snapshot is waiting to load.'
           : 'Enable this table\'s source in VaultQuery settings and resolve its definition.');
 
         throw new ProviderSnapshotUnavailableError(`Provider table ${name} is unavailable. ${detail}`, name);
@@ -485,7 +557,7 @@ export class ProviderSnapshotCoordinator {
   }
 
   public staleReaders(names: readonly string[]): SnapshotRuntime[] {
-    return this.definitions.filter(runtime => runtime.definition.requestedTables?.some(table => names.some(name => key(name) === key(table))) && this.stale(runtime));
+    return this.definitions.filter(runtime => runtime.definition.requestedTables?.some(table => names.some(name => sqliteIdentifierKey(name) === sqliteIdentifierKey(table))) && this.stale(runtime));
   }
 
   public refresh(provider: VaultQueryTableProvider, input: SnapshotRuntime): Promise<string[]> {
@@ -529,11 +601,11 @@ export class ProviderSnapshotCoordinator {
   }
 
   private assertDeclaredTables(runtime: PreparedRuntime, tables: string[]): void {
-    if (!tables.length || new Set(tables.map(key)).size !== tables.length) {
+    if (!tables.length || new Set(tables.map(sqliteIdentifierKey)).size !== tables.length) {
       throw new Error('Definition snapshots require unique requestedTables.');
     }
 
-    const reserved = new Set(this.staticNames().map(key));
+    const reserved = new Set(this.staticNames().map(sqliteIdentifierKey));
 
     for (const table of tables) {
       validateSnapshotTableName(table);
@@ -542,7 +614,7 @@ export class ProviderSnapshotCoordinator {
       const matches = declared && runtimeKey(declared) === runtimeKey(runtime)
         && runtimeSignature(declared) === runtimeSignature(runtime);
 
-      if (!matches || reserved.has(key(table))) throw new Error(`Provider table name is duplicated or reserved: ${table}.`);
+      if (!matches || reserved.has(sqliteIdentifierKey(table))) throw new Error(`Provider table name is duplicated or reserved: ${table}.`);
     }
   }
 
@@ -550,7 +622,7 @@ export class ProviderSnapshotCoordinator {
     if (Object.keys(result.tables).length) throw new Error('Definition snapshot providers must return snapshots, not static row upserts.');
     const snapshots = result.snapshots ?? [];
     const returned = [...snapshots, ...result.unchangedSnapshots ?? []];
-    const unique = new Set(returned.map(item => key(item.table)));
+    const unique = new Set(returned.map(item => sqliteIdentifierKey(item.table)));
 
     if (returned.length !== tables.length || unique.size !== returned.length || returned.some(item => !tables.includes(item.table))) {
       throw new Error('Provider returned missing, duplicate, or unreserved snapshots.');
@@ -642,10 +714,10 @@ export class ProviderSnapshotCoordinator {
         });
 
         for (const record of records) {
-          const previous = this.stored.get(key(record.table));
+          const previous = this.stored.get(sqliteIdentifierKey(record.table));
 
-          this.schemaChanges.set(key(record.table), Boolean(previous && JSON.stringify(previous.columns) !== JSON.stringify(record.columns)));
-          this.stored.set(key(record.table), record);
+          this.schemaChanges.set(sqliteIdentifierKey(record.table), Boolean(previous && JSON.stringify(previous.columns) !== JSON.stringify(record.columns)));
+          this.stored.set(sqliteIdentifierKey(record.table), record);
         }
 
         committed = records.length > 0;
@@ -671,13 +743,13 @@ export class ProviderSnapshotCoordinator {
           const removed: string[] = [];
 
           for (const table of tables) {
-            const record = this.stored.get(key(table));
+            const record = this.stored.get(sqliteIdentifierKey(table));
 
             if (!record) continue;
             const didRemove = await database.withProviderSnapshots(operations => current() && operations.remove(record));
 
             if (!didRemove) continue;
-            this.stored.delete(key(table));
+            this.stored.delete(sqliteIdentifierKey(table));
             removed.push(table);
           }
 

@@ -1,19 +1,23 @@
 import type { EnabledFeatures } from '../Database/DatabaseSchema';
-import type { LlmSettings } from '../LLM/LlmTypes';
+import type { LlmSettings, LlmProviderConfig } from '../LLM/LlmTypes';
 import { DEFAULT_LLM_SETTINGS } from '../LLM/LlmTypes';
-import type { ConsoleLogLevel } from 'obsidian-debug-logger';
+import { isOneOf } from '../Database/QueryValues';
+import { normalizeConsoleLogLevel, type ConsoleLogLevel } from 'obsidian-debug-logger';
 import { dataFileSizeLimitBytes, dataFileDefaultSizeMiB } from '../Tabular/TabularLimits';
-import { logger } from '../utils/logger';
 import { normalizeFileExtensions } from '../OtherFiles/OtherFileContentSettings';
 import { normalizeExternalRoots } from '../External/ExternalRootSettings';
 import type { ExternalRoot } from '../External/ExternalRootSettings';
+import { isRecord } from '../utils/TypeGuards';
 
 export const getDatabaseDir = (configDir: string): string => `${configDir}/plugins/vaultquery`;
 export const getDatabasePath = (configDir: string): string => `${getDatabaseDir(configDir)}/database.db`;
 
 export type { EnabledFeatures };
 
-export type WasmSource = 'auto' | 'cdn' | 'local';
+export const WASM_SOURCES = ['auto', 'cdn', 'local'] as const;
+export type WasmSource = typeof WASM_SOURCES[number];
+export const INDEXING_INTERVALS = ['realtime', 'manual', 'startup'] as const;
+export const DATABASE_STORAGES = ['memory', 'disk'] as const;
 
 export interface WasmSettings {
   source: WasmSource;
@@ -22,7 +26,7 @@ export interface WasmSettings {
 }
 
 export interface VaultQuerySettings {
-  indexingInterval: 'realtime' | 'manual' | 'startup';
+  indexingInterval: typeof INDEXING_INTERVALS[number];
   excludePatterns: string[];
   maxFileSizeKB: number;
   enableDataFileReads: boolean;
@@ -31,7 +35,7 @@ export interface VaultQuerySettings {
   otherFileContentExtensions: string[];
   indexImageMetadata: boolean;
   externalRoots: ExternalRoot[];
-  databaseStorage: 'memory' | 'disk';
+  databaseStorage: typeof DATABASE_STORAGES[number];
   enabledFeatures: EnabledFeatures;
   allowWriteOperations: boolean;
   allowDeleteNotes: boolean;
@@ -52,6 +56,7 @@ export interface VaultQuerySettings {
   llm: LlmSettings;
   backgroundIndexing: boolean;
   debugConsoleLogLevel: ConsoleLogLevel;
+  checkForUpdates: boolean;
 }
 
 export function normalizeExportFolder(folder: string): string {
@@ -66,10 +71,7 @@ export function normalizeSettings(settings: VaultQuerySettings): void {
   settings.otherFileContentExtensions = normalizeFileExtensions(settings.otherFileContentExtensions);
   settings.exportFolder = normalizeExportFolder(settings.exportFolder);
 
-  if (dataFileSizeLimitBytes(settings.dataFileMaxSizeMiB) === null) {
-    settings.dataFileMaxSizeMiB = dataFileDefaultSizeMiB;
-    logger.warn(`Invalid dataFileMaxSizeMiB in data.json; using ${settings.dataFileMaxSizeMiB} MiB.`);
-  }
+  if (dataFileSizeLimitBytes(settings.dataFileMaxSizeMiB) === null) settings.dataFileMaxSizeMiB = dataFileDefaultSizeMiB;
 
   if (!settings.enabledFeatures.indexContent) {
     settings.enabledFeatures.indexTables = false;
@@ -158,31 +160,52 @@ export const DEFAULT_SETTINGS: VaultQuerySettings = {
   },
   llm: DEFAULT_LLM_SETTINGS,
   backgroundIndexing: true,
-  debugConsoleLogLevel: 'warn'
+  debugConsoleLogLevel: 'warn',
+  checkForUpdates: true
 };
 
-export function mergeSettings(savedData: Partial<VaultQuerySettings>): VaultQuerySettings {
-  const current = Object.fromEntries(Object.entries(savedData).filter(([key]) => Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)));
+function isProvider(value: unknown): value is LlmProviderConfig {
+  return isRecord(value) && typeof value.id === 'string' && typeof value.name === 'string' && typeof value.url === 'string'
+    && (value.model === undefined || typeof value.model === 'string') && (value.apiKey === undefined || typeof value.apiKey === 'string');
+}
 
-  return {
-    ...DEFAULT_SETTINGS,
-    ...current,
-    otherFileContentExtensions: normalizeFileExtensions(savedData.otherFileContentExtensions),
-    externalRoots: normalizeExternalRoots(savedData.externalRoots),
-    enableDataFileReads: savedData.enableDataFileReads ?? DEFAULT_SETTINGS.enableDataFileReads,
-    dataFileMaxSizeMiB: savedData.dataFileMaxSizeMiB ?? DEFAULT_SETTINGS.dataFileMaxSizeMiB,
-    enabledFeatures: {
-      ...DEFAULT_SETTINGS.enabledFeatures,
-      ...savedData.enabledFeatures
-    },
-    wasm: {
-      ...DEFAULT_SETTINGS.wasm,
-      ...savedData.wasm
-    },
-    llm: {
-      ...DEFAULT_LLM_SETTINGS,
-      ...savedData.llm,
-      providers: savedData.llm?.providers ?? [...DEFAULT_LLM_SETTINGS.providers]
+function loadPrimitives(target: object, saved: Record<string, unknown>): void {
+  for (const [key, initial] of Object.entries(target)) {
+    const value = saved[key];
+
+    if (typeof initial === 'boolean' && typeof value === 'boolean' || typeof initial === 'number' && typeof value === 'number' && Number.isFinite(value)) {
+      Reflect.set(target, key, value);
     }
-  };
+  }
+}
+
+export function mergeSettings(saved: unknown): VaultQuerySettings {
+  const settings = structuredClone(DEFAULT_SETTINGS);
+
+  if (!isRecord(saved)) return settings;
+  loadPrimitives(settings, saved);
+  if (isRecord(saved.enabledFeatures)) loadPrimitives(settings.enabledFeatures, saved.enabledFeatures);
+  if (isOneOf(INDEXING_INTERVALS, saved.indexingInterval)) settings.indexingInterval = saved.indexingInterval;
+  if (isOneOf(DATABASE_STORAGES, saved.databaseStorage)) settings.databaseStorage = saved.databaseStorage;
+  if (typeof saved.exportFolder === 'string') settings.exportFolder = saved.exportFolder;
+  if (Array.isArray(saved.excludePatterns)) settings.excludePatterns = saved.excludePatterns.filter((item): item is string => typeof item === 'string');
+  settings.externalRoots = normalizeExternalRoots(saved.externalRoots);
+  settings.otherFileContentExtensions = normalizeFileExtensions(saved.otherFileContentExtensions);
+  settings.debugConsoleLogLevel = normalizeConsoleLogLevel(saved.debugConsoleLogLevel);
+
+  const { wasm, llm } = saved;
+
+  if (isRecord(wasm)) {
+    loadPrimitives(settings.wasm, wasm);
+    if (isOneOf(WASM_SOURCES, wasm.source)) settings.wasm.source = wasm.source;
+    if (typeof wasm.customPath === 'string') settings.wasm.customPath = wasm.customPath;
+  }
+
+  if (isRecord(llm)) {
+    loadPrimitives(settings.llm, llm);
+    if (Array.isArray(llm.providers)) settings.llm.providers = llm.providers.filter(isProvider);
+    if (typeof llm.defaultProviderId === 'string') settings.llm.defaultProviderId = llm.defaultProviderId;
+  }
+
+  return settings;
 }

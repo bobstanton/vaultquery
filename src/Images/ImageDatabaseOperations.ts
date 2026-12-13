@@ -2,6 +2,9 @@ import { SnapshotTable, SnapshotTableOperations } from '../OtherFiles/SnapshotTa
 import type { SnapshotMirror } from '../OtherFiles/SnapshotTable';
 import type { Database } from 'sql.js';
 import { IMAGE_FACT_FIELDS, type ImageIndexState, type ImagePublication, type IndexedImage } from './ImageTypes';
+import { IMAGE_METADATA_STATUSES } from './ImageTypes';
+import { OTHER_FILE_METADATA_SCHEMA } from '../OtherFiles/OtherFileTypes';
+import { isOneOf, readRecord } from '../Database/QueryValues';
 
 const STATE_COLUMNS = ['path', 'name', 'basename', 'extension', 'folder', 'size', 'created', 'modified', 'revision', 'indexed', 'source',
   'metadata_status', 'metadata_error', 'tag_count', 'bytes_read'] as const;
@@ -19,7 +22,15 @@ const VIEW_SQL = "CREATE VIEW image_metadata AS SELECT f.path AS path, section.k
   + "CASE WHEN typeof(tag.value) IN ('integer', 'real') THEN tag.value ELSE NULL END AS value_num "
   + "FROM image_files f, json_each(f.metadata) section, json_each(section.value) tag";
 
-const TABLE = new SnapshotTable<ImageIndexState, IndexedImage>({ name: 'image_files', tableSql: TABLE_SQL, stateColumns: STATE_COLUMNS, width: COLUMNS.length + 1,
+const STATE_SCHEMA = { ...OTHER_FILE_METADATA_SCHEMA, metadata_status: 'text', metadata_error: 'nullableText', tag_count: 'number', bytes_read: 'number' } as const;
+
+function readState(record: Readonly<Record<string, unknown>>): ImageIndexState {
+  const state = readRecord(record, STATE_SCHEMA);
+
+  return { ...state, metadata_status: isOneOf(IMAGE_METADATA_STATUSES, state.metadata_status) ? state.metadata_status : 'ready' };
+}
+
+const TABLE = new SnapshotTable<ImageIndexState, IndexedImage>({ name: 'image_files', tableSql: TABLE_SQL, stateColumns: STATE_COLUMNS, width: COLUMNS.length + 1, readState,
   values: row => [...COLUMNS.map(column => row[column]), row.metadata], readOnlyMessage: 'Indexed image metadata is read-only', views: [['image_metadata', VIEW_SQL]] });
 
 export function ensureImageSchema(db: Database): void {
@@ -27,7 +38,7 @@ export function ensureImageSchema(db: Database): void {
 }
 
 export class ImageDatabaseOperations extends SnapshotTableOperations<ImageIndexState, IndexedImage> {
-  public constructor(db: Database, invalidateStatements: () => void = () => {}) {
+  public constructor(db: Database, invalidateStatements: () => void) {
     super(TABLE, db, invalidateStatements);
   }
 }

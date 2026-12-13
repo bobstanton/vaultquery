@@ -5,6 +5,7 @@ import { cleanupRenderedOutput } from '../Renderers/RendererCleanup';
 import { createVaultQueryCodeBlockContainer, isBlockUnloaded } from './ProcessorUtils';
 
 interface QueryBlockLifecycle<T> {
+  language: string;
   app: App;
   plugin: VaultQueryPluginContext;
   prepare: (container: HTMLElement) => T | undefined;
@@ -20,7 +21,7 @@ export async function processQueryBlock<T>(source: string, el: HTMLElement, ctx:
   const renderError = (error: unknown): void => {
     if (isBlockUnloaded(container)) return;
     (options.cleanup ?? cleanupRenderedOutput)(container);
-    BaseRenderer.renderQueryError(options.app, container, error, source);
+    BaseRenderer.renderQueryError(options.app, container, error, source, options.language);
   };
 
   try {

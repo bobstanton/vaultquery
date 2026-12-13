@@ -1,14 +1,14 @@
 type UserSqlFunction = (...args: unknown[]) => unknown;
-type DynamicFunctionFactory = (body: string) => () => unknown;
-
-const createDynamicFunction = Function as unknown as DynamicFunctionFactory;
 
 export function createUserSqlFunction(source: string): UserSqlFunction {
-  const evaluated = createDynamicFunction(`"use strict";\nreturn (${source});`)();
+  const factory: unknown = Reflect.apply(Function, undefined, [`"use strict";\nreturn (${source});`]);
+  const evaluated: unknown = typeof factory === 'function' ? Reflect.apply(factory, undefined, []) : undefined;
 
   if (typeof evaluated !== 'function') {
     throw new Error(`Invalid function definition: expected a function, got ${typeof evaluated}`);
   }
 
-  return evaluated as UserSqlFunction;
+  const sqlFunction = (...args: unknown[]): unknown => Reflect.apply(evaluated, undefined, args);
+
+  return Object.defineProperty(sqlFunction, 'length', { value: evaluated.length });
 }

@@ -1,7 +1,8 @@
+import { appendAll } from '../utils/ArrayUtils';
 import { App, TFile, normalizePath, getFrontMatterInfo, parseYaml } from 'obsidian';
 import { ContentLocationService } from '../Services/ContentLocationService';
 import { HeadingEditPlanner, ListItemEditPlanner, TableEditPlanner, TaskEditPlanner } from '../EditPlanner';
-import { parseFrontmatterValue } from '../utils/FrontmatterValueParser';
+import { toFrontmatterValue } from '../utils/FrontmatterValueParser';
 import { createFileWithFolders, resolveVaultFile } from '../utils/VaultUtils';
 import { pathParent } from '../utils/PathUtils';
 import { assertTextFileSource, processFileContents, readTextFileSource } from './FileWriteOperations';
@@ -9,6 +10,7 @@ import type { TextFileSource } from './FileWriteOperations';
 import { FilePreviewStaleError, FileWriteApplyError } from './FileWriteTypes';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { logger as rootLogger } from '../utils/logger';
+import { isRecord } from '../utils/TypeGuards';
 
 import type { ObsidianEditIntent } from './ObsidianEditIntent';
 import type { ReplaceRangeEdit, TableCellRow } from '../EditPlanner';
@@ -57,7 +59,7 @@ export class ObsidianEditApplier {
   private readonly listItemPlanner: ListItemEditPlanner;
   private readonly tablePlanner: TableEditPlanner;
 
-  public constructor(private readonly app: App, private readonly queryListItemsByListIndex?: QueryListItemsByListIndex) {
+  public constructor(private readonly app: App, private readonly queryListItemsByListIndex: QueryListItemsByListIndex) {
     const contentLocationService = new ContentLocationService(this.app, this.app.metadataCache);
 
     this.taskPlanner = new TaskEditPlanner(contentLocationService);
@@ -88,7 +90,7 @@ export class ObsidianEditApplier {
             await createFileWithFolders(this.app.vault, path, intent.content);
             context.sources.set(path, { file: this.getFile(path), content: intent.content });
           } else {
-            await this.app.fileManager.trashFile(this.getFile(path));
+            if (await this.app.fileManager.trashFile(this.getFile(path)) === false) throw new Error(`Could not move ${path} to the trash`);
             context.sources.set(path, { file: null, content: null });
           }
 
@@ -116,15 +118,14 @@ export class ObsidianEditApplier {
     context.currentPath = path;
     context.writing = false;
     context.assertAccess();
-    const expected = context.sources.get(path);
+    const expected = preparedSource(context.sources, path);
 
-    if (!expected) throw new FilePreviewStaleError(`File is missing from the prepared preview: ${path}`);
     assertTextFileSource(path, expected, await readTextFileSource(this.app.vault, path, expected.frontmatterOnly));
     context.assertAccess();
   }
 
   private intentPath(intent: ObsidianEditIntent): string {
-    return normalizePath('location' in intent ? intent.location.path : intent.path);
+    return normalizePath(intent.path);
   }
 
   private addPathIntent(groups: Map<string, PathIntentGroup>, intent: PathIntent): void {
@@ -164,10 +165,9 @@ export class ObsidianEditApplier {
       const path = this.intentPath(intent);
 
       context.currentPath = path;
-      if (!sources.has(path)) throw new FilePreviewStaleError(`File is missing from the prepared preview: ${path}`);
 
       if (intent.type === 'createNote' || intent.type === 'deleteNote') {
-        if (intent.type === 'createNote' ? sources.get(path)!.content !== null : sources.get(path)!.content === null) {
+        if (intent.type === 'createNote' ? preparedSource(sources, path).content !== null : preparedSource(sources, path).content === null) {
           throw new FilePreviewStaleError(`File creation or deletion conflicts with the preview: ${path}`);
         }
 
@@ -200,7 +200,7 @@ export class ObsidianEditApplier {
     for (const [path, group] of groups) {
       context.currentPath = path;
       context.assertAccess();
-      const source = sources.get(path)!;
+      const source = preparedSource(sources, path);
 
       if (source.content === null) throw new FilePreviewStaleError(`File is unavailable for the prepared edits: ${path}`);
       const snapshot = source.frontmatterOnly ? '' : source.content;
@@ -229,10 +229,10 @@ export class ObsidianEditApplier {
       context.writing = false;
       context.assertAccess();
       const file = this.getFile(path);
-      const source = context.sources.get(path)!;
+      const source = preparedSource(context.sources, path);
 
-      if (source.file !== file) throw new FilePreviewStaleError(`File changed since preview: ${path}`);
-      const snapshot = source.frontmatterOnly ? '' : source.content!;
+      if (source.file !== file || source.content === null) throw new FilePreviewStaleError(`File changed since preview: ${path}`);
+      const snapshot = source.frontmatterOnly ? '' : source.content;
       const planned = edits.content;
 
       if (planned !== snapshot) {
@@ -296,7 +296,7 @@ export class ObsidianEditApplier {
     const tableCells: TableCellRow[] = [];
 
     for (const intent of group.tables) {
-      tableCells.push(...intent.tableCells);
+      appendAll(tableCells, intent.tableCells);
     }
 
     const tablePlan = this.tablePlanner.planTableEdits(ctx, tableCells);
@@ -305,8 +305,8 @@ export class ObsidianEditApplier {
     const listItemPlan = await this.listItemPlanner.planListItemEdits(ctx, listItemsAfter, listItemsToDelete, this.queryListItemsByListIndex);
 
     for (const plan of [tablePlan, headingPlan, taskPlan, listItemPlan]) {
-      warnings.push(...plan.warnings);
-      edits.push(...plan.edits);
+      appendAll(warnings, plan.warnings);
+      appendAll(edits, plan.edits);
     }
 
     if (warnings.length > 0) {
@@ -330,7 +330,7 @@ export class ObsidianEditApplier {
   private applyPropertyMutations(frontmatter: Record<string, unknown>, intents: PathIntentGroup['properties']): void {
     for (const intent of intents) {
       if (intent.type === 'setProperty') {
-        frontmatter[intent.key] = parseFrontmatterValue(intent.value, intent.valueType);
+        frontmatter[intent.key] = Array.isArray(intent.value) ? intent.value : toFrontmatterValue(intent.value, intent.valueType, frontmatter[intent.key]);
       }
       else {
         delete frontmatter[intent.key];
@@ -368,10 +368,6 @@ export class ObsidianEditApplier {
   }
 
   private applyContentPatch(content: string, baselineContent: string, nextContent: string): string {
-    if (baselineContent === nextContent) {
-      return content;
-    }
-
     let prefixLength = 0;
     const minLength = Math.min(baselineContent.length, nextContent.length);
 
@@ -472,9 +468,17 @@ export class ObsidianEditApplier {
 function sameProperties(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (left instanceof Date || right instanceof Date) return left instanceof Date && right instanceof Date && left.getTime() === right.getTime();
-  if (!left || !right || typeof left !== 'object' || typeof right !== 'object' || Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left) && Array.isArray(right)) return left.length === right.length && left.every((value, index) => sameProperties(value, right[index]));
+  if (!isRecord(left) || !isRecord(right)) return false;
   const a = Object.keys(left), b = Object.keys(right);
 
-  return a.length === b.length && a.every(key => Object.prototype.hasOwnProperty.call(right, key)
-    && sameProperties((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key]));
+  return a.length === b.length && a.every(key => Object.prototype.hasOwnProperty.call(right, key) && sameProperties(left[key], right[key]));
+}
+
+function preparedSource(sources: ReadonlyMap<string, TextFileSource>, path: string): TextFileSource {
+  const source = sources.get(path);
+
+  if (!source) throw new FilePreviewStaleError(`Missing preview source: ${path}`);
+
+  return source;
 }

@@ -187,7 +187,7 @@ END;
 
 ## File functions (`vq_*`)
 
-`vq_set_property` preserves an existing property's type. New properties are text.
+`vq_set_property` preserves an existing property's type. A new property is typed like a `notes_with_properties` write.
 
 ### General functions
 

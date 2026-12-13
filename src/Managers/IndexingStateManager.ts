@@ -5,6 +5,7 @@ import { QueryRefreshRegistry } from '../Renderers/QueryRefreshRegistry';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import { logger as rootLogger } from '../utils/logger';
 import { escapeSqlString } from '../utils/SqlIdentifierUtils';
+import { textValue } from '../Database/QueryValues';
 
 /**
  * Idle delay before persisting the database after realtime index updates (ms).
@@ -20,12 +21,6 @@ function isVaultFile(file: TAbstractFile): file is TFile {
   return file instanceof TFile;
 }
 
-function stringColumn(row: unknown, column: string): string {
-  const value = (row as Record<string, unknown>)[column];
-
-  return typeof value === 'string' ? value : '';
-}
-
 export class IndexingStateManager {
   private indexingQueue: Set<string> = new Set();
   private removalQueue: Set<string> = new Set();
@@ -37,7 +32,6 @@ export class IndexingStateManager {
   private staleLinkTargets: Set<string> = new Set();
   private drainInProgress = false;
   private disposed = false;
-  private watchersRegistered = false;
   private idleWaiters: Array<() => void> = [];
 
   public constructor(private app: App, private plugin: VaultQueryPluginContext) {}
@@ -133,8 +127,7 @@ export class IndexingStateManager {
       for (const filePath of filesToIndex) {
         const file = this.app.vault.getAbstractFileByPath(normalizePath(filePath));
 
-        if (file instanceof TFile && (file.extension === 'md' || isDataFilePath(file.path) || this.plugin.api?.shouldIndexOtherFile(file.path)
-          || this.plugin.api?.shouldIndexImage(file.path))) {
+        if (file instanceof TFile && this.shouldProcessFile(file)) {
           candidateFiles.push(file);
         }
       }
@@ -230,8 +223,7 @@ export class IndexingStateManager {
   }
 
   public shouldProcessFile(file: TFile): boolean {
-    return !!this.plugin.api && (this.plugin.api.shouldIndexOtherFile(file.path) || this.plugin.api.shouldIndexImage(file.path)
-      || ((file.extension === 'md' || isDataFilePath(file.path)) && this.plugin.api.shouldIndexFile(file)));
+    return !!this.plugin.api && (file.extension === 'md' || isDataFilePath(file.path) || this.plugin.api.shouldIndexOtherFile(file.path) || this.plugin.api.shouldIndexImage(file.path));
   }
 
   public async waitForIndexingComplete(maxWaitMs: number = 5000): Promise<void> {
@@ -290,8 +282,7 @@ export class IndexingStateManager {
   }
 
   public setupFileWatchers(): void {
-    if (this.disposed || this.watchersRegistered) return;
-    this.watchersRegistered = true;
+    if (this.disposed) return;
 
     this.plugin.registerEvent(this.app.vault.on('modify', file => {
       if (this.disposed) return;
@@ -377,7 +368,7 @@ export class IndexingStateManager {
         if (this.disposed) return;
 
         for (const row of rows) {
-          const path = stringColumn(row, 'path');
+          const path = textValue(row.path);
 
           if (path && !paths.has(path)) { paths.add(path); this.removeSource(path); }
         }
@@ -475,7 +466,7 @@ export class IndexingStateManager {
         if (this.disposed) return;
 
         for (const row of rows) {
-          const source = stringColumn(row, 'path');
+          const source = textValue(row.path);
 
           if (source && !targetSet.has(source)) {
             affectedSources.add(source);

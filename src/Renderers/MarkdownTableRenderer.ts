@@ -1,19 +1,20 @@
 import { INFO_MESSAGES } from '../utils/ErrorMessages';
 import { formatDisplayValue } from '../utils/ResultFormatUtils';
-import { Component } from 'obsidian';
+import { parseColumnList, parseEnumOption } from '../utils/ConfigParsingUtils';
+import { Component, MarkdownRenderer } from 'obsidian';
 import { csvVisibleColumns } from '../Tabular/TabularPresentation';
 import { BaseRenderer } from './BaseRenderer';
 import { addFloatingButtons } from './OutputChrome';
 import { exportNameFor } from './ExportMenu';
-import { markdownCellSource, parseMarkdownColumns, shouldRenderMarkdownColumn, NO_MARKDOWN_COLUMNS } from './MarkdownCells';
-import type { MarkdownColumnSelection } from './MarkdownCells';
+import { markdownCellSource, parseMarkdownColumns, shouldRenderMarkdownColumn } from './MarkdownCells';
 import type { RenderContext } from './BaseRenderer';
 
 interface MarkdownTableConfig {
-  columns?: string[];
+  options?: Record<string, unknown>;
   alignment?: Array<'left' | 'center' | 'right'>;
-  markdown?: MarkdownColumnSelection;
 }
+
+const ALIGNMENTS = ['left', 'center', 'right'] as const;
 
 const renderComponents = new WeakMap<HTMLElement, Component>();
 
@@ -24,31 +25,12 @@ export class MarkdownTableRenderer extends BaseRenderer {
   }
 
   static parseConfig(options?: Record<string, unknown>): MarkdownTableConfig {
-    const config: MarkdownTableConfig = {};
-
-    const columnsValue = typeof options?.columns === 'string' ? options.columns : '';
-
-    if (columnsValue) {
-      config.columns = columnsValue
-        .split(',')
-        .map(column => column.trim())
-        .filter(Boolean);
-    }
-
-    config.markdown = parseMarkdownColumns(options);
+    const config: MarkdownTableConfig = { options };
 
     const alignmentValue = typeof options?.alignment === 'string' ? options.alignment : '';
 
     if (alignmentValue) {
-      config.alignment = alignmentValue.split(',').map(value => {
-        const normalized = value.trim().toLowerCase();
-
-        if (normalized === 'center' || normalized === 'right') {
-          return normalized;
-        }
-
-        return 'left';
-      });
+      config.alignment = alignmentValue.split(',').map(value => parseEnumOption(value, ALIGNMENTS) ?? 'left');
     }
 
     return config;
@@ -74,11 +56,10 @@ export class MarkdownTableRenderer extends BaseRenderer {
       return;
     }
 
-    const columns = this.resolveColumns(results, config.columns, context.dataFileColumns);
-
-    if (!columns.length) {
-      throw new Error('Markdown output columns config did not match any query result columns.');
-    }
+    const available = csvVisibleColumns(results[0], context.dataFileColumns);
+    const selected = parseColumnList(config.options?.columns, available);
+    const columns = selected.length ? selected : available;
+    const markdownColumns = parseMarkdownColumns(config.options, available);
 
     this.cleanupContainer(container);
     const renderComponent = new Component();
@@ -121,7 +102,7 @@ export class MarkdownTableRenderer extends BaseRenderer {
           continue;
         }
 
-        const markdown = shouldRenderMarkdownColumn(config.markdown ?? NO_MARKDOWN_COLUMNS, columns[i])
+        const markdown = shouldRenderMarkdownColumn(markdownColumns, columns[i])
           ? markdownCellSource(content) : undefined;
 
         if (markdown !== undefined) {
@@ -139,7 +120,7 @@ export class MarkdownTableRenderer extends BaseRenderer {
       for (let i = 0; i < markdownCells.length; i += BATCH_SIZE) {
         const batch = markdownCells.slice(i, i + BATCH_SIZE);
 
-        await Promise.all(batch.map(({ td, content }) => context.MarkdownRenderer!.render(app, content, td, sourcePath ?? '', renderComponent)
+        await Promise.all(batch.map(({ td, content }) => MarkdownRenderer.render(app, content, td, sourcePath ?? '', renderComponent)
         ));
       }
     }
@@ -149,15 +130,5 @@ export class MarkdownTableRenderer extends BaseRenderer {
 
     addFloatingButtons(container, { results, columns, dataFileColumns: context.dataFileColumns, app: context.app,
       exportFolder: context.settings.exportFolder, exportName: exportNameFor(context), onRefresh });
-  }
-
-  private static resolveColumns(results: Record<string, unknown>[], configuredColumns?: string[], dataFileColumns?: readonly string[]): string[] {
-    const availableColumns = csvVisibleColumns(results[0], dataFileColumns);
-
-    if (!configuredColumns?.length) {
-      return availableColumns;
-    }
-
-    return configuredColumns.filter(column => availableColumns.includes(column));
   }
 }

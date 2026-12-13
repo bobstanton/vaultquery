@@ -1,12 +1,14 @@
 import { withSavepoint, readRows } from '../Database/SqlScopes';
+import { isOneOf, readRows as readSchemaRows } from '../Database/QueryValues';
+import type { RowOf } from '../Database/QueryValues';
 import { quoteIdentifier, sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
-import type { Database, SqlValue } from 'sql.js';
-import { columnNames, DataFileError } from './TabularTypes';
+import type { Database } from 'sql.js';
+import { columnNames, DataFileError, isTabularColumn, isTabularFormat } from './TabularTypes';
 import { CSV_TABLE_OWNERSHIP_SQL, csvDropOwnedTableSql, ensureRegistry, validateDataFilePath } from './TabularTableOwnership';
 import type { RowOrigins, TabularColumn, TabularDocument, TabularFormat, TabularValue } from './TabularTypes';
 import { loadTabularTable, nullableColumn } from './TabularTableLoader';
 import type { PreviewResult } from '../Services/PreviewService';
-import { splitSqlStatements, extractDmlTargetTable, detectDmlOperation, stripLeadingCte } from '../utils/SQLParsingUtils';
+import { splitSqlStatements, extractDmlTargetTable, detectDmlOperation } from '../utils/SQLParsingUtils';
 
 export const DATA_FILE_REGISTRY_SQL = `CREATE TABLE "_vq_data_files" (
   path TEXT PRIMARY KEY NOT NULL,
@@ -22,6 +24,8 @@ export const DATA_FILE_REGISTRY_SQL = `CREATE TABLE "_vq_data_files" (
   CHECK (relation_name IS NULL OR relation_name = path COLLATE BINARY)
 )`;
 
+const DATA_FILE_STATUSES = ['ready', 'unvalidated', 'unavailable'] as const;
+
 export interface IndexedDataFile {
   readonly path: string;
   readonly relationName: string | null;
@@ -30,7 +34,7 @@ export interface IndexedDataFile {
   readonly mtime: number;
   readonly sourceBytes: number;
   readonly format: TabularFormat | null;
-  readonly status: 'ready' | 'unvalidated' | 'unavailable';
+  readonly status: typeof DATA_FILE_STATUSES[number];
   readonly error: string | null;
 }
 
@@ -56,14 +60,18 @@ export const DATA_FILE_UNAVAILABLE_SQL = `INSERT INTO main._vq_data_files
   ON CONFLICT(path) DO UPDATE SET relation_name = NULL, status = 'unavailable', error = excluded.error`;
 
 const sourceColumns = 'path, relation_name, columns_json, revision, mtime, source_bytes, format_json, status, error';
+const sourceSchema = { path: 'text', relation_name: 'nullableText', columns_json: 'text', revision: 'text', mtime: 'number', source_bytes: 'number', format_json: 'nullableText', status: 'text', error: 'nullableText' } as const;
 
-function indexedSource(row: SqlValue[]): IndexedDataFile {
+function indexedSource(row: RowOf<typeof sourceSchema>): IndexedDataFile {
+  const columns: unknown = JSON.parse(row.columns_json);
+  const format: unknown = row.format_json === null ? null : JSON.parse(row.format_json);
+
   return {
-    path: String(row[0]), relationName: row[1] === null ? null : String(row[1]),
-    columns: JSON.parse(String(row[2])) as TabularColumn[], revision: String(row[3]),
-    mtime: Number(row[4]), sourceBytes: Number(row[5]),
-    format: row[6] === null ? null : JSON.parse(String(row[6])) as TabularFormat,
-    status: row[7] as IndexedDataFile['status'], error: row[8] === null ? null : String(row[8]),
+    path: row.path, relationName: row.relation_name,
+    columns: Array.isArray(columns) ? columns.filter(isTabularColumn) : [], revision: row.revision,
+    mtime: row.mtime, sourceBytes: row.source_bytes,
+    format: isTabularFormat(format) ? format : null,
+    status: isOneOf(DATA_FILE_STATUSES, row.status) ? row.status : 'unavailable', error: row.error,
   };
 }
 
@@ -92,11 +100,11 @@ export class DataFileDatabaseOperations {
   }
 
   public listSources(): IndexedDataFile[] {
-    return readRows(this.db, `SELECT ${sourceColumns} FROM main._vq_data_files ORDER BY path`).map(indexedSource);
+    return readSchemaRows(this.db.exec(`SELECT ${sourceColumns} FROM main._vq_data_files ORDER BY path`)[0], sourceSchema).map(indexedSource);
   }
 
   public getSource(path: string): IndexedDataFile | undefined {
-    const row = readRows(this.db, `SELECT ${sourceColumns} FROM main._vq_data_files WHERE path = ?`, [path])[0];
+    const row = readSchemaRows(this.db.exec(`SELECT ${sourceColumns} FROM main._vq_data_files WHERE path = ?`, [path])[0], sourceSchema)[0];
 
     return row && indexedSource(row);
   }
@@ -128,7 +136,8 @@ export class DataFileDatabaseOperations {
       throw new DataFileError(path, 'source-changed', 'The snapshot has not been validated against the current file.');
     }
 
-    return readRows(this.db, `SELECT ${columnNames(source.columns).map(quoteIdentifier).join(', ')} FROM main.${quoteIdentifier(source.relationName)} ORDER BY "_vq_row_id"`) as TabularValue[][];
+    return readRows(this.db, `SELECT ${columnNames(source.columns).map(quoteIdentifier).join(', ')} FROM main.${quoteIdentifier(source.relationName)} ORDER BY "_vq_row_id"`)
+      .map(row => row.map(value => value instanceof Uint8Array ? null : value));
   }
 
   public stageWrites(path: string, sql: string, preview: (statement: string) => PreviewResult): { preview: PreviewResult; rows: TabularValue[][] } {
@@ -158,7 +167,7 @@ export class DataFileDatabaseOperations {
     for (const statement of statements) {
       const target = extractDmlTargetTable(statement);
 
-      if (!target || sqliteIdentifierKey(target) !== sqliteIdentifierKey(path) || !detectDmlOperation(stripLeadingCte(statement))) {
+      if (!target || sqliteIdentifierKey(target) !== sqliteIdentifierKey(path) || !detectDmlOperation(statement)) {
         throw new DataFileError(path, 'ownership', 'A write batch must target exactly one data file.');
       }
     }
@@ -199,19 +208,19 @@ export class DataFileDatabaseOperations {
           try {
             if (result.op === 'delete') {
               for (const row of result.before) {
-                remove.run([row._vq_row_id as number]);
+                if (typeof row._vq_row_id === 'number') remove.run([row._vq_row_id]);
               }
             }
             else {
               for (const row of result.after) {
                 const id = row._vq_row_id;
 
-                if (!Number.isSafeInteger(id) || Number(id) <= 0) throw new DataFileError(path, 'format', 'Row identities must be generated by SQLite.');
+                if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) throw new DataFileError(path, 'format', 'Row identities must be generated by SQLite.');
 
                 const values = source.columns.map(column => assertStagedValue(path, column, row[column.name], source.format));
 
-                if (result.op === 'insert') insert.run([id as number, ...values]);
-                else update.run([...values, id as number]);
+                if (result.op === 'insert') insert.run([id, ...values]);
+                else update.run([...values, id]);
               }
             }
           }

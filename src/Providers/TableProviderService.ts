@@ -86,14 +86,12 @@ export class TableProviderService {
   private registerBlockLanguage?: (language: string) => void;
   private refreshingStaleDefinitions = false;
   private refreshDeferred = false;
-  private onAllQueriesRefresh?: () => Promise<void>;
   private onRefreshWaveComplete?: (tables: string[], loadMode: ProviderLoadMode) => Promise<void>;
   private onProviderTablesChanged?: (event: ProviderTablesChangedEvent) => void;
 
   public constructor(
-    private database: ProviderDatabase, private thirdPartyEnabled = true, public readonly snapshots?: ProviderSnapshotCoordinator,
-    private readonly sourceExists: (path: string) => boolean = () => false, private remoteDataEnabled = false,
-    private readonly noteContext?: (path: string) => ContextProvider
+    private database: ProviderDatabase, private thirdPartyEnabled: boolean, public readonly snapshots: ProviderSnapshotCoordinator,
+    private readonly sourceExists: (path: string) => boolean, private remoteDataEnabled: boolean, private readonly noteContext: (path: string) => ContextProvider
   ) {}
 
   private get enabled(): boolean { return this.thirdPartyEnabled || this.remoteDataEnabled; }
@@ -129,23 +127,19 @@ export class TableProviderService {
       }
     }
 
-    return [...new Set([...names, ...(this.snapshots?.names() ?? [])])];
+    return [...new Set([...names, ...this.snapshots.names()])];
   }
 
   public hasRegisteredTable(name: string): boolean {
     this.registeredTableKeys ??= new Set(Array.from(this.providers.values()).flatMap(provider => provider.tables.map(table => sqliteIdentifierKey(table.name))));
 
-    return this.registeredTableKeys.has(sqliteIdentifierKey(name)) || Boolean(this.snapshots?.owns(name));
+    return this.registeredTableKeys.has(sqliteIdentifierKey(name)) || this.snapshots.owns(name);
   }
 
   public setRefreshDeferred(deferred: boolean): void {
     if (this.refreshDeferred === deferred) return;
     this.refreshDeferred = deferred;
     logger.debug(`Provider refresh ${deferred ? 'deferred during vault indexing' : 'enabled after vault indexing'}`);
-  }
-
-  public setOnAllQueriesRefresh(callback: () => Promise<void>): void {
-    this.onAllQueriesRefresh = callback;
   }
 
   public setOnRefreshWaveComplete(callback: (tables: string[], loadMode: ProviderLoadMode) => Promise<void>): void {
@@ -170,7 +164,7 @@ export class TableProviderService {
     logger.info(`Provider settings: thirdParty=${thirdPartyEnabled}, remoteData=${remoteDataEnabled}`);
     this.thirdPartyEnabled = thirdPartyEnabled;
     this.remoteDataEnabled = remoteDataEnabled;
-    this.snapshots?.setEnabled(this.enabled);
+    this.snapshots.setEnabled(this.enabled);
 
     if (!this.enabled) {
       this.clearProviderDefinitionBlocks();
@@ -195,7 +189,7 @@ export class TableProviderService {
     return this.enabled;
   }
 
-  public async discoverMissingDefinitionBlocks<T extends { path: string }>(files: readonly T[], read: (file: T) => Promise<string>, mayContainDefinitions: (file: T) => boolean = () => true): Promise<void> {
+  public async discoverMissingDefinitionBlocks<T extends { path: string }>(files: readonly T[], read: (file: T) => Promise<string>, mayContainDefinitions: (file: T) => boolean): Promise<void> {
     if (!this.enabled) return;
     const paths = new Set(files.map(file => file.path));
 
@@ -216,7 +210,7 @@ export class TableProviderService {
     }
   }
 
-  public async registerProvider(provider: VaultQueryTableProvider, { builtIn = false, aliases = [] }: { builtIn?: boolean; aliases?: readonly string[] } = {}): Promise<TableProviderRegistration> {
+  public async registerProvider(provider: VaultQueryTableProvider, { builtIn = false }: { builtIn?: boolean } = {}): Promise<TableProviderRegistration> {
     if (!(builtIn ? this.remoteDataEnabled : this.thirdPartyEnabled)) {
       logger.warn(`registerTableProvider rejected because feature is disabled: provider=${provider.id}`);
       const feature = builtIn ? 'Remote CSV and JSON' : 'Provider tables';
@@ -227,16 +221,13 @@ export class TableProviderService {
     this.validateProvider(provider);
 
     for (const table of provider.tables) {
-      if (this.snapshots?.owns(table.name)) throw new Error(`Table name is reserved by a definition snapshot: ${table.name}.`);
+      if (this.snapshots.owns(table.name)) throw new Error(`Table name is reserved by a definition snapshot: ${table.name}.`);
     }
 
-    const languages = [provider.definitionBlock.language, ...aliases];
+    const language = provider.definitionBlock.language;
+    const owner = this.providersByLanguage.get(language);
 
-    for (const language of languages) {
-      const owner = this.providersByLanguage.get(language);
-
-      if (owner && owner.id !== provider.id) throw new Error(`Provider definition block language is already registered: ${language}`);
-    }
+    if (owner && owner.id !== provider.id) throw new Error(`Provider definition block language is already registered: ${language}`);
 
     const existing = this.providers.get(provider.id);
 
@@ -254,19 +245,17 @@ export class TableProviderService {
     if (builtIn) this.builtInProviders.add(provider.id);
     this.registeredTableKeys = undefined;
 
-    for (const language of languages) {
-      this.providersByLanguage.set(language, provider);
-      this.registerBlockLanguage?.(language);
-    }
+    this.providersByLanguage.set(language, provider);
+    this.registerBlockLanguage?.(language);
 
-    logger.info(`Provider registered: provider=${provider.id}, languages=${languages.join(',')}, tables=${provider.tables.map(table => table.name).join(',')}`);
+    logger.info(`Provider registered: provider=${provider.id}, language=${language}, tables=${provider.tables.map(table => table.name).join(',')}`);
 
-    await this.reprocessIndexedBlocksForLanguages(languages);
+    await this.reprocessIndexedBlocksForLanguages([language]);
 
     return {
       providerId: provider.id,
       tables: [...new Set([...provider.tables.map(table => table.name), ...(provider.definitionTables
-        ? this.snapshots?.status().filter(status => status.providerId === provider.id).map(status => status.tableName) ?? [] : [])])].map(name => ({ name })),
+        ? this.snapshots.status().filter(status => status.providerId === provider.id).map(status => status.tableName) : [])])].map(name => ({ name })),
     };
   }
 
@@ -296,7 +285,7 @@ export class TableProviderService {
   public getStatus(providerId?: string): TableProviderStatus[] {
     if (!this.enabled) return [];
 
-    return [...this.tableStatus.values(), ...(this.snapshots?.status() ?? [])]
+    return [...this.tableStatus.values(), ...this.snapshots.status()]
       .filter(status => this.isProviderEnabled(status.providerId) && (!providerId || status.providerId === providerId))
       .map(status => ({ ...status }));
   }
@@ -314,7 +303,7 @@ export class TableProviderService {
   public getDeclaredTables(): ProviderTableDefinition[] {
     if (!this.enabled) return [];
 
-    return [...this.activeProviders().flatMap((provider) => provider.tables), ...(this.snapshots?.declaredTables() ?? [])];
+    return [...this.activeProviders().flatMap((provider) => provider.tables), ...this.snapshots.declaredTables()];
   }
 
   public getSchemaTables(): SchemaTable[] {
@@ -347,11 +336,11 @@ export class TableProviderService {
       }
     }
 
-    const snapshots = this.snapshots?.names().flatMap(name => {
-      const record = this.snapshots?.ready(name);
+    const snapshots = this.snapshots.names().flatMap(name => {
+      const record = this.snapshots.ready(name);
 
       return record ? [record] : [];
-    }) ?? [];
+    });
 
     return [...tables, ...snapshotSchemaTables(snapshots)];
   }
@@ -376,7 +365,7 @@ export class TableProviderService {
     const hadDefinitions = previousBlocks.some(block => this.providersByLanguage.has(block.language))
       || this.hasRuntimeDefinitionsForPath(path);
 
-    const needsReconciliation = this.snapshots?.needsPathReconciliation(path);
+    const needsReconciliation = this.snapshots.needsPathReconciliation(path);
     const blocks = this.extractFencedCodeBlocks(path, content);
 
     if (hadDefinitions) this.removeRuntimeDefinitionsForPath(path);
@@ -402,7 +391,7 @@ export class TableProviderService {
       this.pruneRefreshBackoff();
     }
 
-    if (hadDefinitions || providerBlocks.length || needsReconciliation) await this.snapshots?.reconcile(path);
+    if (hadDefinitions || providerBlocks.length || needsReconciliation) await this.snapshots.reconcile(path);
     await this.refreshIndexedDefinitions(runtimes, false);
 
     await this.rerenderProviderBlocksForPath(path);
@@ -413,7 +402,7 @@ export class TableProviderService {
     this.removeRuntimeDefinitionsForPath(path);
     this.recomputeDuplicateDefinitions();
     this.pruneRefreshBackoff();
-    void this.snapshots?.reconcile(path, this.sourceExists(path)).catch(error => logger.error('Provider snapshot removal failed', error));
+    void this.snapshots.reconcile(path, this.sourceExists(path)).catch(error => logger.error('Provider snapshot removal failed', error));
     this.removeRenderedProviderBlocksForPath(path);
   }
 
@@ -532,8 +521,6 @@ export class TableProviderService {
     }
 
     if (provider.definitionTables) {
-      if (!this.snapshots) throw new Error('Definition snapshots are unavailable in this database.');
-
       try {
         const changedTables = await this.snapshots.refresh(provider, runtime);
 
@@ -696,16 +683,10 @@ export class TableProviderService {
   }
 
   private async finishRefreshWave(tables: string[], loadMode: ProviderLoadMode = 'eager'): Promise<void> {
-    tables = tables.filter(table => !this.snapshots?.owns(table));
+    tables = tables.filter(table => !this.snapshots.owns(table));
     if (tables.length === 0) return;
 
-    if (this.onRefreshWaveComplete) {
-      await this.onRefreshWaveComplete(tables, loadMode);
-
-      return;
-    }
-
-    await this.onAllQueriesRefresh?.();
+    await this.onRefreshWaveComplete?.(tables, loadMode);
   }
 
   private async createProviderTables(provider: VaultQueryTableProvider): Promise<void> {
@@ -928,7 +909,7 @@ export class TableProviderService {
     this.recomputeDuplicateDefinitions();
 
     for (const path of new Set(runtimes.map(runtime => runtime.sourcePath))) {
-      await this.snapshots?.reconcile(path);
+      await this.snapshots.reconcile(path);
     }
 
     await this.refreshIndexedDefinitions(runtimes);
@@ -941,7 +922,7 @@ export class TableProviderService {
 
     if (!block.noteParameters || !hasPlaceholders(source)) return { definition: await block.parse(source, context), context };
 
-    const resolve = noteTextResolver(this.noteContext?.(context.path));
+    const resolve = noteTextResolver(this.noteContext(context.path));
     const inputs: string[] = [];
 
     const definition = await block.parse(source, {
@@ -1072,7 +1053,7 @@ export class TableProviderService {
   }
 
   private shouldRefreshRuntimeDefinition(provider: VaultQueryTableProvider, runtime: RuntimeRefreshDefinition, now: number): boolean {
-    if (provider.definitionTables) return this.snapshots?.stale(runtime, now) ?? false;
+    if (provider.definitionTables) return this.snapshots.stale(runtime, now);
     const recent = this.recentRefreshes.get(this.definitionDuplicateKey(runtime.providerId, runtime.definition.id));
 
     if (recent && recent.blockHash === runtime.blockHash && now - recent.refreshedAt < RECENT_REFRESH_SKIP_MS) {
@@ -1178,7 +1159,10 @@ export class TableProviderService {
       return;
     }
 
-    if (runtime.error && (runtime.parseError || !this.providers.get(runtime.providerId)?.definitionTables || !runtime.definition.requestedTables?.some(table => this.snapshots?.ready(table)))) {
+    const statuses = this.getStatus(runtime.providerId)
+      .filter(status => status.definitionId === runtime.definition.id);
+
+    if (runtime.error && !statuses.some(status => status.lastError)) {
       this.renderProviderError(container, 'Definition error', runtime.error, async () => {
         await this.refreshRuntimeDefinition(container, runtime);
       });
@@ -1207,9 +1191,6 @@ export class TableProviderService {
       nameItem.createSpan({ cls: 'vaultquery-provider-definition-meta-label', text: 'Name' });
       nameItem.createSpan({ cls: 'vaultquery-provider-definition-meta-value', text: runtime.definition.displayName });
     }
-
-    const statuses = this.getStatus(runtime.providerId)
-      .filter(status => status.definitionId === runtime.definition.id);
 
     const provider = this.providers.get(runtime.providerId);
     const lazy = provider && this.isLazy(provider, runtime.definition);
@@ -1366,9 +1347,9 @@ export class TableProviderService {
   }
 
   private updateSnapshotDefinitions(): void {
-    this.snapshots?.setRegisteredProviders(this.activeProviders().filter(provider => provider.definitionTables).map(provider => provider.id));
+    this.snapshots.setRegisteredProviders(this.activeProviders().filter(provider => provider.definitionTables).map(provider => provider.id));
 
-    this.snapshots?.setDefinitions(Array.from(this.definitions.values()).filter(runtime =>
+    this.snapshots.setDefinitions(Array.from(this.definitions.values()).filter(runtime =>
       this.isProviderEnabled(runtime.providerId) && this.providers.get(runtime.providerId)?.definitionTables && !runtime.parseError));
   }
 
@@ -1386,7 +1367,7 @@ export class TableProviderService {
 
       if (!matches.length) continue;
       if (this.isDuplicateRuntimeDefinition(runtime)) throw new Error(`Duplicate refresh definition id: ${runtime.definition.id}`);
-      if (provider.definitionTables && matches.every(table => this.snapshots?.ready(table))) continue;
+      if (provider.definitionTables && matches.every(table => this.snapshots.ready(table))) continue;
 
       const pending = this.pendingLazyLoads.get(key);
 
@@ -1409,7 +1390,7 @@ export class TableProviderService {
   public refreshStaleSnapshots(names: readonly string[], trigger: 'read' | 'index'): void {
     if (this.refreshDeferred || !this.enabled) return;
 
-    for (const runtime of this.snapshots?.staleReaders(names) ?? []) {
+    for (const runtime of this.snapshots.staleReaders(names)) {
       const provider = this.providers.get(runtime.providerId);
 
       if (!provider || (trigger === 'index' && this.isLazy(provider, runtime.definition))) continue;
@@ -1503,8 +1484,8 @@ export class TableProviderService {
     if (!provider.tables.length && !provider.definitionTables) throw new Error(`Provider ${provider.id} must declare at least one table.`);
     const snapshotFormat = provider.definitionTables?.format;
 
-    if (provider.definitionTables && ((snapshotFormat !== 'csv' && snapshotFormat !== 'json') || provider.definitionTables.readOnly !== true || provider.tables.length > 0)) {
-      throw new Error('Definition snapshot providers require read-only CSV or JSON snapshots and an empty static tables list.');
+    if (provider.definitionTables && ((snapshotFormat !== 'csv' && snapshotFormat !== 'json') || provider.tables.length > 0)) {
+      throw new Error('Definition snapshot providers require CSV or JSON snapshots and an empty static tables list.');
     }
 
     if (!provider.definitionBlock.language.trim()) throw new Error(`Provider ${provider.id} must declare a definition block language.`);

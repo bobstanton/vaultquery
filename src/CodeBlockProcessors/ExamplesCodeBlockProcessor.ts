@@ -4,8 +4,6 @@ import * as examplesViews from '../generated-help/examples-views.generated';
 import { createHelpRenderContext } from './HelpRendering';
 import type { RenderContext } from '../generated-help/index.generated';
 
-type ExamplePage = 'functions' | 'views';
-
 export class ExamplesCodeBlockProcessor {
   private component: Component;
 
@@ -18,7 +16,7 @@ export class ExamplesCodeBlockProcessor {
     el.empty();
     const container = el.createDiv({ cls: 'vaultquery-examples' });
 
-    const page = source.trim().toLowerCase() as ExamplePage;
+    const page = source.trim().toLowerCase();
 
     switch (page) {
       case 'functions':

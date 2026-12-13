@@ -2,8 +2,7 @@ import { App, Modal } from 'obsidian';
 
 export class ConfirmationModal extends Modal {
   private message: string;
-  private resolvePromise: ((value: boolean) => void) | null = null;
-  private resolved = false;
+  private resolvePromise!: (value: boolean) => void;
 
   public constructor(app: App, message: string) {
     super(app);
@@ -26,7 +25,7 @@ export class ConfirmationModal extends Modal {
     });
 
     confirmButton.addEventListener('click', () => {
-      this.resolve(true);
+      this.resolvePromise(true);
       this.close();
     });
 
@@ -35,18 +34,11 @@ export class ConfirmationModal extends Modal {
     });
 
     cancelButton.addEventListener('click', () => {
-      this.resolve(false);
+      this.resolvePromise(false);
       this.close();
     });
 
     confirmButton.focus();
-  }
-
-  private resolve(value: boolean) {
-    if (!this.resolved && this.resolvePromise) {
-      this.resolved = true;
-      this.resolvePromise(value);
-    }
   }
 
   public onClose(): void {
@@ -54,7 +46,7 @@ export class ConfirmationModal extends Modal {
 
     contentEl.empty();
 
-    this.resolve(false);
+    this.resolvePromise(false);
   }
 
   public async waitForConfirmation(): Promise<boolean> {

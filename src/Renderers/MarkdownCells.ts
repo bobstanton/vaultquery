@@ -1,4 +1,4 @@
-import { parseBooleanOption } from '../utils/ConfigParsingUtils';
+import { parseColumnList } from '../utils/ConfigParsingUtils';
 
 const MARKDOWN_RULES: ReadonlyMap<string, RegExp> = new Map([
   ['wikilink', /\[\[/],
@@ -22,34 +22,12 @@ export interface MarkdownColumnSelection {
   columns: ReadonlySet<string>;
 }
 
-export const NO_MARKDOWN_COLUMNS: MarkdownColumnSelection = { all: false, columns: new Set<string>() };
-
 const ALL_MARKDOWN_COLUMNS: MarkdownColumnSelection = { all: true, columns: new Set<string>() };
 
-export function parseMarkdownColumns(options?: Record<string, unknown>): MarkdownColumnSelection {
-  const value = typeof options?.markdown === 'string' ? options.markdown.trim().toLowerCase() : '';
+export function parseMarkdownColumns(options: Record<string, unknown> | undefined, columns: readonly string[]): MarkdownColumnSelection {
+  if (typeof options?.markdown === 'string' && options.markdown.trim().toLowerCase() === 'all') return ALL_MARKDOWN_COLUMNS;
 
-  if (!value) {
-    return NO_MARKDOWN_COLUMNS;
-  }
-
-  if (value === 'all') {
-    return ALL_MARKDOWN_COLUMNS;
-  }
-
-  if (value === 'none') {
-    return NO_MARKDOWN_COLUMNS;
-  }
-
-  const flag = parseBooleanOption(value);
-
-  if (flag !== undefined) {
-    return flag ? ALL_MARKDOWN_COLUMNS : NO_MARKDOWN_COLUMNS;
-  }
-
-  const columns = value.split(',').map(column => column.trim()).filter(Boolean);
-
-  return columns.length > 0 ? { all: false, columns: new Set(columns) } : NO_MARKDOWN_COLUMNS;
+  return { all: false, columns: new Set(parseColumnList(options?.markdown, columns)) };
 }
 
 export function markdownColumnsSignature(selection: MarkdownColumnSelection): string {
@@ -57,7 +35,7 @@ export function markdownColumnsSignature(selection: MarkdownColumnSelection): st
 }
 
 export function shouldRenderMarkdownColumn(selection: MarkdownColumnSelection, column: string): boolean {
-  return selection.all || selection.columns.has(column.toLowerCase());
+  return selection.all || selection.columns.has(column);
 }
 
 export function markdownCellSource(value: unknown): string | undefined {

@@ -1,4 +1,5 @@
-import type { Database } from 'sql.js';
+import type { Database, QueryExecResult } from 'sql.js';
+import { readRows } from './QueryValues';
 
 // Logic shared between the main-thread VaultDatabase and the database worker.
 // Must stay free of Obsidian imports (directly or transitively): the worker
@@ -23,43 +24,31 @@ export interface UserTriggerRow {
   enabled: number;
 }
 
-export function mapUserViewRow(row: unknown[]): UserViewRow {
-  return {
-    view_name: row[0] as string,
-    path: row[1] as string,
-    sql: row[2] as string
-  };
+export const USER_VIEW_COLUMNS = { view_name: 'text', path: 'text', sql: 'text' } as const;
+export const USER_FUNCTION_COLUMNS = { function_name: 'text', path: 'text', source: 'text' } as const;
+export const USER_TRIGGER_COLUMNS = { trigger_name: 'text', path: 'text', trigger_sql: 'text', enabled: 'number' } as const;
+
+export function readUserViews(result: QueryExecResult | undefined): UserViewRow[] {
+  return readRows(result, USER_VIEW_COLUMNS);
 }
 
-export function mapUserFunctionRow(row: unknown[]): UserFunctionRow {
-  return {
-    function_name: row[0] as string,
-    path: row[1] as string,
-    source: row[2] as string
-  };
+export function readUserFunctions(result: QueryExecResult | undefined): UserFunctionRow[] {
+  return readRows(result, USER_FUNCTION_COLUMNS);
 }
 
-export function mapUserTriggerRow(row: unknown[]): UserTriggerRow {
-  return {
-    trigger_name: row[0] as string,
-    path: row[1] as string,
-    trigger_sql: row[2] as string,
-    enabled: row[3] as number
-  };
+export function readUserTriggers(result: QueryExecResult | undefined): UserTriggerRow[] {
+  return readRows(result, USER_TRIGGER_COLUMNS);
 }
 
 export class DatabaseLock {
   private tail: Promise<void> = Promise.resolve();
 
   public async acquire(): Promise<() => void> {
-    let releaseLock: () => void;
-    const lockPromise = new Promise<void>(resolve => { releaseLock = resolve; });
-    const previousLock = this.tail;
+    const previous = this.tail;
 
-    this.tail = lockPromise;
-    await previousLock;
-
-    return releaseLock!;
+    return new Promise<() => void>(resolve => {
+      this.tail = new Promise<void>(release => { void previous.then(() => resolve(release)); });
+    });
   }
 }
 

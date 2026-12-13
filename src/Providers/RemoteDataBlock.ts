@@ -1,9 +1,11 @@
-export type RemoteBlockLine = { kind: 'blank' | 'comment' | 'body' | 'header' | 'invalid' } | { kind: 'entry'; key: string; value: string };
+export type RemoteBlockLine = { kind: 'blank' | 'comment' | 'body' | 'header' | 'paging' | 'invalid' } | { kind: 'entry'; key: string; value: string };
 
 export const REMOTE_BODY_BLOCK = '|';
 
+const SECTIONS = new Map<string, 'header' | 'paging'>([['headers', 'header'], ['paging', 'paging']]);
+
 export function remoteBlockScanner(): (line: string) => RemoteBlockLine {
-  let headersIndent: number | undefined;
+  let section: { kind: 'header' | 'paging'; indent: number } | undefined;
   let bodyIndent: number | undefined;
 
   return line => {
@@ -14,13 +16,15 @@ export function remoteBlockScanner(): (line: string) => RemoteBlockLine {
     bodyIndent = undefined;
     if (!text) return { kind: 'blank' };
     if (text.startsWith('#')) return { kind: 'comment' };
-    if (headersIndent !== undefined && indent > headersIndent) return { kind: 'header' };
-    headersIndent = undefined;
+    if (section && indent > section.indent) return { kind: section.kind };
+    section = undefined;
     const [, key, value] = /^([A-Za-z]+)\s*:\s*(.*?)\s*$/.exec(text) ?? [];
 
     if (key === undefined) return { kind: 'invalid' };
     if (key === 'body' && value === REMOTE_BODY_BLOCK) bodyIndent = indent;
-    if (key === 'headers') headersIndent = indent;
+    const kind = SECTIONS.get(key);
+
+    if (kind) section = { kind, indent };
 
     return { kind: 'entry', key, value };
   };

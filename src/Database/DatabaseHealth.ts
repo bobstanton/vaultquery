@@ -2,18 +2,10 @@ import type { Database } from 'sql.js';
 import type { DatabaseHealth } from '../VaultQueryAPI';
 import { getErrorMessage } from '../utils/ErrorMessages';
 
-export function checkSqlJsDatabaseHealth(db: Database | null, baseDiagnostics: Record<string, unknown>): DatabaseHealth {
-  const diagnostics: Record<string, unknown> = { ...baseDiagnostics, hasDb: !!db };
+export function checkSqlJsDatabaseHealth(db: Database, baseDiagnostics: Record<string, unknown>): DatabaseHealth {
+  const diagnostics: Record<string, unknown> = { ...baseDiagnostics };
 
   try {
-    if (!db) {
-      return {
-        healthy: false,
-        error: 'Database not initialized',
-        diagnostics,
-      };
-    }
-
     const tableResult = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='notes'");
     const notesTableExists = tableResult.length > 0 && tableResult[0].values.length > 0;
 

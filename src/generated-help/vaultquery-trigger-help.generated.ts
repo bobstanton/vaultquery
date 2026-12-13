@@ -715,7 +715,9 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   heading3.appendText(")");
   const para13 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para13.createEl('code', { cls: 'vaultquery-help-code', text: "vq_set_property" });
-  para13.appendText(" preserves an existing property's type. New properties are text.");
+  para13.appendText(" preserves an existing property's type. A new property is typed like a ");
+  para13.createEl('code', { cls: 'vaultquery-help-code', text: "notes_with_properties" });
+  para13.appendText(" write.");
   container.createEl('h3', { cls: 'vaultquery-help-heading vaultquery-help-h3', text: "General functions" });
   const tableWrapper = container.createDiv({ cls: 'vaultquery-help-table-wrapper' });
   const table = tableWrapper.createEl('table', { cls: 'vaultquery-help-table' });

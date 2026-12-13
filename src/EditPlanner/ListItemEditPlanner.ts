@@ -7,7 +7,7 @@ type QueryListItemsByListIndex = (path: string, listIndex: number) => Promise<Ar
 export class ListItemEditPlanner {
   public constructor(private readonly contentLocationService: ContentLocationService) {}
 
-  public async planListItemEdits(ctx: EntityPlannerContext, listItems: ListItemRow[], listItemsToDelete: ListItemRow[], queryListItemsByListIndex?: QueryListItemsByListIndex): Promise<EntityPlanResult> {
+  public async planListItemEdits(ctx: EntityPlannerContext, listItems: ListItemRow[], listItemsToDelete: ListItemRow[], queryListItemsByListIndex: QueryListItemsByListIndex): Promise<EntityPlanResult> {
     const newListItems = listItems.filter(item => item.line_number === INSERT_NEW_LINE);
     const existingListItems = listItems.filter(item => item.line_number !== INSERT_NEW_LINE);
 
@@ -29,11 +29,10 @@ export class ListItemEditPlanner {
       for (const item of newListItems) {
         const listIndex = item.list_index ?? 0;
 
-        if (!byListIndex.has(listIndex)) {
-          byListIndex.set(listIndex, []);
-        }
+        const group = byListIndex.get(listIndex) ?? [];
 
-        byListIndex.get(listIndex)!.push(item);
+        group.push(item);
+        byListIndex.set(listIndex, group);
       }
 
       for (const [listIndex, items] of byListIndex) {

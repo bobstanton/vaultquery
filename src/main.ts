@@ -1,5 +1,6 @@
 import { MarkdownPostProcessorContext, MarkdownView, Plugin, debounce, loadPrism, Notice } from 'obsidian';
-import { normalizeConsoleLogLevel } from 'obsidian-debug-logger';
+import { elapsedMs, moduleEvaluationStartedAt } from './utils/LoadTiming';
+import { checkForRelease } from 'obsidian-update-notice';
 import { subscribeAutocompleteSchemaChanges } from './utils/AutocompleteSchemaUtils';
 import { VaultQueryAPI } from './VaultQueryAPI';
 import type { EventRef } from './VaultQueryAPI';
@@ -35,6 +36,7 @@ import type { SqlCompletionProvider } from './Editor/SqlCompletionTypes';
 import { registerVaultQueryCliHandlers } from './Services/CliQueryService';
 import { IndexingReadiness } from './Services/IndexingReadiness';
 import { logger as rootLogger } from './utils/logger';
+import { isRecord } from './utils/TypeGuards';
 import * as chartHelp from './generated-help/vaultquery-chart-help.generated';
 import * as calendarHelp from './generated-help/vaultquery-calendar-help.generated';
 
@@ -42,18 +44,18 @@ import './styles.css';
 import './slickgrid-obsidian-theme.css';
 
 import { VAULTQUERY_API_READY_EVENT, getDeclaredProviderBlockLanguages } from './helpers';
+import { ParameterService } from './Parameters/ParameterService';
+import { builtinParameterControls, renderParameterControls } from './Parameters/ParameterControls';
+import { ParametersCodeBlockProcessor } from './CodeBlockProcessors/ParametersCodeBlockProcessor';
 export { declareVaultQueryProviderBlockLanguages, getVaultQueryAPI, waitForVaultQueryAPI, registerVaultQueryTableProviders, VAULTQUERY_API_READY_EVENT } from './helpers';
-export type { ManagedVaultQueryTableProviderRegistration, RegisterVaultQueryTableProvidersOptions, VaultQueryAppLike, VaultQueryProviderRegistrationLogger, VaultQueryProviderRegistrationState, WaitForAPIOptions } from './helpers';
+export type { ManagedVaultQueryTableProviderRegistration, RegisterVaultQueryTableProvidersOptions, VaultQueryAppLike, VaultQueryProviderRegistrationLogger, WaitForAPIOptions } from './helpers';
 
 declare const activeDocument: Document;
 
-type PrismGrammar = Record<string, unknown>;
-interface PrismApi {
-  languages: Record<string, PrismGrammar | undefined>;
-}
+async function loadPrismLanguages(): Promise<Record<string, unknown> | null> {
+  const prism: unknown = await loadPrism();
 
-async function loadPrismApi(): Promise<PrismApi> {
-  return await loadPrism() as PrismApi;
+  return isRecord(prism) && isRecord(prism.languages) ? prism.languages : null;
 }
 
 const logger = {
@@ -79,11 +81,17 @@ export default class VaultQueryPlugin extends Plugin {
   private static readonly SETTINGS_REINDEX_DEBOUNCE_MS = 1000;
 
   public api: VaultQueryAPI | null = null;
+  public readonly parameters = new ParameterService((sql, sourcePath, bindings) => {
+    if (!this.api) throw new Error('VaultQuery is not ready.');
+
+    return this.api.query(sql, sourcePath, { bindings });
+  }, renderParameterControls, builtinParameterControls(this.app));
   public settings!: VaultQuerySettings;
   public indexingStateManager!: IndexingStateManager;
   private databaseRecoveryManager!: DatabaseRecoveryManager;
   private invalidateCompletionSchemaCache: (() => void) | null = null;
-  private completeSql: SqlCompletionProvider | null = null;
+  private completeSql!: SqlCompletionProvider;
+  private providerTablesEnabled = false;
   private settingsReindexPending = false;
   private settingsReindexDebouncer = debounce(() => {
     void this.runPendingSettingsReindex();
@@ -94,23 +102,22 @@ export default class VaultQueryPlugin extends Plugin {
   private pendingProviderDefinitionBlocks: Array<{ language: string; source: string; el: HTMLElement; ctx: MarkdownPostProcessorContext }> = [];
   private rerenderPreviewsAfterLanguageRegistration = debounce(() => this.rerenderMarkdownPreviews(), 100, true);
   private schemaEventRefs: EventRef[] = [];
+  private loadedAt = 0;
   private settingsStatusRef?: EventRef;
-  private settingTab?: VaultQuerySettingTab;
+  private settingTab!: VaultQuerySettingTab;
   private processorRegistrations: ProcessorRegistration[] = [];
   private unloadableProcessors: UnloadableProcessor[] = [];
 
   public async loadSettings() {
-    const savedData = (await this.loadData() as Partial<VaultQuerySettings> | null) ?? {};
+    const savedData: unknown = await this.loadData();
 
     this.settings = mergeSettings(savedData);
 
-    this.settings.debugConsoleLogLevel = normalizeConsoleLogLevel(this.settings.debugConsoleLogLevel);
     normalizeSettings(this.settings);
     rootLogger.configure(this.settings.debugConsoleLogLevel);
   }
 
   public async saveSettings(options: { requiresFullReindex?: boolean } = {}) {
-    this.settings.debugConsoleLogLevel = normalizeConsoleLogLevel(this.settings.debugConsoleLogLevel);
     normalizeSettings(this.settings);
     rootLogger.configure(this.settings.debugConsoleLogLevel);
 
@@ -122,6 +129,10 @@ export default class VaultQueryPlugin extends Plugin {
 
     try {
       await this.api?.updateProviderSettings();
+      const enabled = this.settings.enableThirdPartyProviderTables;
+
+      if (this.api && enabled && !this.providerTablesEnabled) this.app.workspace.trigger(VAULTQUERY_API_READY_EVENT);
+      this.providerTablesEnabled = enabled;
     }
     catch (error) {
       rootLogger.error('Provider settings could not be applied', error);
@@ -163,7 +174,7 @@ export default class VaultQueryPlugin extends Plugin {
       return;
     }
 
-    if (!this.api || this.api.getIndexingStatus().isIndexing || this.indexingStateManager?.hasPendingFileModifications()) {
+    if (!this.api || this.api.getIndexingStatus().isIndexing || this.indexingStateManager.hasPendingFileModifications()) {
       this.scheduleSettingsReindex();
 
       return;
@@ -201,6 +212,7 @@ export default class VaultQueryPlugin extends Plugin {
     const apiGuideProcessor = new ApiGuideCodeBlockProcessor(this.app, this);
     const triggerProcessor = new TriggerCodeBlockProcessor(this.app, this);
     const triggerHelpProcessor = new TriggerHelpCodeBlockProcessor(this.app, this);
+    const parametersProcessor = new ParametersCodeBlockProcessor(this);
 
     this.processorRegistrations = [
       { language: 'vaultquery', processor: queryProcessor },
@@ -221,6 +233,7 @@ export default class VaultQueryPlugin extends Plugin {
       { language: 'vaultquery-api-help', processor: apiGuideProcessor, unloadOnPluginUnload: true },
       { language: 'vaultquery-trigger', processor: triggerProcessor, unloadOnPluginUnload: true },
       { language: 'vaultquery-trigger-help', processor: triggerHelpProcessor, unloadOnPluginUnload: true },
+      { language: 'vaultquery-parameters', processor: parametersProcessor },
     ];
 
     this.unloadableProcessors = this.processorRegistrations
@@ -234,13 +247,13 @@ export default class VaultQueryPlugin extends Plugin {
   }
 
   private async registerProviderDefinitionPrismLanguage(language: string): Promise<void> {
-    const Prism = await loadPrismApi();
+    const languages = await loadPrismLanguages();
 
-    if (Prism.languages[language]) {
+    if (!languages || languages[language]) {
       return;
     }
 
-    Prism.languages[language] = {
+    languages[language] = {
       comment: /#.*/,
       property: /^[ \t]*[^:\n]+(?=\s*:)/m,
       punctuation: /:/,
@@ -253,8 +266,13 @@ export default class VaultQueryPlugin extends Plugin {
 
   public async onload(): Promise<void> {
     try {
-      await this.loadSettings();
+      const onloadStartedAt = performance.now();
 
+      await this.loadSettings();
+      const settingsLoadedAt = performance.now();
+
+      this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.parameters.store.rename(oldPath, file.path)));
+      this.registerEvent(this.app.vault.on('delete', file => this.parameters.store.delete(file.path)));
       this.registerEditorExtension(sqlHighlightPlugin);
       this.registerEditorExtension(vaultQueryEditorAttributesExtension);
       this.registerEditorExtension(disableAutoPairInVaultquery);
@@ -291,6 +309,7 @@ export default class VaultQueryPlugin extends Plugin {
       this.databaseRecoveryManager = new DatabaseRecoveryManager({
         app: this.app,
         settings: this.settings,
+        parameters: this.parameters,
         getApi: () => this.api,
         setApi: (api) => { this.api = api; },
         onApiRecreated: () => this.attachProviderIntegrationHooks(),
@@ -309,8 +328,17 @@ export default class VaultQueryPlugin extends Plugin {
         processReadingViewInlineButtons(this, element, context.sourcePath);
       });
 
+      this.loadedAt = performance.now();
+      logger.lifecycle.info('Plugin loaded', { moduleMs: elapsedMs(moduleEvaluationStartedAt, onloadStartedAt), settingsMs: elapsedMs(onloadStartedAt, settingsLoadedAt),
+        registerMs: elapsedMs(settingsLoadedAt, this.loadedAt), onloadMs: elapsedMs(onloadStartedAt, this.loadedAt) });
+
       this.app.workspace.onLayoutReady(() => {
         void this.initializePlugin();
+      });
+
+      void checkForRelease(this, {
+        settings: () => this.settings,
+        onError: error => logger.lifecycle.debug('Could not check for a VaultQuery release', error),
       });
     }
 
@@ -327,13 +355,13 @@ export default class VaultQueryPlugin extends Plugin {
    * Indexing after this point can use cached headings, links, tags, etc.,
    * which significantly improves performance.
    */
-  private waitForMetadataCache(): Promise<void> {
+  private waitForMetadataCache(): Promise<'cached' | 'timeout' | 'resolved'> {
     return new Promise((resolve) => {
       if (this.app.metadataCache.resolvedLinks) {
         const hasEntries = Object.keys(this.app.metadataCache.resolvedLinks).length > 0;
 
         if (hasEntries) {
-          resolve();
+          resolve('cached');
 
           return;
         }
@@ -341,19 +369,19 @@ export default class VaultQueryPlugin extends Plugin {
 
       const timeout = window.setTimeout(() => {
         this.app.metadataCache.offref(eventRef);
-        resolve();
+        resolve('timeout');
       }, 5000);
 
       const eventRef = this.app.metadataCache.on('resolved', () => {
         window.clearTimeout(timeout);
         this.app.metadataCache.offref(eventRef);
-        resolve();
+        resolve('resolved');
       });
     });
   }
 
   private scheduleStartupIndexing(): void {
-    // Use a cancellable macrotask so Obsidian can finish layout work before indexing starts.
+    // Use a cancelable macrotask so Obsidian can finish layout work before indexing starts.
     const timeout = window.setTimeout(() => {
       void (async () => {
         if (!this.api) return;
@@ -375,17 +403,27 @@ export default class VaultQueryPlugin extends Plugin {
 
   private async initializePlugin(): Promise<void> {
     try {
-      this.api = await VaultQueryAPI.create(this.app, this.settings);
+      const startedAt = performance.now();
+
+      this.api = await VaultQueryAPI.create(this.app, this.settings, { parameters: this.parameters });
+      const apiCreatedAt = performance.now();
+
       logger.lifecycle.info(`API created: enableThirdPartyProviderTables=${this.settings.enableThirdPartyProviderTables}`);
       this.attachProviderIntegrationHooks();
 
       this.indexingStateManager.setupFileWatchers();
 
       this.setupVisibilityHandler();
-      await this.databaseRecoveryManager.recordCurrentHealth();
+      await this.databaseRecoveryManager.recordCurrentHealth(this.api);
+      const initializedAt = performance.now();
+
+      logger.lifecycle.info('Plugin initialized', { layoutWaitMs: elapsedMs(this.loadedAt, startedAt), apiMs: elapsedMs(startedAt, apiCreatedAt),
+        healthMs: elapsedMs(apiCreatedAt, initializedAt), initializeMs: elapsedMs(startedAt, initializedAt), sinceModuleStartMs: elapsedMs(moduleEvaluationStartedAt, initializedAt) });
 
       if (this.settings.indexingInterval === 'startup' || this.settings.indexingInterval === 'realtime') {
-        await this.waitForMetadataCache();
+        const metadataReason = await this.waitForMetadataCache();
+
+        logger.lifecycle.info('Startup metadata wait finished', { metadataReason, metadataWaitMs: elapsedMs(initializedAt) });
         this.scheduleStartupIndexing();
       }
     }
@@ -487,9 +525,9 @@ export default class VaultQueryPlugin extends Plugin {
   }
 
   private setupSettingsStatusUpdates(): void {
-    if (!this.api || !this.settingTab) return;
+    if (!this.api) return;
     if (this.settingsStatusRef) this.api.off(this.settingsStatusRef);
-    this.settingsStatusRef = this.api.on('external-roots-changed', () => this.settingTab?.refreshExternalStatus());
+    this.settingsStatusRef = this.api.on('external-roots-changed', () => this.settingTab.refreshExternalStatus());
     this.settingTab.update();
   }
 
@@ -512,7 +550,7 @@ export default class VaultQueryPlugin extends Plugin {
       this.registerProviderDefinitionBlockLanguage(language);
     });
 
-    if (this.completeSql) this.api.setSqlCompletionProvider(this.completeSql);
+    this.api.setSqlCompletionProvider(this.completeSql);
 
     this.setupAutocompleteSchemaInvalidation();
     this.setupSettingsStatusUpdates();
@@ -526,6 +564,7 @@ export default class VaultQueryPlugin extends Plugin {
       void this.api.renderTableProviderDefinitionBlock(block.language, block.source, block.el, block.ctx);
     }
 
+    this.providerTablesEnabled = this.settings.enableThirdPartyProviderTables;
     this.app.workspace.trigger(VAULTQUERY_API_READY_EVENT);
   }
 
@@ -540,8 +579,10 @@ export default class VaultQueryPlugin extends Plugin {
       return;
     }
 
-    const indexedFiles = await this.api.getIndexedFiles();
-    const isFirstRun = indexedFiles.length === 0;
+    const startedAt = performance.now();
+    const isFirstRun = !await this.api.hasIndexedNotes();
+
+    logger.lifecycle.info('Checked for indexed notes', { isFirstRun, checkMs: elapsedMs(startedAt) });
 
     if (isFirstRun) {
       await this.api.forceReindexVault();

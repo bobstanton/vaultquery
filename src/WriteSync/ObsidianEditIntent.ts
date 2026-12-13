@@ -46,7 +46,7 @@ type SetPropertyIntent = {
   type: 'setProperty';
   path: string;
   key: string;
-  value: string | null;
+  value: string | string[];
   valueType: string | null;
 };
 
@@ -56,68 +56,57 @@ type DeletePropertyIntent = {
   key: string;
 };
 
-export type ObsidianEntityLocation = {
-  path: string;
-  blockId?: string | null;
-  startOffset?: number | null;
-  endOffset?: number | null;
-  lineNumber?: number | null;
-};
-
 type ReplaceTaskIntent = {
   type: 'replaceTask';
-  location: ObsidianEntityLocation;
+  path: string;
   task: TaskRow;
 };
 
 type DeleteTaskIntent = {
   type: 'deleteTask';
-  location: ObsidianEntityLocation;
+  path: string;
   task: TaskRow;
 };
 
 type InsertTaskIntent = {
   type: 'insertTask';
   path: string;
-  lineNumber?: number | null;
   task: TaskRow;
 };
 
 type ReplaceHeadingIntent = {
   type: 'replaceHeading';
-  location: ObsidianEntityLocation;
+  path: string;
   heading: HeadingRow;
 };
 
 type DeleteHeadingIntent = {
   type: 'deleteHeading';
-  location: ObsidianEntityLocation;
+  path: string;
   heading: HeadingRow;
 };
 
 type InsertHeadingIntent = {
   type: 'insertHeading';
   path: string;
-  lineNumber?: number | null;
   heading: HeadingRow;
 };
 
 type ReplaceListItemIntent = {
   type: 'replaceListItem';
-  location: ObsidianEntityLocation;
+  path: string;
   listItem: ListItemRow;
 };
 
 type DeleteListItemIntent = {
   type: 'deleteListItem';
-  location: ObsidianEntityLocation;
+  path: string;
   listItem: ListItemRow;
 };
 
 type InsertListItemIntent = {
   type: 'insertListItem';
   path: string;
-  lineNumber?: number | null;
   listItem: ListItemRow;
 };
 

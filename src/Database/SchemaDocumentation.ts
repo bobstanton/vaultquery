@@ -97,7 +97,7 @@ export const PROPERTIES_COLUMNS: SchemaColumnDoc[] = [
   { name: 'path', type: 'TEXT', description: 'File path (foreign key)' },
   { name: 'key', type: 'TEXT', description: 'Property name' },
   { name: 'value', type: 'TEXT', description: 'Property value as string' },
-  { name: 'value_type', type: 'TEXT', description: 'Type: string, number, boolean, array, object' },
+  { name: 'value_type', type: 'TEXT', description: 'Type: string, number, boolean, null, object' },
   { name: 'array_index', type: 'INTEGER', description: 'Array index (NULL for scalar values)' },
 ];
 
@@ -228,7 +228,7 @@ export const TABLE_CELLS_COLUMNS: SchemaColumnDoc[] = [
   { name: 'row_index', type: 'INTEGER', description: 'Row index (0-based)' },
   { name: 'column_name', type: 'TEXT', description: 'Column header' },
   { name: 'cell_value', type: 'TEXT', description: 'Cell content' },
-  { name: 'value_type', type: 'TEXT', description: 'Value type (default: text)' },
+  { name: 'value_type', type: 'TEXT', description: 'Always string' },
   { name: 'line_number', type: 'INTEGER', description: 'Line number' },
 ];
 

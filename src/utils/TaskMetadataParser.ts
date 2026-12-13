@@ -16,7 +16,7 @@ export const TASK_DATE_REGEXES = {
   startDate: new RegExp(`🛫\\s*(${DATE_PATTERN})`),
   dueDate: new RegExp(`📅\\s*(${DATE_PATTERN})`),
   doneDate: new RegExp(`✅\\s*(${DATE_PATTERN})`),
-  cancelledDate: new RegExp(`❌\\s*(${DATE_PATTERN})`),
+  canceledDate: new RegExp(`❌\\s*(${DATE_PATTERN})`),
 } as const;
 
 export const TASK_RECURRENCE_TERMINATORS = '📅⏳🛫➕✅❌🔺⏫🔼🔽⏬🆔⛔🏁#';
@@ -34,7 +34,7 @@ export interface TaskMetadata {
   startDate?: string;
   dueDate?: string;
   doneDate?: string;
-  cancelledDate?: string;
+  canceledDate?: string;
   recurrence?: string;
   onCompletion?: string;
   taskId?: string;
@@ -50,7 +50,7 @@ export function extractTaskMetadata(taskText: string): TaskMetadata {
   const startDate = taskText.match(TASK_DATE_REGEXES.startDate)?.[1];
   const dueDate = taskText.match(TASK_DATE_REGEXES.dueDate)?.[1];
   const doneDate = taskText.match(TASK_DATE_REGEXES.doneDate)?.[1];
-  const cancelledDate = taskText.match(TASK_DATE_REGEXES.cancelledDate)?.[1];
+  const canceledDate = taskText.match(TASK_DATE_REGEXES.canceledDate)?.[1];
 
   const recurrence = taskText.match(TASK_RECURRENCE_REGEX)?.[1]?.trim();
   const onCompletion = taskText.match(TASK_ON_COMPLETION_REGEX)?.[1];
@@ -67,7 +67,7 @@ export function extractTaskMetadata(taskText: string): TaskMetadata {
     startDate,
     dueDate,
     doneDate,
-    cancelledDate,
+    canceledDate,
     recurrence,
     onCompletion,
     taskId,

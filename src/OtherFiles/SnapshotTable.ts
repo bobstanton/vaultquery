@@ -16,10 +16,11 @@ export interface SnapshotPublication<Row> {
   removed: string[];
 }
 
-export interface SnapshotTableSpec<Row> {
+export interface SnapshotTableSpec<State, Row> {
   name: string;
   tableSql: string;
   stateColumns: readonly string[];
+  readState(record: Readonly<Record<string, unknown>>): State;
   width: number;
   values(row: Row): SqlParameter[];
   readOnlyMessage: string;
@@ -27,15 +28,13 @@ export interface SnapshotTableSpec<Row> {
 }
 
 export interface SnapshotMirror {
-  run(sql: string, params?: SqlParameter[]): Promise<number>;
-  withTx<T>(work: () => Promise<T>): Promise<T>;
-  runBatch?(statements: SqlStatement[]): Promise<void>;
+  runBatch(statements: SqlStatement[]): Promise<void>;
 }
 
 export class SnapshotTable<State, Row> {
   public readonly guards: readonly TableGuard[];
 
-  public constructor(private readonly spec: SnapshotTableSpec<Row>) {
+  public constructor(private readonly spec: SnapshotTableSpec<State, Row>) {
     this.guards = ['insert', 'update', 'delete'].map(action => ({
       name: `_vq_${spec.name}_${action}`,
       sql: `CREATE TRIGGER _vq_${spec.name}_${action} BEFORE ${action.toUpperCase()} ON ${spec.name} BEGIN SELECT RAISE(ABORT, '${spec.readOnlyMessage}'); END`,
@@ -82,7 +81,7 @@ export class SnapshotTable<State, Row> {
     const statement = db.prepare(`SELECT ${this.spec.stateColumns.join(', ')} FROM ${this.spec.name} ORDER BY path`);
 
     try {
-      return collectStatementRows(statement) as unknown as State[];
+      return collectStatementRows(statement).map(record => this.spec.readState(record));
     }
     finally {
       statement.free();
@@ -135,13 +134,7 @@ export class SnapshotTable<State, Row> {
 
     statements.push(...this.guards.map(guard => ({ sql: guard.sql, params: [] })));
 
-    if (mirror.runBatch) return mirror.runBatch(statements);
-
-    await mirror.withTx(async () => {
-      for (const { sql, params } of statements) {
-        await mirror.run(sql, params);
-      }
-    });
+    await mirror.runBatch(statements);
   }
 
   private dropGuards(db: Database): void {
@@ -158,7 +151,7 @@ export class SnapshotTable<State, Row> {
 }
 
 export class SnapshotTableOperations<State, Row> {
-  public constructor(protected readonly table: SnapshotTable<State, Row>, protected readonly db: Database, protected readonly invalidateStatements: () => void = () => {}) {}
+  public constructor(protected readonly table: SnapshotTable<State, Row>, protected readonly db: Database, protected readonly invalidateStatements: () => void) {}
 
   public list(): State[] { return this.table.list(this.db); }
 

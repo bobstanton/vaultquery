@@ -3,7 +3,8 @@ import { Chart, ChartConfiguration, ChartDataset, registerables, Colors } from '
 import type { BubbleDataPoint, ChartTypeRegistry, Point } from 'chart.js';
 import { BaseRenderer } from './BaseRenderer';
 import { getErrorMessage } from '../utils/ErrorMessages';
-import { formatUnknownValue } from '../utils/ResultFormatUtils';
+import { formatUnknownValue, toFiniteNumber } from '../utils/ResultFormatUtils';
+import { parseEnumOption } from '../utils/ConfigParsingUtils';
 import { CHART_TYPES, CHART_RENDERERS } from '../Constants/BlockConfigCatalog';
 import type { ChartTypeName, ChartRendererName } from '../Constants/BlockConfigCatalog';
 
@@ -21,7 +22,7 @@ function ensureChartRegistration(): void {
 type ChartType = ChartTypeName;
 
 export interface ChartConfig {
-  type: ChartType;
+  type?: ChartType;
   renderer: ChartRendererName;
   title?: string;
   xLabel?: string;
@@ -30,6 +31,8 @@ export interface ChartConfig {
   datasetBackgroundColor?: string;
   datasetBorderColor?: string;
 }
+
+type TypedChartConfig = ChartConfig & Required<Pick<ChartConfig, 'type'>>;
 
 export interface ChartContext {
   results: Record<string, unknown>[];
@@ -42,9 +45,7 @@ export class ChartRenderer {
 
   static cleanupContainer(container: HTMLElement): void {
     for (const chart of Array.from(this.liveCharts)) {
-      const canvas = chart.canvas;
-
-      if (canvas && (container === canvas || container.contains(canvas))) {
+      if (container.contains(chart.canvas)) {
         this.destroyChart(chart);
       }
     }
@@ -58,29 +59,11 @@ export class ChartRenderer {
 
   private static destroyChart(chart: Chart): void {
     this.liveCharts.delete(chart);
-
-    try {
-      chart.destroy();
-    }
-    catch {
-      // Ignore destruction errors during controlled cleanup.
-    }
+    chart.destroy();
   }
 
   static parseConfig(options?: Record<string, unknown>): ChartConfig {
-    const renderer = options?.renderer ?? 'chartjs';
-
-    if (typeof renderer !== 'string' || !(CHART_RENDERERS as readonly string[]).includes(renderer.trim().toLowerCase())) {
-      throw new Error('Unknown chart renderer. Use renderer: chartjs or renderer: pele.');
-    }
-
-    const config: Partial<ChartConfig> = { renderer: renderer.trim().toLowerCase() as ChartRendererName };
-
-    const type = this.parseChartType(options?.type);
-
-    if (type) {
-      config.type = type;
-    }
+    const config: ChartConfig = { renderer: parseEnumOption(options?.renderer, CHART_RENDERERS) ?? 'chartjs', type: parseEnumOption(options?.type, CHART_TYPES) };
 
     if (typeof options?.title === 'string') config.title = options.title;
     if (typeof options?.xlabel === 'string') config.xLabel = options.xlabel;
@@ -89,7 +72,7 @@ export class ChartRenderer {
     if (typeof options?.datasetbackgroundcolor === 'string') config.datasetBackgroundColor = options.datasetbackgroundcolor;
     if (typeof options?.datasetbordercolor === 'string') config.datasetBorderColor = options.datasetbordercolor;
 
-    return config as ChartConfig;
+    return config;
   }
 
   static renderChart(context: ChartContext): void {
@@ -131,9 +114,9 @@ export class ChartRenderer {
     }
   }
 
-  private static validateResults(results: Record<string, unknown>[], config: Partial<ChartConfig>): asserts config is ChartConfig {
+  private static validateResults(results: Record<string, unknown>[], config: ChartConfig): asserts config is TypedChartConfig {
     if (!config.type) {
-      throw new Error('Chart type required. Add config: with type: bar, line, pie, doughnut, or scatter.');
+      throw new Error(`Chart type required. Add config: with type: ${CHART_TYPES.join(', ')}.`);
     }
 
     const firstRow = results[0];
@@ -156,7 +139,7 @@ export class ChartRenderer {
       return this.prepareScatterData(results, config);
     }
 
-    const hasSeries = results.length > 0 && 'series' in results[0];
+    const hasSeries = 'series' in results[0];
 
     if (hasSeries) {
       return this.prepareMultiSeriesData(results, config);
@@ -165,26 +148,17 @@ export class ChartRenderer {
     return this.prepareSingleSeriesData(results, config);
   }
 
-  private static parseChartType(value: unknown): ChartType | undefined {
-    if (typeof value !== 'string') {
-      return undefined;
-    }
+  private static chartPoints(results: Record<string, unknown>[]): { x: number; y: number }[] {
+    return results.flatMap(row => {
+      const x = toFiniteNumber(row.x);
+      const y = toFiniteNumber(row.y);
 
-    const chartType = value.toLowerCase();
-
-    return (CHART_TYPES as readonly string[]).includes(chartType)
-      ? chartType as ChartType
-      : undefined;
-  }
-
-  private static chartNumber(value: unknown): number {
-    if (value instanceof Uint8Array) throw new Error('Binary values cannot be used as chart numbers.');
-
-    return Number(value);
+      return x === undefined || y === undefined ? [] : [{ x, y }];
+    });
   }
 
   private static prepareScatterData(results: Record<string, unknown>[], config: ChartConfig): ChartConfiguration['data'] {
-    const hasSeries = results.length > 0 && 'series' in results[0];
+    const hasSeries = 'series' in results[0];
 
     if (hasSeries) {
       interface SeriesData {
@@ -197,18 +171,18 @@ export class ChartRenderer {
       for (const row of results) {
         const seriesName = formatUnknownValue(row.series) || 'Unknown';
 
-        if (!seriesMap.has(seriesName)) {
-          seriesMap.set(seriesName, {
+        let dataset = seriesMap.get(seriesName);
+
+        if (!dataset) {
+          dataset = {
             points: [],
             backgroundColor: formatUnknownValue(row.backgroundColor) || undefined,
             borderColor: formatUnknownValue(row.borderColor) || undefined
-          });
+          };
+          seriesMap.set(seriesName, dataset);
         }
 
-        seriesMap.get(seriesName)!.points.push({
-          x: this.chartNumber(row.x ?? 0),
-          y: this.chartNumber(row.y ?? 0)
-        });
+        dataset.points.push(...this.chartPoints([row]));
       }
 
       return {
@@ -233,10 +207,7 @@ export class ChartRenderer {
 
     const dataset: AnyDataset = {
       label: config.datasetLabel,
-      data: results.map(row => ({
-        x: this.chartNumber(row.x ?? 0),
-        y: this.chartNumber(row.y ?? 0)
-      }))
+      data: this.chartPoints(results)
     };
 
     if (config.datasetBackgroundColor) {
@@ -256,7 +227,7 @@ export class ChartRenderer {
     const labelSet = new Set<string>();
 
     interface SeriesData {
-      values: Map<string, number>;
+      values: Map<string, number | null>;
       chartType?: ChartType;
       backgroundColor?: string;
       borderColor?: string;
@@ -266,20 +237,23 @@ export class ChartRenderer {
     for (const row of results) {
       const label = formatUnknownValue(row.label) || 'Unknown';
       const series = formatUnknownValue(row.series) || 'Unknown';
-      const value = this.chartNumber(row.value ?? 0);
+      const value = toFiniteNumber(row.value) ?? null;
 
       labelSet.add(label);
 
-      if (!seriesMap.has(series)) {
-        seriesMap.set(series, {
+      let dataset = seriesMap.get(series);
+
+      if (!dataset) {
+        dataset = {
           values: new Map(),
-          chartType: this.parseChartType(row.chartType),
+          chartType: parseEnumOption(row.chartType, CHART_TYPES),
           backgroundColor: formatUnknownValue(row.backgroundColor) || undefined,
           borderColor: formatUnknownValue(row.borderColor) || undefined
-        });
+        };
+        seriesMap.set(series, dataset);
       }
 
-      seriesMap.get(series)!.values.set(label, value);
+      dataset.values.set(label, value);
     }
 
     const labels = Array.from(labelSet);
@@ -287,7 +261,7 @@ export class ChartRenderer {
     const datasets: AnyDataset[] = Array.from(seriesMap.entries()).map(([seriesName, seriesData]) => {
       const dataset: AnyDataset = {
         label: seriesName,
-        data: labels.map(label => seriesData.values.get(label) ?? 0),
+        data: labels.map(label => seriesData.values.get(label) ?? null),
         borderWidth: 1
       };
 
@@ -311,10 +285,10 @@ export class ChartRenderer {
 
   private static prepareSingleSeriesData(results: Record<string, unknown>[], config: ChartConfig): ChartConfiguration['data'] {
     const labels = results.map(row => formatUnknownValue(row.label) || 'Unknown');
-    const data = results.map(row => this.chartNumber(row.value ?? 0));
+    const data = results.map(row => toFiniteNumber(row.value) ?? null);
 
-    const hasBackgroundColor = results.length > 0 && 'backgroundColor' in results[0];
-    const hasBorderColor = results.length > 0 && 'borderColor' in results[0];
+    const hasBackgroundColor = 'backgroundColor' in results[0];
+    const hasBorderColor = 'borderColor' in results[0];
 
     const dataset: AnyDataset = {
       label: config.datasetLabel,
@@ -342,10 +316,10 @@ export class ChartRenderer {
     };
   }
 
-  private static createChartConfig(config: ChartConfig, chartData: ChartConfiguration['data']): ChartConfiguration {
+  private static createChartConfig(config: TypedChartConfig, chartData: ChartConfiguration['data']): ChartConfiguration {
     const needsAxisLabels = ['bar', 'line', 'scatter'].includes(config.type);
 
-    const datasets = chartData.datasets ?? [];
+    const datasets = chartData.datasets;
     const isMultiSeries = datasets.length > 1;
     const hasExplicitLabel = !!config.datasetLabel;
     const isPieOrDoughnut = config.type === 'pie' || config.type === 'doughnut';

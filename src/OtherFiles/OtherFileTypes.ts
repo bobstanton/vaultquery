@@ -1,3 +1,8 @@
+export const OTHER_FILE_METADATA_SCHEMA = {
+  path: 'text', name: 'text', basename: 'text', extension: 'text', folder: 'text', size: 'nullableNumber', created: 'nullableNumber', modified: 'nullableNumber',
+  revision: 'nullableText', indexed: 'number', source: 'text',
+} as const;
+
 export interface OtherFileMetadata {
   path: string;
   name: string;
@@ -12,7 +17,9 @@ export interface OtherFileMetadata {
   source: string;
 }
 
-type OtherFileStatus = 'ready' | 'too_large' | 'read_error';
+export const OTHER_FILE_STATUSES = ['ready', 'too_large', 'read_error'] as const;
+
+type OtherFileStatus = typeof OTHER_FILE_STATUSES[number];
 
 export interface OtherFileState extends OtherFileMetadata {
   content_status: OtherFileStatus;

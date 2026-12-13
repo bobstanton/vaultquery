@@ -2,17 +2,9 @@ import { requestUrl } from 'obsidian';
 import type { RequestUrlResponse } from 'obsidian';
 import type { LlmCompletionOptions, LlmPrompt, LlmProvider, LlmProviderConfig } from './LlmTypes';
 import { getErrorMessage } from '../utils/ErrorMessages';
+import { isRecord } from '../utils/TypeGuards';
 
 const BODY_SNIPPET_LIMIT = 400;
-
-interface ChatCompletionChoice {
-  message?: { content?: string };
-}
-
-interface ChatCompletionResponse {
-  choices?: ChatCompletionChoice[];
-  error?: { message?: string } | string;
-}
 
 function buildChatCompletionsUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
@@ -36,17 +28,21 @@ function bodySnippet(response: RequestUrlResponse): string {
   return text.length > BODY_SNIPPET_LIMIT ? `${text.slice(0, BODY_SNIPPET_LIMIT)}...` : text;
 }
 
-function parseResponse(response: RequestUrlResponse): ChatCompletionResponse {
+function parseResponse(response: RequestUrlResponse): Record<string, unknown> {
   try {
-    return JSON.parse(response.text) as ChatCompletionResponse;
+    const payload: unknown = JSON.parse(response.text);
+
+    return isRecord(payload) ? payload : {};
   }
   catch {
     throw new Error(`The server returned a response that is not JSON: ${bodySnippet(response)}`);
   }
 }
 
-function readContent(payload: ChatCompletionResponse): string {
-  const content = payload.choices?.[0]?.message?.content;
+function readContent(payload: Record<string, unknown>): string {
+  const choice: unknown = Array.isArray(payload.choices) ? payload.choices[0] : undefined;
+  const message = isRecord(choice) ? choice.message : undefined;
+  const content = isRecord(message) ? message.content : undefined;
 
   if (typeof content !== 'string' || content.trim().length === 0) {
     throw new Error('The server returned no completion text.');
@@ -97,9 +93,10 @@ export class EndpointProvider implements LlmProvider {
     const payload = parseResponse(response);
 
     if (payload.error) {
-      const message = typeof payload.error === 'string' ? payload.error : payload.error.message;
+      const reported = typeof payload.error === 'string' ? payload.error : isRecord(payload.error) ? payload.error.message : undefined;
+      const message = typeof reported === 'string' ? reported : bodySnippet(response);
 
-      throw new Error(`The model server reported an error: ${message ?? bodySnippet(response)}`);
+      throw new Error(`The model server reported an error: ${message}`);
     }
 
     return readContent(payload);

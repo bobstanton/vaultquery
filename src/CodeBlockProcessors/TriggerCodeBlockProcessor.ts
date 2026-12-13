@@ -1,6 +1,6 @@
 import { MarkdownPostProcessorContext } from 'obsidian';
 import { BaseUserDefinedProcessor } from './BaseUserDefinedProcessor';
-import { parseSQLObjectName, validateSQLObjectStart } from '../utils/SQLParsingUtils';
+import { parseSQLObjectName } from '../utils/SQLParsingUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
 
 export class TriggerCodeBlockProcessor extends BaseUserDefinedProcessor {
@@ -17,16 +17,10 @@ export class TriggerCodeBlockProcessor extends BaseUserDefinedProcessor {
 
     const sql = source.trim();
 
-    if (!validateSQLObjectStart(sql, 'TRIGGER')) {
-      this.renderError(container, 'vaultquery-trigger blocks must start with a CREATE TRIGGER statement');
-
-      return;
-    }
-
     const triggerName = parseSQLObjectName(sql, 'TRIGGER');
 
     if (!triggerName) {
-      this.renderError(container, 'Could not parse trigger name from CREATE TRIGGER statement');
+      this.renderError(container, 'vaultquery-trigger blocks must start with a CREATE TRIGGER statement');
 
       return;
     }

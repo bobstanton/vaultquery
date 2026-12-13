@@ -1,5 +1,5 @@
 import type { Database } from 'sql.js';
-import { generateFileLink } from '../utils/MarkdownLinkUtils';
+import { generateFileLink, resolveLinkTarget } from '../utils/MarkdownLinkUtils';
 import type { App } from 'obsidian';
 import { SharedSQLFunctions } from './SharedSQLFunctions';
 import { clearSyncHandlers, registerSyncBridge } from './SyncHandlers';
@@ -11,6 +11,7 @@ export class CustomSQLFunctions extends SharedSQLFunctions {
 
   static register(db: Database, app: App): void {
     this.registerRegexFunctions(db);
+    this.registerPropertyFunctions(db);
     this.registerMeasurementFunctions(db);
     this.registerDateFunctions(db);
     this.registerLinkFunctions(db, (path, subpath, alias) => generateFileLink(app, path, '', subpath, alias ?? ''));
@@ -21,23 +22,13 @@ export class CustomSQLFunctions extends SharedSQLFunctions {
   }
 
   private static registerResolveFunctions(db: Database, app: App): void {
-    db.create_function('resolve_link', (wikilink: string) => {
-      return this.resolveLink(app, wikilink, '');
-    });
-
-    // Useful when the link might be relative to a specific location
-    db.create_function('resolve_link', (wikilink: string, sourcePath: string) => {
-      return this.resolveLink(app, wikilink, sourcePath);
-    });
+    db.create_function('resolve_link', (wikilink: unknown) => this.resolveLink(app, wikilink, ''));
+    db.create_function('resolve_link', (wikilink: unknown, sourcePath: unknown) => this.resolveLink(app, wikilink, sourcePath));
   }
 
-  private static resolveLink(app: App, wikilink: string, sourcePath: string): string | null {
-    const linkText = this.normalizeWikilink(wikilink);
+  private static resolveLink(app: App, wikilink: unknown, sourcePath: unknown): string | null {
+    if (typeof wikilink !== 'string') return null;
 
-    if (!linkText) return null;
-
-    const resolved = app.metadataCache.getFirstLinkpathDest(linkText, sourcePath || '');
-
-    return resolved?.path ?? null;
+    return resolveLinkTarget(app, wikilink, typeof sourcePath === 'string' ? sourcePath : '').file?.path ?? null;
   }
 }

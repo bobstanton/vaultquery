@@ -2,7 +2,7 @@ import { EditorView, WidgetType } from '@codemirror/view';
 import { Notice } from 'obsidian';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import { logger as rootLogger } from '../utils/logger';
-import { detectDmlOperationInSql, extractSqlFunctionCalls, hasSqlActionFunctions } from '../utils/SQLParsingUtils';
+import { classifySqlBatch, extractSqlFunctionCalls } from '../utils/SQLParsingUtils';
 import { formatResultsAsMarkdown } from '../utils/ResultFormatUtils';
 import { processReadingViewInlineCode } from './InlineMarkdownUtils';
 import { createInlineDecorationExtension } from './InlineDecorationUtils';
@@ -66,9 +66,10 @@ function callsVqNotify(sql: string): boolean {
 
 async function executeInlineButtonQuery(plugin: VaultQueryPluginContext, sql: string, sourcePath: string): Promise<InlineButtonResult> {
   const api = await waitForInlineVaultQueryReady(plugin);
+  const batch = classifySqlBatch(sql);
 
-  if (detectDmlOperationInSql(sql) === null) {
-    if (hasSqlActionFunctions(sql)) {
+  if (!batch.writes) {
+    if (batch.actions) {
       await api.execute(sql, [], sourcePath);
 
       return { applied: true, notificationOnly: callsVqNotify(sql) };

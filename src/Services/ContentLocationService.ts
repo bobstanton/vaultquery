@@ -2,6 +2,7 @@ import { App, TFile, MetadataCache, normalizePath } from 'obsidian';
 import { escapeRegex } from '../utils/StringUtils';
 import { computeAnchorHash, computeContextKey } from '../utils/AnchorHash';
 import type { TaskMetadataFields } from '../types';
+import { isOneOf } from '../Database/QueryValues';
 
 export type Range = { start: number; end: number };
 
@@ -84,6 +85,7 @@ const STATUS_CHECKBOX_MAP: ReadonlyMap<string, string> = new Map([
 ]);
 
 const TASK_LINE = /^(\s*)([-*+])(\s+)\[([^\]])\](\s+)(.*)$/;
+const TASK_BULLETS = ['-', '*', '+'] as const;
 
 export class ContentLocationService {
   public constructor(private app: App, private metadataCache: MetadataCache) {}
@@ -221,8 +223,8 @@ export class ContentLocationService {
       }
     }
 
-    if (ContentLocationService.isValidRange(content, row.start_offset, row.end_offset)) {
-      const range = { start: row.start_offset!, end: row.end_offset! };
+    if (row.start_offset != null && row.end_offset != null && ContentLocationService.isValidRange(content, row.start_offset, row.end_offset)) {
+      const range = { start: row.start_offset, end: row.end_offset };
 
       if (this.rangeMatches(content, range, isExpectedLine)) {
         return range;
@@ -253,10 +255,11 @@ export class ContentLocationService {
     return true;
   }
 
-  public static parseTaskLine(line: string): { indent: string; bullet: '-' | '*' | '+'; markerSpacing: string; checkbox: string; spacing: string; text: string } | null {
+  public static parseTaskLine(line: string): { indent: string; bullet: typeof TASK_BULLETS[number]; markerSpacing: string; checkbox: string; spacing: string; text: string } | null {
     const match = line.match(TASK_LINE);
+    const bullet = match?.[2];
 
-    return match ? { indent: match[1], bullet: match[2] as '-' | '*' | '+', markerSpacing: match[3], checkbox: match[4], spacing: match[5], text: match[6] } : null;
+    return match && isOneOf(TASK_BULLETS, bullet) ? { indent: match[1], bullet, markerSpacing: match[3], checkbox: match[4], spacing: match[5], text: match[6] } : null;
   }
 
   public static looksLikeTask(this: void, slice: string): boolean {
@@ -405,43 +408,19 @@ export class ContentLocationService {
     return ContentLocationService.findEndInsertionPoint(content);
   }
 
-  public async findListItemInsertionPoint(content: string, path: string, listIndex: number, queryListItemsByListIndex?: (path: string, listIndex: number) => Promise<Array<{ line_number: number | null; item_index: number }>>): Promise<InsertionPoint> {
+  public async findListItemInsertionPoint(content: string, path: string, listIndex: number, queryListItemsByListIndex: (path: string, listIndex: number) => Promise<Array<{ line_number: number | null; item_index: number }>>): Promise<InsertionPoint> {
     const lines = content.split('\n');
+    const existingItems = await queryListItemsByListIndex(path, listIndex);
+    const lastItem = existingItems
+      .filter(item => item.line_number != null && item.line_number > 0)
+      .sort((a, b) => (b.line_number ?? 0) - (a.line_number ?? 0))[0];
 
-    if (queryListItemsByListIndex) {
-      const existingItems = await queryListItemsByListIndex(path, listIndex);
+    if (lastItem?.line_number) {
+      const lineIndex = lastItem.line_number - 1;
 
-      if (existingItems.length > 0) {
-        const lastItem = existingItems
-          .filter(item => item.line_number != null && item.line_number > 0)
-          .sort((a, b) => (b.line_number ?? 0) - (a.line_number ?? 0))[0];
-
-        if (lastItem?.line_number) {
-          const lineIndex = lastItem.line_number - 1;
-
-          if (lineIndex >= 0 && lineIndex < lines.length) {
-            return ContentLocationService.insertAfterLine(content, lineIndex);
-          }
-        }
+      if (lineIndex < lines.length) {
+        return ContentLocationService.insertAfterLine(content, lineIndex);
       }
-
-      return ContentLocationService.findEndInsertionPoint(content);
-    }
-
-    let lastListItemLineIndex = -1;
-
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-
-      // Match bullet or numbered list, but NOT task items (any checkbox state)
-      if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(line) && !/^\s*[-*+]\s*\[[^\]]\]/.test(line)) {
-        lastListItemLineIndex = i;
-        break;
-      }
-    }
-
-    if (lastListItemLineIndex >= 0) {
-      return ContentLocationService.insertAfterLine(content, lastListItemLineIndex);
     }
 
     return ContentLocationService.findEndInsertionPoint(content);

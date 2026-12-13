@@ -24,20 +24,47 @@ interface JsonFormat {
     readonly unsafeIntegers: boolean;
 }
 type TabularFormat = CsvFormat | JsonFormat;
-type TabularColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON';
+declare const TABULAR_COLUMN_TYPES: readonly ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"];
+type TabularColumnType = typeof TABULAR_COLUMN_TYPES[number];
 interface TabularColumn {
     readonly name: string;
     readonly type: TabularColumnType;
 }
 type TabularValue = string | number | null;
 type TabularRows = readonly (readonly TabularValue[])[];
-interface TabularDocument {
+interface TabularDocument<Format extends TabularFormat = TabularFormat> {
     readonly path: string;
     readonly columns: readonly TabularColumn[];
     readonly rows: TabularRows;
-    readonly format: TabularFormat;
+    readonly format: Format;
     readonly source: string;
     readonly sourceBytes: number;
+}
+
+interface ParameterRange {
+    min: number;
+    max: number;
+}
+type ParameterValue = number | string | boolean | string[] | ParameterRange;
+type ParameterScale = 'linear' | 'log';
+interface ParameterDefinition {
+    readonly name: string;
+    readonly type: string;
+    readonly control: string;
+    readonly label: string;
+    readonly defaultValue: ParameterValue;
+    readonly min?: number;
+    readonly max?: number;
+    readonly step?: number;
+    readonly scale?: ParameterScale;
+    readonly showValue?: boolean;
+    readonly width?: string;
+    readonly options?: readonly string[];
+    readonly rows?: readonly Readonly<Record<string, unknown>>[];
+    readonly optionsQuery?: string;
+    readonly defaultAll?: boolean;
+    readonly defaultFromOptions?: boolean;
+    readonly extra: Readonly<Record<string, unknown>>;
 }
 
 type ProviderColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BLOB';
@@ -61,12 +88,12 @@ interface ProviderTableDefinition {
     defaultStaleAfterMs?: number;
 }
 type ProviderLoadMode = 'eager' | 'lazy';
-interface ProviderRefreshDefinition {
+interface ProviderRefreshDefinition<Request = Record<string, unknown>> {
     id: string;
     displayName?: string;
     loadMode?: ProviderLoadMode;
     requestedTables?: string[];
-    request: Record<string, unknown>;
+    request: Request;
 }
 interface ProviderDefinitionBlockContext {
     resolveNoteText?: ResolveNoteText;
@@ -74,10 +101,10 @@ interface ProviderDefinitionBlockContext {
     blockIndex: number;
     blockHash: string;
 }
-interface ProviderDefinitionBlock {
+interface ProviderDefinitionBlock<Request = Record<string, unknown>> {
     noteParameters?: boolean;
     language: string;
-    parse: (source: string, context: ProviderDefinitionBlockContext) => Promise<ProviderRefreshDefinition> | ProviderRefreshDefinition;
+    parse: (source: string, context: ProviderDefinitionBlockContext) => Promise<ProviderRefreshDefinition<Request>> | ProviderRefreshDefinition<Request>;
     completions?: ProviderDefinitionCompletionConfig;
 }
 interface ProviderDefinitionCompletionItem {
@@ -90,14 +117,15 @@ interface ProviderDefinitionCompletionConfig {
     keys: ProviderDefinitionCompletionItem[];
     values?: Record<string, ProviderDefinitionCompletionItem[]>;
     multiValueKeys?: string[];
+    nestedKeys?: Record<string, ProviderDefinitionCompletionItem[]>;
 }
-interface ProviderRefreshContext {
+interface ProviderRefreshContext<Request = Record<string, unknown>> {
     providerId: string;
     definitionId: string;
     requestedTables?: string[];
-    request?: Record<string, unknown>;
+    request: Request;
     existingStatus: TableProviderStatus[];
-    existingSnapshots?: ProviderSnapshotMetadata[];
+    existingSnapshots?: ProviderExistingSnapshot[];
     signal?: AbortSignal;
 }
 interface ProviderSnapshotMetadata {
@@ -108,6 +136,9 @@ interface ProviderSnapshotMetadata {
     expiresAt: number;
     etag?: string;
     lastModified?: string;
+}
+interface ProviderExistingSnapshot extends ProviderSnapshotMetadata {
+    columns?: readonly TabularColumn[];
 }
 interface ProviderTableSnapshot extends ProviderSnapshotMetadata {
     kind: 'table';
@@ -130,17 +161,16 @@ interface ProviderTablesChangedEvent {
     definitionId: string;
     tables: string[];
 }
-interface VaultQueryTableProvider {
+interface VaultQueryTableProvider<Request = Record<string, unknown>> {
     id: string;
     displayName: string;
     loadMode?: ProviderLoadMode;
     tables: ProviderTableDefinition[];
     definitionTables?: {
         format: 'csv' | 'json';
-        readOnly: true;
     };
-    definitionBlock: ProviderDefinitionBlock;
-    refresh: (context: ProviderRefreshContext) => Promise<ProviderRefreshResult>;
+    definitionBlock: ProviderDefinitionBlock<Request>;
+    refresh(context: ProviderRefreshContext<Request>): Promise<ProviderRefreshResult>;
     whenIdle?: () => Promise<void>;
 }
 interface TableProviderRegistration {
@@ -173,4 +203,4 @@ interface IndexedProviderDefinitionBlock {
     blockHash: string;
 }
 
-export type { IndexedProviderDefinitionBlock, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, TableProviderRegistration, TableProviderStatus, VaultQueryTableProvider };
+export type { IndexedProviderDefinitionBlock, ParameterDefinition, ParameterRange, ParameterScale, ParameterValue, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderExistingSnapshot, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, TableProviderRegistration, TableProviderStatus, VaultQueryTableProvider };

@@ -2,8 +2,8 @@
  * Helper functions for third-party plugins to access the VaultQuery API.
  */
 
-import type { EventRef, IVaultQueryAPI } from './VaultQueryAPI';
-import type { TableProviderRegistration, TableProviderStatus, VaultQueryTableProvider } from './Providers/TableProviderTypes';
+import type { IVaultQueryAPI } from './VaultQueryAPI';
+import type { VaultQueryTableProvider } from './Providers/TableProviderTypes';
 import { getErrorMessage } from './utils/ErrorMessages';
 
 export const VAULTQUERY_API_READY_EVENT = 'vaultquery:api-ready';
@@ -13,13 +13,6 @@ export interface WaitForAPIOptions {
   /** If true, also waits for indexing to complete before returning (default: false) */
   waitForReady?: boolean;
 }
-
-export type VaultQueryProviderRegistrationState =
-  | 'registered'
-  | 'vaultquery-unavailable'
-  | 'feature-disabled'
-  | 'failed'
-  | 'disposed';
 
 export interface VaultQueryProviderRegistrationLogger {
   debug?: (message: string) => void;
@@ -32,25 +25,12 @@ export interface RegisterVaultQueryTableProvidersOptions {
   /** Stable plugin id used in log messages */
   pluginId: string;
   /** Provider objects to register with VaultQuery */
-  providers: VaultQueryTableProvider[] | (() => VaultQueryTableProvider[]);
+  providers: VaultQueryTableProvider[];
   /** Optional logger; defaults to console */
   logger?: VaultQueryProviderRegistrationLogger;
-  /** Initial VaultQuery wait settings */
-  wait?: WaitForAPIOptions;
-  /** Retry when VaultQuery is unavailable or temporarily fails. Defaults to true. */
-  retry?: boolean;
-  /** Delay before background retry attempts. Defaults to 5000ms. */
-  retryDelayMs?: number;
-  /** Maximum background retry attempts. Omit for unlimited retries while not disposed. */
-  maxRetryAttempts?: number;
 }
 
 export interface ManagedVaultQueryTableProviderRegistration {
-  readonly state: VaultQueryProviderRegistrationState;
-  readonly registrations: TableProviderRegistration[];
-  readonly lastError?: unknown;
-  getStatus(providerId?: string): Promise<TableProviderStatus[]>;
-  retryNow(): Promise<VaultQueryProviderRegistrationState>;
   dispose(): Promise<void>;
 }
 
@@ -66,7 +46,7 @@ export type VaultQueryAppLike = object & {
 };
 
 export function getDeclaredProviderBlockLanguages(): Set<string> {
-  const store = window as { __vaultQueryDeclaredProviderBlockLanguages?: Set<string> };
+  const store: Window & { __vaultQueryDeclaredProviderBlockLanguages?: Set<string> } = window;
 
   return (store.__vaultQueryDeclaredProviderBlockLanguages ??= new Set<string>());
 }
@@ -149,27 +129,14 @@ export async function waitForVaultQueryAPI(app: VaultQueryAppLike, options?: Wai
 
   if (api === null && workspace && !turnedOff) {
     api = await new Promise<IVaultQueryAPI | null>((resolve) => {
-      let timeoutId: number | null = null;
-      let ref: unknown = null;
-      let settled = false;
-
-      const finish = (result: IVaultQueryAPI | null): void => {
-        if (settled) return;
-        settled = true;
-        if (timeoutId !== null) window.clearTimeout(timeoutId);
-        if (ref !== null) workspace.offref(ref);
-        resolve(result);
+      const finish = (): void => {
+        window.clearTimeout(timeoutId);
+        workspace.offref(ref);
+        resolve(getVaultQueryAPI(app));
       };
 
-      ref = workspace.on(VAULTQUERY_API_READY_EVENT, () => finish(getVaultQueryAPI(app)));
-      timeoutId = window.setTimeout(() => finish(getVaultQueryAPI(app)), timeoutMs);
-
-      // The API may have appeared between the initial check and subscribing.
-      const current = getVaultQueryAPI(app);
-
-      if (current !== null) {
-        finish(current);
-      }
+      const ref = workspace.on(VAULTQUERY_API_READY_EVENT, finish);
+      const timeoutId = window.setTimeout(finish, timeoutMs);
     });
   }
 
@@ -180,10 +147,6 @@ export async function waitForVaultQueryAPI(app: VaultQueryAppLike, options?: Wai
   return api;
 }
 
-const DEFAULT_PROVIDER_WAIT_OPTIONS: WaitForAPIOptions = {
-  timeoutMs: 30_000,
-};
-
 function resolveProviderLogger(logger?: VaultQueryProviderRegistrationLogger): Required<VaultQueryProviderRegistrationLogger> {
   return {
     debug: logger?.debug ?? ((message) => console.debug(message)),
@@ -193,14 +156,8 @@ function resolveProviderLogger(logger?: VaultQueryProviderRegistrationLogger): R
   };
 }
 
-function resolveProviders(providers: VaultQueryTableProvider[] | (() => VaultQueryTableProvider[])): VaultQueryTableProvider[] {
-  return typeof providers === 'function' ? providers() : providers;
-}
-
 export async function registerVaultQueryTableProviders(app: VaultQueryAppLike, options: RegisterVaultQueryTableProvidersOptions): Promise<ManagedVaultQueryTableProviderRegistration> {
-  if (Array.isArray(options.providers)) {
-    declareVaultQueryProviderBlockLanguages(app, options.providers.map(provider => provider.definitionBlock.language));
-  }
+  declareVaultQueryProviderBlockLanguages(app, options.providers.map(provider => provider.definitionBlock.language));
 
   const manager = new VaultQueryTableProviderRegistrationManager(app, options);
 
@@ -211,207 +168,84 @@ export async function registerVaultQueryTableProviders(app: VaultQueryAppLike, o
 
 class VaultQueryTableProviderRegistrationManager implements ManagedVaultQueryTableProviderRegistration {
   private readonly logger: Required<VaultQueryProviderRegistrationLogger>;
-  private readonly retryEnabled: boolean;
-  private readonly retryDelayMs: number;
-  private currentState: VaultQueryProviderRegistrationState = 'vaultquery-unavailable';
-  private currentRegistrations: TableProviderRegistration[] = [];
-  private currentLastError: unknown;
+  private readyRef: unknown = null;
+  private api: IVaultQueryAPI | null = null;
+  private readonly registered = new Set<string>();
+  private pending: Promise<void> = Promise.resolve();
+  private retry?: number;
   private disposed = false;
-  private retryAttempts = 0;
-  private retryTimer: number | null = null;
-  private databaseLostRef: EventRef | null = null;
-  private currentApi: IVaultQueryAPI | null = null;
-  private inFlight: Promise<VaultQueryProviderRegistrationState> | null = null;
 
   public constructor(private readonly app: VaultQueryAppLike, private readonly options: RegisterVaultQueryTableProvidersOptions) {
     this.logger = resolveProviderLogger(options.logger);
-    this.retryEnabled = options.retry ?? true;
-    this.retryDelayMs = options.retryDelayMs ?? 5000;
   }
 
-  public get state(): VaultQueryProviderRegistrationState {
-    return this.currentState;
-  }
-
-  public get registrations(): TableProviderRegistration[] {
-    return [...this.currentRegistrations];
-  }
-
-  public get lastError(): unknown {
-    return this.currentLastError;
-  }
-
-  public async start(): Promise<VaultQueryProviderRegistrationState> {
-    return await this.retryNow();
-  }
-
-  public async getStatus(providerId?: string): Promise<TableProviderStatus[]> {
-    const api = getVaultQueryAPI(this.app);
-
-    return api ? api.getTableProviderStatus(providerId) : [];
-  }
-
-  public async retryNow(): Promise<VaultQueryProviderRegistrationState> {
-    if (this.disposed) {
-      return this.markDisposed();
+  public async start(): Promise<void> {
+    if (this.app.workspace) {
+      this.readyRef = this.app.workspace.on(VAULTQUERY_API_READY_EVENT, () => void this.register());
     }
 
-    if (this.inFlight) {
-      return this.inFlight;
-    }
-
-    this.inFlight = this.attemptRegistration();
-
-    try {
-      return await this.inFlight;
-    }
-    finally {
-      this.inFlight = null;
-    }
+    await this.register();
   }
 
   public async dispose(): Promise<void> {
     this.disposed = true;
-    this.markDisposed();
-    this.clearRetryTimer();
 
-    const api = getVaultQueryAPI(this.app) ?? this.currentApi;
-
-    this.unsubscribeDatabaseLost();
-
-    if (api) {
-      await this.unregisterFromApi(api);
+    if (this.readyRef !== null) {
+      this.app.workspace?.offref(this.readyRef);
+      this.readyRef = null;
     }
 
-    this.currentRegistrations = [];
-  }
+    if (this.retry !== undefined) window.clearTimeout(this.retry);
+    await this.pending;
+    const api = this.api;
 
-  private async attemptRegistration(): Promise<VaultQueryProviderRegistrationState> {
-    const waitOptions = { ...DEFAULT_PROVIDER_WAIT_OPTIONS, ...this.options.wait };
+    if (!api) return;
+    this.api = null;
 
-    this.logger.info(`[VaultQuery] ${this.options.pluginId}: waiting for VaultQuery table provider API`);
-    const api = await waitForVaultQueryAPI(this.app, waitOptions);
-
-    if (this.disposed) {
-      return this.markDisposed();
-    }
-
-    if (!api) {
-      this.currentState = 'vaultquery-unavailable';
-      this.logger.warn(`[VaultQuery] ${this.options.pluginId}: VaultQuery API unavailable; table providers were not registered`);
-      this.scheduleRetry('VaultQuery API unavailable');
-
-      return this.currentState;
-    }
-
-    this.subscribeToDatabaseLoss(api);
-
-    if (!api.getCapabilities().thirdPartyProviderTablesEnabled) {
-      this.currentState = 'feature-disabled';
-      this.logger.warn(`[VaultQuery] ${this.options.pluginId}: third-party provider tables are disabled in VaultQuery settings`);
-
-      return this.currentState;
-    }
-
-    try {
-      const providers = resolveProviders(this.options.providers);
-      const nextRegistrations: TableProviderRegistration[] = [];
-
-      for (const provider of providers) {
-        if (this.disposed) {
-          await this.unregisterFromApi(api);
-
-          return this.markDisposed();
-        }
-
-        this.logger.info(`[VaultQuery] ${this.options.pluginId}: registering table provider ${provider.id}`);
-        nextRegistrations.push(await api.registerTableProvider(provider));
-      }
-
-      if (this.disposed) {
-        await this.unregisterFromApi(api);
-
-        return this.markDisposed();
-      }
-
-      this.currentRegistrations = nextRegistrations;
-      this.retryAttempts = 0;
-      this.currentLastError = undefined;
-      this.currentState = 'registered';
-      this.logger.info(`[VaultQuery] ${this.options.pluginId}: registered ${this.currentRegistrations.length} table provider(s)`);
-
-      return this.currentState;
-    }
-    catch (error) {
-      if (this.disposed) {
-        return this.markDisposed();
-      }
-
-      this.currentLastError = error;
-      this.currentState = 'failed';
-      this.logger.error(`[VaultQuery] ${this.options.pluginId}: table provider registration failed`, error);
-      this.scheduleRetry('registration failed');
-
-      return this.currentState;
-    }
-  }
-
-  private markDisposed(): VaultQueryProviderRegistrationState {
-    this.currentState = 'disposed';
-
-    return this.currentState;
-  }
-
-  private clearRetryTimer(): void {
-    if (this.retryTimer !== null) {
-      window.clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
-  }
-
-  private scheduleRetry(reason: string): void {
-    if (!this.retryEnabled || this.disposed || this.retryTimer !== null) return;
-    if (this.options.maxRetryAttempts !== undefined && this.retryAttempts >= this.options.maxRetryAttempts) return;
-
-    this.retryAttempts++;
-    this.logger.info(`[VaultQuery] ${this.options.pluginId}: retrying table provider registration in ${this.retryDelayMs}ms (${reason})`);
-
-    this.retryTimer = window.setTimeout(() => {
-      this.retryTimer = null;
-      void this.retryNow();
-    }, this.retryDelayMs);
-  }
-
-  private subscribeToDatabaseLoss(api: IVaultQueryAPI): void {
-    if (this.currentApi === api && this.databaseLostRef) return;
-
-    this.unsubscribeDatabaseLost();
-    this.currentApi = api;
-
-    this.databaseLostRef = api.on('database-lost', () => {
-      this.logger.warn(`[VaultQuery] ${this.options.pluginId}: database lost; table providers will be re-registered after recovery`);
-      this.currentRegistrations = [];
-      this.currentState = 'vaultquery-unavailable';
-      this.scheduleRetry('database lost');
-    });
-  }
-
-  private unsubscribeDatabaseLost(): void {
-    if (this.databaseLostRef && this.currentApi) {
-      this.currentApi.off(this.databaseLostRef);
-    }
-
-    this.databaseLostRef = null;
-  }
-
-  private async unregisterFromApi(api: IVaultQueryAPI): Promise<void> {
-    for (const provider of resolveProviders(this.options.providers)) {
+    for (const id of this.registered) {
       try {
-        await api.unregisterTableProvider(provider.id);
+        await api.unregisterTableProvider(id);
       }
       catch (error) {
-        this.logger.warn(`[VaultQuery] ${this.options.pluginId}: failed to unregister table provider ${provider.id}: ${getErrorMessage(error)}`);
+        this.logger.warn(`[VaultQuery] ${this.options.pluginId}: failed to unregister table provider ${id}: ${getErrorMessage(error)}`);
       }
     }
+
+    this.registered.clear();
+  }
+
+  private register(retry = true): Promise<void> {
+    this.pending = this.pending.then(async () => {
+      const api = getVaultQueryAPI(this.app);
+
+      if (this.disposed || !api || !api.getCapabilities().thirdPartyProviderTablesEnabled) return;
+
+      if (this.api !== api) {
+        this.api = api;
+        this.registered.clear();
+      }
+
+      for (const provider of this.options.providers) {
+        if (this.disposed || this.api !== getVaultQueryAPI(this.app)) return;
+        if (this.registered.has(provider.id)) continue;
+
+        try {
+          await api.registerTableProvider(provider);
+          this.registered.add(provider.id);
+        }
+        catch (error) {
+          this.logger.error(`[VaultQuery] ${this.options.pluginId}: registration failed for ${provider.id}`, error);
+
+          if (retry && !this.disposed && this.retry === undefined) {
+            this.retry = window.setTimeout(() => {
+              this.retry = undefined;
+              void this.register(false);
+            }, 5000);
+          }
+        }
+      }
+    });
+
+    return this.pending;
   }
 }

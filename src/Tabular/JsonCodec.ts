@@ -1,9 +1,22 @@
 import { validateCsvHeaders } from './CsvCodec';
-import { checkDataFileSize, dataFileParseLimits, dataFileUtf8ByteLength } from './TabularLimits';
+import { checkDataFileSize, dataFileUtf8ByteLength } from './TabularLimits';
 import { DataFileError } from './TabularTypes';
 import type { JsonFormat, RowOrigins, TabularColumn, TabularColumnType, TabularDocument, TabularParseLimits, TabularParseOptions, TabularRows, TabularValue } from './TabularTypes';
 
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+function isJsonValue(value: unknown): value is JsonValue {
+  if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return true;
+  if (Array.isArray(value)) return value.every(isJsonValue);
+
+  return typeof value === 'object' && Object.values(value).every(isJsonValue);
+}
+
+function parseJsonText(text: string): JsonValue {
+  const parsed: unknown = JSON.parse(text);
+
+  return isJsonValue(parsed) ? parsed : null;
+}
 
 function widen(current: TabularColumnType | undefined, next: TabularColumnType): TabularColumnType {
   if (current === undefined || current === next) return next;
@@ -36,7 +49,7 @@ function storedValue(value: JsonValue | undefined, type: TabularColumnType, path
 
 function parseSource(source: string, path: string): JsonValue {
   try {
-    return JSON.parse(source) as JsonValue;
+    return parseJsonText(source);
   }
   catch (error) {
     throw new DataFileError(path, 'format', error instanceof Error ? error.message : String(error));
@@ -84,13 +97,35 @@ function hasUnsafeIntegers(source: string): boolean {
   return numbers.some(literal => /^-?\d+$/.test(literal) && !Number.isSafeInteger(Number(literal)));
 }
 
-export function parseJson(source: string, path: string, limits: TabularParseLimits = dataFileParseLimits(), { rowProperty }: TabularParseOptions = {}): TabularDocument {
+export function readJsonRows(source: string, path: string, rowProperty?: string): { root: JsonValue; rows: JsonValue[] } {
+  const root = parseSource(source.startsWith('﻿') ? source.slice(1) : source, path);
+
+  return { root, rows: selectRows(root, path, rowProperty).rows };
+}
+
+export function parseJson(source: string, path: string, limits: TabularParseLimits, { rowProperty, emptyColumns }: TabularParseOptions): TabularDocument<JsonFormat> {
   const sourceBytes = dataFileUtf8ByteLength(source, path);
 
   checkDataFileSize(path, sourceBytes, limits);
   const bom = source.startsWith('\ufeff');
   const input = bom ? source.slice(1) : source;
-  const { rows: entries, property } = selectRows(parseSource(input, path), path, rowProperty);
+  const { rows, property } = selectRows(parseSource(input, path), path, rowProperty);
+
+  return jsonDocument(rows, path, limits, emptyColumns, source, sourceBytes, property);
+}
+
+export function pagedJsonDocument(rows: JsonValue[], path: string, limits: TabularParseLimits, emptyColumns?: readonly TabularColumn[]): TabularDocument<JsonFormat> {
+  const source = JSON.stringify(rows);
+  const bytes = dataFileUtf8ByteLength(source, path);
+
+  checkDataFileSize(path, bytes, limits);
+
+  return jsonDocument(rows, path, limits, emptyColumns, source, bytes, null);
+}
+
+function jsonDocument(entries: JsonValue[], path: string, limits: TabularParseLimits, emptyColumns: readonly TabularColumn[] | undefined, source: string, sourceBytes: number, property: string | null): TabularDocument<JsonFormat> {
+  const bom = source.startsWith('\ufeff');
+  const input = bom ? source.slice(1) : source;
   const scalarRows = entries.every(entry => !isRecord(entry));
   const types = new Map<string, TabularColumnType>();
   const names = new Set<string>();
@@ -112,12 +147,16 @@ export function parseJson(source: string, path: string, limits: TabularParseLimi
   }
 
   const order = [...names];
+  const empty = entries.length === 0;
 
-  if (!order.length) throw new DataFileError(path, 'format', 'The JSON array contains no columns.');
-  validateCsvHeaders(order, path);
-  const columns: TabularColumn[] = order.map(name => ({ name, type: types.get(name) ?? 'TEXT' }));
+  if (!order.length && !(empty && emptyColumns?.length)) {
+    throw new DataFileError(path, 'format', empty && emptyColumns ? 'The JSON array has no rows, and no earlier snapshot of this table names its columns.' : 'The JSON array contains no columns.');
+  }
 
-  const rows = entries.map(entry => columns.map(column => storedValue(scalarRows ? entry : (entry as { [key: string]: JsonValue })[column.name], column.type, path)));
+  if (order.length) validateCsvHeaders(order, path);
+  const columns: TabularColumn[] = order.length ? order.map(name => ({ name, type: types.get(name) ?? 'TEXT' })) : (emptyColumns ?? []).map(column => ({ ...column }));
+
+  const rows = entries.map(entry => columns.map(column => storedValue(isRecord(entry) ? entry[column.name] : entry, column.type, path)));
 
   const format: JsonFormat = { kind: 'json', bom, indent: detectIndent(input), newline: input.includes('\r\n') ? '\r\n' : '\n', terminalNewline: input.endsWith('\n'),
     root: property, scalarRows, unsafeIntegers: hasUnsafeIntegers(input) };
@@ -125,36 +164,34 @@ export function parseJson(source: string, path: string, limits: TabularParseLimi
   return { path, columns, rows, format, source, sourceBytes };
 }
 
-export function serializeJson(document: TabularDocument, rows: TabularRows, limits: TabularParseLimits = dataFileParseLimits(), origins: RowOrigins = []): string {
+export function serializeJson(document: TabularDocument<JsonFormat>, rows: TabularRows, limits: TabularParseLimits, origins: RowOrigins): string {
   const { path, columns, format } = document;
 
-  if (format.kind !== 'json') throw new DataFileError(path, 'format', 'This document was not read from a JSON file.');
   if (format.unsafeIntegers) throw new DataFileError(path, 'format', 'This file is read-only because writing whole numbers past 2^53 would lose precision.');
   const root = parseSource(format.bom ? document.source.slice(1) : document.source, path);
   const originals = rowsAt(root, format.root, path);
 
   const entries = rows.map((row, index): JsonValue => {
-    if (row.length !== columns.length) throw new DataFileError(path, 'format', 'A prepared record does not match the column count.');
     const origin = origins[index] ?? null;
     const stored = origin === null ? undefined : document.rows[origin];
-    const original = stored === undefined ? undefined : originals[origin!];
+    const original = origin === null || stored === undefined ? undefined : originals[origin];
     const unchanged = (column: number): boolean => stored !== undefined && original !== undefined && stored[column] === row[column];
 
-    if (format.scalarRows) return unchanged(0) ? original! : jsonValue(path, columns[0], row[0]);
-    const entry = Object.assign(Object.create(null) as Record<string, JsonValue>, original !== undefined && isRecord(original) ? original : {});
+    if (format.scalarRows) return original !== undefined && unchanged(0) ? original : jsonValue(path, columns[0], row[0]);
+    const entry = new Map<string, JsonValue>(original !== undefined && isRecord(original) ? Object.entries(original) : []);
 
     columns.forEach((column, position) => {
       if (unchanged(position)) return;
       const value = row[position];
 
-      if (value !== null) entry[column.name] = jsonValue(path, column, value);
-      else if (Object.prototype.hasOwnProperty.call(entry, column.name)) entry[column.name] = null;
+      if (value !== null) entry.set(column.name, jsonValue(path, column, value));
+      else if (entry.has(column.name)) entry.set(column.name, null);
     });
 
-    return entry;
+    return Object.fromEntries(entry);
   });
 
-  const output = format.root === null ? entries : { ...root as Record<string, JsonValue>, [format.root]: entries };
+  const output = format.root === null ? entries : { ...(isRecord(root) ? root : {}), [format.root]: entries };
   const text = JSON.stringify(output, null, format.indent) + (format.terminalNewline ? '\n' : '');
   const framed = (format.bom ? '\ufeff' : '') + (format.newline === '\r\n' ? text.replace(/\n/g, '\r\n') : text);
 
@@ -170,7 +207,7 @@ function jsonValue(path: string, column: TabularColumn, value: TabularValue): Js
     if (typeof value !== 'string') throw new DataFileError(path, 'format', `The ${column.name} column holds JSON text.`);
 
     try {
-      return JSON.parse(value) as JsonValue;
+      return parseJsonText(value);
     }
     catch {
       throw new DataFileError(path, 'format', `The ${column.name} column holds JSON text; this value is not valid JSON.`);

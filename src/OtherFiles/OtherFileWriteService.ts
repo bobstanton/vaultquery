@@ -16,6 +16,7 @@ import { classifyFileContents, isIndexablePath } from './OtherFileContentSetting
 import { pathExtension, pathParent } from '../utils/PathUtils';
 import { fileContentBytes } from './OtherFileWriteStaging';
 import type { OtherFileIndexingService } from './OtherFileIndexingService';
+import { toSqlParameters } from '../utils/TypeGuards';
 
 interface PreparedFile {
   path: string;
@@ -24,7 +25,7 @@ interface PreparedFile {
   output: string | Uint8Array | null;
   outputHash?: string;
 }
-interface PreparedOtherFiles {
+export interface PreparedOtherFiles {
   files: PreparedFile[];
   limit: number;
 }
@@ -92,11 +93,11 @@ export class OtherFileWriteService {
     const preview = operations.length > 1 ? { ...emptyPreview('multi'), multiResults: operations }
       : operations[0] ?? emptyPreview(statements[0].op);
 
-    return { ...preview, planId, sqlToApply: statements.map(statement => ({ sql: statement.sql, params })) };
+    return { ...preview, planId, sqlToApply: statements.map(statement => ({ sql: statement.sql, params: toSqlParameters(params) })) };
   }
 
   apply(id: string | undefined): Promise<string[]> {
-    return this.plans.consume<PreparedOtherFiles, string[]>(id, 'other_files', async (plan, assertAccess) => {
+    return this.plans.consume(id, 'other_files', async (plan, assertAccess) => {
       const completed: string[] = [], unknown: string[] = [], attempted: string[] = [];
       let failedPath: string | undefined, phase: FileWritePhase = 'preflight', failure: unknown;
 
@@ -129,7 +130,11 @@ export class OtherFileWriteService {
               let writeError: unknown;
 
               try {
-                if (file.output === null) await this.app.fileManager.trashFile(current!);
+                if (file.output === null) {
+                  if (!current) throw new FilePreviewStaleError(`File no longer exists: ${file.path}`);
+
+                  await this.app.fileManager.trashFile(current);
+                }
                 else if (!current) {
                   await createFileWithFolders(this.app.vault, file.path, file.output);
                 } else if (file.originalText !== undefined && typeof file.output === 'string') {

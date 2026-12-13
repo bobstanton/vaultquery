@@ -138,16 +138,16 @@ async function sqlSource(context: CompletionContext, sql: string, sqlFrom: numbe
 }
 ~~~
 
-| Request field | Meaning                                                                    |
-| ------------- | -------------------------------------------------------------------------- |
-| `sql`         | The whole query. Indented lines are fine                                   |
-| `cursor`      | Offset of the cursor in `sql`                                              |
-| `explicit`    | `true` offers suggestions at an empty position, as Ctrl+Space does         |
-| `scope`       | `trigger` adds the `vq_*` action functions. The default is `query`         |
+| Request field | Meaning                                                            |
+| ------------- | ------------------------------------------------------------------ |
+| `sql`         | The whole query. Indented lines are fine                           |
+| `cursor`      | Offset of the cursor in `sql`                                      |
+| `explicit`    | `true` offers suggestions at an empty position, as Ctrl+Space does |
+| `scope`       | `trigger` adds the `vq_*` action functions. The default is `query` |
 
 Items contain the typed text, ignoring case. `cursorOffset` is where to leave the cursor inside `apply`, such as between a function's parentheses. The result is `null` when there is nothing to suggest, including inside a string literal.
 
-`api.sqlSyntax` holds the keyword, function and type names for highlighting the same SQL.
+`api.highlightSql(sql)` returns `{ from, to, kind }` tokens for coloring the same SQL. `kind` is `comment`, `string`, `number`, `keyword`, `function`, `type`, `name` or `operator`.
 
 ## Read queries
 
@@ -545,7 +545,7 @@ function snapshot(document: TabularDocument): ProviderTableSnapshot {
 }
 ~~~
 
-Set `definitionTables: { format: 'csv', readOnly: true }` and `tables: []` on the provider. List each definition's table names in `requestedTables`. Return `{ tables: {}, snapshots: [...] }` with one snapshot per requested table.
+Set `definitionTables: { format: 'csv' }` and `tables: []` on the provider. List each definition's table names in `requestedTables`. Return `{ tables: {}, snapshots: [...] }` with one snapshot per requested table.
 
 For unchanged data, return an `unchangedSnapshots` entry with the table name, matching revision, original `asOf`, new `validatedAt`, and expiry. `context.existingSnapshots` supplies any saved `etag` and `lastModified` values.
 
@@ -603,12 +603,12 @@ const changedFiles = await api.applyPreview(preview);
 // if (preview.planId) api.discardPreview(preview.planId);
 ~~~
 
-| Method                         | Purpose                                                                                                                                                                                                                                                                |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `getDataFileSources()`         | Returns indexed CSV and JSON source records, including their paths, columns, revisions, status, and errors.                                                                                                                                                            |
-| `discardPreview(id)`           | Releases a prepared write plan.                                                                                                                                                                                                                                        |
+| Method                         | Purpose                                                                                                                                                                                                                                           |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getDataFileSources()`         | Returns indexed CSV and JSON source records, including their paths, columns, revisions, status, and errors.                                                                                                                                       |
+| `discardPreview(id)`           | Releases a prepared write plan.                                                                                                                                                                                                                   |
 | `getDataFileColumnNames(rows)` | Returns display column names for CSV or JSON results, excluding internal identifiers. Requires an original result array from `query()`, or a batch from `iterateQueryBatches()`. Returns `undefined` for results using default column visibility. |
-| `invalidateDataFile(path)`     | Marks a source for reindexing and invalidates its previews. Does not start a refresh.                                                                                                                                                                                  |
+| `invalidateDataFile(path)`     | Marks a source for reindexing and invalidates its previews. Does not start a refresh.                                                                                                                                                             |
 
 Query `_vq_data_files` through the API to inspect ready/error status:
 
@@ -652,16 +652,16 @@ for (const row of rows) {
 
 `content` is a string, `Uint8Array`, or `NULL` when unavailable. Binary arrays are independent copies.
 
-| API                                    | Purpose                                                                                               |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `getCapabilities().sources.otherFiles` | Indicates whether other-file indexing has selected file types                                         |
-| `query()`         | Queries indexed metadata, contents, and availability                                                  |
-| `reindexVault()`                       | Updates changed files in the index                                                                    |
-| `forceReindexVault()`                  | Rebuilds indexed contents                                                                             |
-| `on('file-indexed', callback)`         | Receives indexed file changes. `source` identifies the index: `note`, `other-file`, `image`, or `csv` |
-| `on('files-indexed', callback)`        | Receives one event per indexed batch, with all affected `paths`                                       |
-| `on('file-removed', callback)`         | Receives removed indexed paths                                                                        |
-| `on('vault-indexed', callback)`        | Receives completed vault indexing                                                                     |
+| API                                    | Purpose                                                                                                                |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `getCapabilities().sources.otherFiles` | Indicates whether other-file indexing has selected file types                                                          |
+| `query()`                              | Queries indexed metadata, contents, and availability                                                                   |
+| `reindexVault()`                       | Updates changed files in the index                                                                                     |
+| `forceReindexVault()`                  | Rebuilds indexed contents                                                                                              |
+| `on('file-indexed', callback)`         | Receives indexed file changes. `source` identifies the index: `note`, `other-file`, `image`, or `csv`                  |
+| `on('files-indexed', callback)`        | Receives one event per indexed batch, with all affected `paths`. `tables` names the changed tables; notes leave it out |
+| `on('file-removed', callback)`         | Receives removed indexed paths                                                                                         |
+| `on('vault-indexed', callback)`        | Receives completed vault indexing                                                                                      |
 
 `other_files` includes file metadata, `content`, `content_bytes`, `content_status`, and `content_error`. Timestamps use milliseconds. See `getSchemaInfo()` for columns.
 

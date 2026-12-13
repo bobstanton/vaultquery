@@ -14,7 +14,7 @@ export function dataFileSizeLimitBytes(value: unknown): number | null {
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
 }
 
-export function dataFileParseLimits(maxFileSizeMiB: unknown = DEFAULT_MAX_FILE_SIZE_MIB): TabularParseLimits {
+export function dataFileParseLimits(maxFileSizeMiB: unknown): TabularParseLimits {
   return {
     maxFileBytes: dataFileSizeLimitBytes(maxFileSizeMiB) ?? DEFAULT_MAX_FILE_SIZE_MIB * MIB,
     maxColumns: 1_999,

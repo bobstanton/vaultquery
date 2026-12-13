@@ -20,8 +20,7 @@ export async function persistDatabase(options: PersistenceOptions): Promise<void
   }
 
   const exportStartedAt = performance.now();
-  const exported = options.exportData();
-  const data = exported instanceof Promise ? await exported : exported;
+  const data = await options.exportData();
   const exportMs = performance.now() - exportStartedAt;
   const databaseDir = getDatabaseDir(options.configDir);
 
@@ -30,7 +29,7 @@ export async function persistDatabase(options: PersistenceOptions): Promise<void
   }
 
   const buffer = data instanceof Uint8Array
-    ? (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer) as ArrayBuffer
+    ? (data.buffer instanceof ArrayBuffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer)
     : data;
 
   const writeStartedAt = performance.now();

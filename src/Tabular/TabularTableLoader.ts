@@ -72,7 +72,7 @@ export function loadTabularTable(database: Database, document: TabularDocument):
 
   try {
     for (const row of document.rows) {
-      insert.run(row as TabularValue[]);
+      insert.run([...row]);
     }
   }
   finally {

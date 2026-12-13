@@ -1,6 +1,6 @@
 export { declareVaultQueryProviderBlockLanguages, getVaultQueryAPI, isVaultQueryEnabled, registerVaultQueryTableProviders, waitForVaultQueryAPI, VAULTQUERY_API_READY_EVENT } from './helpers';
 
-export type { ManagedVaultQueryTableProviderRegistration, RegisterVaultQueryTableProvidersOptions, VaultQueryAppLike, VaultQueryProviderRegistrationLogger, VaultQueryProviderRegistrationState, WaitForAPIOptions } from './helpers';
+export type { ManagedVaultQueryTableProviderRegistration, RegisterVaultQueryTableProvidersOptions, VaultQueryAppLike, VaultQueryProviderRegistrationLogger, WaitForAPIOptions } from './helpers';
 
 export type { ExternalRootFailure, ExternalRootStatus } from './External/ExternalRootService';
 export { retainsRows } from './External/ExternalRootSettings';
@@ -10,7 +10,7 @@ export type { DatabaseHealth, DatabaseLostEvent, DatabaseRestoredEvent, EventRef
 
 export type { AutocompleteSchemaColumnInfo, AutocompleteSchemaRelationInfo, AutocompleteSchemaShape } from './utils/AutocompleteSchemaUtils';
 
-export type { IndexedProviderDefinitionBlock, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderTableSnapshot, ProviderSnapshotMetadata, ProviderRowValue, ProviderTableDefinition, ProviderTableRows, ProviderTablesChangedEvent, TableProviderRegistration, TableProviderStatus, VaultQueryTableProvider } from './Providers/TableProviderTypes';
+export type { IndexedProviderDefinitionBlock, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderTableSnapshot, ProviderExistingSnapshot, ProviderSnapshotMetadata, ProviderRowValue, ProviderTableDefinition, ProviderTableRows, ProviderTablesChangedEvent, TableProviderRegistration, TableProviderStatus, VaultQueryTableProvider } from './Providers/TableProviderTypes';
 
 export type { IndexingStats, NoteSource } from './types';
 export type { PreviewResult } from './Services/PreviewService';
@@ -28,7 +28,9 @@ export { QueryIterationInvalidatedError } from './Database/QueryIteration';
 export type { QueryIterationOptions } from './Database/QueryIteration';
 
 export type { SchemaTable, SchemaColumnDoc } from './Database/SchemaDocumentation';
-export type { SqlSyntax } from './Constants/SqlCatalog';
+export type { SqlHighlightKind, SqlHighlightToken } from './Editor/SqlHighlightTokens';
 export type { SqlCompletionItem, SqlCompletionRequest, SqlCompletionResult } from './Editor/SqlCompletionTypes';
 
 export type { QueryTemplateOptions } from './VaultQueryAPI';
+
+export type { ParameterChange, ParameterControlContext, ParameterControlExtension, ParameterControlsOptions, ParameterDefinition, ParameterDisplay, ParameterDraft, ParameterKeyExtension, ParameterKeyInfo, ParameterRange, ParameterScale, ParameterScope, ParameterScopeRequest, ParameterSetOptions, ParameterTypeExtension, ParameterValue, RenderedParameterControls, VaultQueryParameterAPI } from './Parameters/ParameterTypes';

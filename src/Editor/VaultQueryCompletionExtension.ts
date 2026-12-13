@@ -5,13 +5,16 @@ import type { Extension } from '@codemirror/state';
 import { ViewPlugin } from '@codemirror/view';
 import type { ViewUpdate } from '@codemirror/view';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
-import { CONFIG_CAPABLE_LANGUAGES, NATURAL_LANGUAGE_CONFIG_LANGUAGES, PROVIDER_DEFINITION_LANGUAGES, SQL_EDITOR_LANGUAGES } from '../Constants/EditorConstants';
+import { CONFIG_CAPABLE_LANGUAGES, NATURAL_LANGUAGE_CONFIG_LANGUAGES, PROVIDER_DEFINITION_LANGUAGES, SQL_EDITOR_LANGUAGES, YAML_BLOCK_LANGUAGES } from '../Constants/EditorConstants';
 import { SQL_COMPLETION_KEYWORD_PHRASES, SQL_FUNCTION_TOKENS, SQL_PHRASE_LEAD_WORDS, VAULTQUERY_FUNCTION_SIGNATURES } from '../Constants/SqlCatalog';
 import { getConfigKeys, getConfigValues } from '../Constants/BlockConfigCatalog';
 import { logger as rootLogger } from '../utils/logger';
 import { ObsidianContextProvider } from 'placeholder-resolver/obsidian';
-import { extractSqlAliasMap, sqlIdentifierAtCursor } from '../utils/SQLParsingUtils';
-import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
+import { extractSqlAliasMap, sqlIdentifierAtCursor, tokenizeSqlStatement } from '../utils/SQLParsingUtils';
+import { quoteIdentifier, sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
+import { findQuerySections, querySectionNames } from '../utils/QueryParsingUtils';
+import type { QuerySection } from '../utils/QueryParsingUtils';
+import { isDataFilePath } from '../Tabular/TabularTableOwnership';
 import { skipWhitespace } from '../utils/StringUtils';
 import { closesFence, parseFenceLine } from '../utils/MarkdownFenceUtils';
 import type { ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem } from '../Providers/TableProviderTypes';
@@ -42,12 +45,12 @@ interface SchemaCache {
   relations: SuggestionItem[];
   columns: SuggestionItem[];
   functions: SuggestionItem[];
-  columnsByRelation: Map<string, SuggestionItem[]>;
+  columnsByRelation: Map<string, AutocompleteSchemaColumnInfo[]>;
   propertyPlaceholders: SuggestionItem[];
 }
 
-type CompletionMode = 'yamlKey' | 'yamlValue' | 'sql' | 'section' | 'placeholder';
-type SqlSuggestionContext = 'relation' | 'column' | 'function' | 'generic';
+type CompletionMode = 'yamlKey' | 'yamlValue' | 'parameterKey' | 'parameterValue' | 'sql' | 'section' | 'placeholder';
+type SqlSuggestionContext = 'start' | 'afterWildcard' | 'afterRelation' | 'afterJoin' | 'relation' | 'column' | 'function' | 'generic';
 
 interface VaultQueryCompletionContext {
   mode: CompletionMode;
@@ -56,10 +59,24 @@ interface VaultQueryCompletionContext {
   to: number;
   query: string;
   key?: string;
+  parentKey?: string;
 }
 
 const SQL_KEYWORDS: SuggestionItem[] = SQL_COMPLETION_KEYWORD_PHRASES
   .map((label) => ({ label, apply: label, type: 'keyword' }));
+
+function keywordItems(...labels: string[]): SuggestionItem[] {
+  return labels.map((label, index) => ({ label, apply: label, type: 'keyword', boost: labels.length - index }));
+}
+
+function statementStarters(language: string): SuggestionItem[] {
+  switch (language) {
+    case 'vaultquery-write': return keywordItems('INSERT INTO', 'UPDATE', 'DELETE FROM', 'WITH');
+    case 'vaultquery-view': return keywordItems('CREATE VIEW', 'SELECT', 'WITH');
+    case 'vaultquery-trigger': return keywordItems('CREATE TRIGGER', 'SELECT', 'INSERT INTO', 'UPDATE', 'DELETE FROM');
+    default: return keywordItems('SELECT', 'WITH');
+  }
+}
 
 const SQL_FUNCTIONS: SuggestionItem[] = Array.from(SQL_FUNCTION_TOKENS)
   .sort((left, right) => left.localeCompare(right))
@@ -107,6 +124,7 @@ PLACEHOLDER_VALUES.push({
 const QUERY_SECTION_SUGGESTIONS: SuggestionItem[] = [
   { label: 'config', apply: 'config:\n', detail: 'Query display options', type: 'property' },
   { label: 'template', apply: 'template:\nreturn ``', detail: 'JavaScript that renders query results', type: 'property' },
+  { label: 'queryParameters', apply: 'queryParameters:\n  - name: ', detail: 'Controls whose values substitute into the query as {parameter.name}', type: 'property' },
 ];
 
 const VAULTQUERY_FUNCTIONS_BY_SCOPE: Record<'query' | 'trigger', SuggestionItem[]> = {
@@ -175,7 +193,7 @@ export class VaultQueryCompletionSource {
       from: completionContext.from,
       to: completionContext.to,
       options: this.filterItems(options, completionContext.query).map(toCompletion),
-      validFor: /^[\w.{}[\]'"`/ -]*$/u,
+      validFor: completionContext.mode === 'sql' ? /^\w*$/u : /^[\w.{}[\]'"`/ -]*$/u,
       getMatch: getDisplayLabelMatch,
     };
   }
@@ -201,6 +219,10 @@ export class VaultQueryCompletionSource {
       return this.getNaturalLanguageBlockContext(state, fence, pos, explicit);
     }
 
+    if (YAML_BLOCK_LANGUAGES.has(fence.language)) {
+      return getParameterCompletionContext(state, fence, pos, explicit);
+    }
+
     if (CONFIG_CAPABLE_LANGUAGES.has(fence.language)) {
       return this.getVaultQueryBlockContext(state, fence, pos, explicit);
     }
@@ -214,20 +236,21 @@ export class VaultQueryCompletionSource {
 
   private getNaturalLanguageBlockContext(state: EditorState, fence: ActiveFence, pos: number, explicit: boolean): VaultQueryCompletionContext | null {
     const line = state.doc.lineAt(pos);
+    const section = fenceSectionAt(state, fence, line.number);
 
-    if (isInConfigSection(state, fence, line.number)) {
-      return getYamlCompletionContext(state, fence, pos, explicit, this);
+    if (section.name !== 'body') {
+      return isSectionBody(section, fence, line.number) ? getYamlCompletionContext(state, fence, pos, explicit, this) : null;
     }
 
     const linePrefix = line.text.slice(0, pos - line.from).trim();
-    const isConfigCandidate = Boolean(linePrefix) && 'config'.startsWith(linePrefix.toLowerCase());
+    const isConfigCandidate = Boolean(linePrefix) && querySectionNames(fence.language).some(name => name.toLowerCase().startsWith(linePrefix.toLowerCase()));
 
     if (!isConfigCandidate) return null;
 
     return {
       mode: 'section',
       fence,
-      from: line.from + line.text.match(/^\s*/u)![0].length,
+      from: line.from + (line.text.length - line.text.trimStart().length),
       to: pos,
       query: linePrefix,
     };
@@ -235,12 +258,17 @@ export class VaultQueryCompletionSource {
 
   private getVaultQueryBlockContext(state: EditorState, fence: ActiveFence, pos: number, explicit: boolean): VaultQueryCompletionContext | null {
     const line = state.doc.lineAt(pos);
+    const section = fenceSectionAt(state, fence, line.number);
 
-    if (isInTemplateSection(state, fence, line.number)) {
+    if (section.name === 'template' || (section.name !== 'body' && !isSectionBody(section, fence, line.number))) {
       return null;
     }
 
-    if (isInConfigSection(state, fence, line.number)) {
+    if (section.name === 'queryParameters') {
+      return getParameterCompletionContext(state, fence, pos, explicit);
+    }
+
+    if (section.name === 'config') {
       return getYamlCompletionContext(state, fence, pos, explicit, this);
     }
 
@@ -254,7 +282,7 @@ export class VaultQueryCompletionSource {
     const linePrefix = line.text.slice(0, pos - line.from).trim();
 
     const typedSectionPrefix = Boolean(linePrefix)
-      && ('config'.startsWith(linePrefix.toLowerCase()) || 'template'.startsWith(linePrefix.toLowerCase()));
+      && querySectionNames(fence.language).some(name => name.toLowerCase().startsWith(linePrefix.toLowerCase()));
 
     const isSectionCandidate = typedSectionPrefix
       || (!trimmed && !isInsideUnterminatedStatement(state, fence, line.number));
@@ -263,7 +291,7 @@ export class VaultQueryCompletionSource {
       return {
         mode: 'section',
         fence,
-        from: line.from + line.text.match(/^\s*/u)![0].length,
+        from: line.from + (line.text.length - line.text.trimStart().length),
         to: pos,
         query: linePrefix,
       };
@@ -275,13 +303,15 @@ export class VaultQueryCompletionSource {
   public async getCompletionItems(state: EditorState, context: VaultQueryCompletionContext): Promise<SuggestionItem[]> {
     switch (context.mode) {
       case 'yamlKey':
-        return this.getYamlKeys(context.fence.language);
+        return this.getYamlKeys(context.fence.language, context.parentKey);
       case 'yamlValue':
         return this.getYamlValues(context.fence.language, context.key ?? '');
+      case 'parameterKey':
+        return this.getParameterKeys();
+      case 'parameterValue':
+        return this.getParameterValues(context.key ?? '');
       case 'section':
-        return context.fence.language === 'vaultquery'
-          ? QUERY_SECTION_SUGGESTIONS
-          : QUERY_SECTION_SUGGESTIONS.filter((item) => item.label === 'config');
+        return QUERY_SECTION_SUGGESTIONS.filter((item) => querySectionNames(context.fence.language).some(name => name === item.label));
       case 'placeholder':
         return this.getPlaceholderSuggestions();
       case 'sql':
@@ -291,11 +321,14 @@ export class VaultQueryCompletionSource {
     }
   }
 
-  private getYamlKeys(language: string): SuggestionItem[] {
+  private getYamlKeys(language: string, parentKey?: string): SuggestionItem[] {
     const providerCompletions = this.getProviderDefinitionCompletions(language);
 
     if (providerCompletions) {
-      return providerCompletions.keys.map(item => toSuggestionItem(item, 'key'));
+      const nested = providerCompletions.nestedKeys;
+      const keys = parentKey !== undefined && nested && Object.prototype.hasOwnProperty.call(nested, parentKey) ? nested[parentKey] : providerCompletions.keys;
+
+      return keys.map(item => toSuggestionItem(item, 'key'));
     }
 
     return getConfigKeys(language).map((definition) => ({
@@ -304,6 +337,19 @@ export class VaultQueryCompletionSource {
       detail: definition.detail,
       type: 'property',
     }));
+  }
+
+  private getParameterKeys(): SuggestionItem[] {
+    return (this.plugin.api?.parameters.keys() ?? []).map(info => ({ label: info.key, apply: info.apply ?? `${info.key}: `, detail: info.description, type: 'property' }));
+  }
+
+  private getParameterValues(key: string): SuggestionItem[] {
+    const info = this.plugin.api?.parameters.keys().find(candidate => candidate.key === key);
+
+    return [
+      ...(info?.choices ?? []).map(value => ({ label: value, apply: value, detail: info?.choiceDetails?.[value], type: 'enum' })),
+      ...(info?.examples ?? []).map(value => ({ label: value, apply: value, detail: info?.description, type: 'text' })),
+    ];
   }
 
   private getYamlValues(language: string, key: string): SuggestionItem[] {
@@ -326,7 +372,7 @@ export class VaultQueryCompletionSource {
   public async completeSql(request: SqlCompletionRequest): Promise<SqlCompletionResult | null> {
     const cursor = Math.max(0, Math.min(request.cursor, request.sql.length));
     const lineStart = cursor === 0 ? 0 : request.sql.lastIndexOf('\n', cursor - 1) + 1;
-    const context = getSqlLineContext(request.sql.slice(lineStart, cursor), request.explicit ?? false);
+    const context = getSqlLineContext(request.sql.slice(0, cursor), cursor === 0 || Boolean(request.explicit));
 
     if (!context) {
       return null;
@@ -347,38 +393,44 @@ export class VaultQueryCompletionSource {
 
   private async getSqlSuggestionsForText(sqlSource: string, beforeCursor: string, language: string): Promise<SuggestionItem[]> {
     const sqlContext = getSqlSuggestionContext(beforeCursor);
-    const schema = await this.getSchemaCache();
-    const aliasMap = extractSqlAliasMap(sqlSource);
-    const qualifiedColumns = getQualifiedColumnSuggestions(beforeCursor, aliasMap, schema);
 
-    const primaryColumns = qualifiedColumns.length > 0
-      ? qualifiedColumns
-      : getPrimaryColumnsForContext(aliasMap, schema);
+    if (sqlContext === 'start') return statementStarters(language);
+    if (sqlContext === 'afterWildcard') return keywordItems('FROM');
 
-    const functions = dedupeItems([...getVaultQueryFunctionItems(language), ...schema.functions]);
+    if (sqlContext === 'afterRelation' || sqlContext === 'afterJoin') {
+      const clauses = ['WHERE', 'JOIN', 'LEFT JOIN', 'INNER JOIN', 'CROSS JOIN', 'GROUP BY', 'ORDER BY', 'LIMIT', 'AS', 'UNION', 'UNION ALL'];
 
-    switch (sqlContext) {
-      case 'relation':
-        return dedupeItems([...boost(schema.relations, 2), ...SQL_KEYWORDS]);
-      case 'column':
-        return dedupeItems([
-          ...boost(primaryColumns, 2),
-          ...boost(schema.columns, 1),
-          ...functions,
-          ...boost(SQL_KEYWORDS, -1),
-          ...boost(schema.relations, -1),
-        ]);
-      case 'function':
-        return dedupeItems([...boost(functions, 2), ...schema.columns, ...boost(SQL_KEYWORDS, -1)]);
-      default:
-        return dedupeItems([
-          ...boost(primaryColumns, 1),
-          ...schema.columns,
-          ...schema.relations,
-          ...functions,
-          ...boost(SQL_KEYWORDS, -1),
-        ]);
+      if (sqlContext === 'afterJoin') clauses.unshift('ON', 'USING');
+
+      return keywordItems(...clauses);
     }
+
+    const schema = await this.getSchemaCache();
+
+    if (sqlContext === 'relation') return schema.relations;
+
+    const aliasMap = extractSqlAliasMap(currentStatement(sqlSource, beforeCursor.length));
+    const identifier = sqlIdentifierAtCursor(beforeCursor);
+
+    if (identifier?.qualifier) {
+      const { qualifier, qualifierSql } = identifier;
+      const relation = aliasMap.get(sqliteIdentifierKey(qualifier)) ?? qualifier;
+      const fields = schema.columnsByRelation.get(sqliteIdentifierKey(relation)) ?? [];
+
+      return fields.map(column => ({
+        label: `${qualifier}.${column.name}`,
+        apply: `${qualifierSql}.${isDataFilePath(column.relation) ? quoteIdentifier(column.name) : column.name}`,
+        detail: columnDetail(column, true),
+        type: 'field',
+      }));
+    }
+
+    const primaryColumns = getPrimaryColumnsForContext(aliasMap, schema);
+    const columns = primaryColumns.length ? boost(primaryColumns, 2) : boost(schema.columns, 1);
+    const functions = [...getVaultQueryFunctionItems(language), ...schema.functions];
+    const projection = /\bselect\s+$/iu.test(beforeCursor) ? keywordItems('*', 'DISTINCT') : [];
+
+    return dedupeItems([...projection, ...columns, ...(sqlContext === 'function' ? boost(functions, 2) : functions), ...boost(SQL_KEYWORDS, -1)]);
   }
 
   private async getSchemaCache(): Promise<SchemaCache> {
@@ -412,10 +464,13 @@ export class VaultQueryCompletionSource {
 
       const relations = schema.relations.map((row) => ({
         label: row.name,
-        apply: /\.csv$/i.test(row.name) ? quoteIdentifier(row.name) : row.name,
+        apply: isDataFilePath(row.name) ? quoteIdentifier(row.name) : row.name,
         detail: row.description,
         type: row.type,
+        boost: isDataFilePath(row.name) ? -1 : 1,
       }));
+
+      relations.sort((a, b) => b.boost - a.boost);
 
       const functions = dedupeItems([
         ...SQL_FUNCTIONS,
@@ -428,31 +483,15 @@ export class VaultQueryCompletionSource {
         })),
       ]);
 
-      const columnItems = new Map<string, SuggestionItem>();
-
-      for (const column of schema.columns) {
-        columnItems.set(`${column.relation}:${column.name}`, {
-          label: column.name,
-          apply: /\.csv$/i.test(column.relation) ? quoteIdentifier(column.name) : column.name,
-          detail: columnDetail(column, true),
-          relation: column.relation,
-          type: 'field',
-        });
-
-        columnItems.set(`${column.relation}:${column.relation}.${column.name}`, {
-          label: `${column.relation}.${column.name}`,
-          apply: /\.csv$/i.test(column.relation) ? `${quoteIdentifier(column.relation)}.${quoteIdentifier(column.name)}` : `${column.relation}.${column.name}`,
-          detail: columnDetail(column),
-          type: 'field',
-        });
-      }
+      const columnsByRelation = buildColumnsByRelation(schema.columns);
+      const columns = schema.columns.filter(column => !isDataFilePath(column.relation)).map(columnItem);
 
       return {
         loadedAt: Date.now(),
         relations,
-        columns: Array.from(columnItems.values()).sort((a, b) => a.label.localeCompare(b.label)),
+        columns,
         functions,
-        columnsByRelation: buildColumnsByRelation(schema.columns),
+        columnsByRelation,
         propertyPlaceholders: await this.loadPropertyPlaceholders(relations),
       };
     }
@@ -585,12 +624,15 @@ function getYamlCompletionContext(state: EditorState, fence: ActiveFence, pos: n
       return null;
     }
 
+    const parentKey = indent && PROVIDER_DEFINITION_LANGUAGES.has(fence.language) ? getEnclosingYamlKey(state, fence, line.number, indent.length) ?? undefined : undefined;
+
     return {
       mode: 'yamlKey',
       fence,
       from: line.from + keyStartCh,
       to: pos,
       query,
+      parentKey,
     };
   }
 
@@ -711,10 +753,11 @@ function lineBeforeCursor(state: EditorState, pos: number): string {
 }
 
 function getSqlCompletionContext(state: EditorState, fence: ActiveFence, pos: number, explicit: boolean): VaultQueryCompletionContext | null {
-  return toCompletionContext(state, fence, pos, getSqlLineContext(lineBeforeCursor(state, pos), explicit));
+  return toCompletionContext(state, fence, pos, getSqlLineContext(getSqlPrefixForCursor(state, fence, pos), explicit));
 }
 
-function getSqlLineContext(beforeCursor: string, explicit: boolean): SqlLineContext | null {
+function getSqlLineContext(sqlBeforeCursor: string, explicit: boolean): SqlLineContext | null {
+  const beforeCursor = sqlBeforeCursor.slice(sqlBeforeCursor.lastIndexOf('\n') + 1);
   const placeholder = getPlaceholderLineContext(beforeCursor);
 
   if (placeholder) {
@@ -723,7 +766,7 @@ function getSqlLineContext(beforeCursor: string, explicit: boolean): SqlLineCont
 
   const identifier = sqlIdentifierAtCursor(beforeCursor);
 
-  if (isInsideQuotedString(beforeCursor) && !identifier) {
+  if (isInsideQuotedString(sqlBeforeCursor) && !identifier) {
     return null;
   }
 
@@ -798,7 +841,50 @@ export function findSqlCompletionStart(text: string): number {
   return index;
 }
 
+function currentStatement(sql: string, cursor: number): string {
+  let start = 0;
+
+  for (const token of tokenizeSqlStatement(sql)) {
+    if (token.value !== ';') continue;
+    if (token.start >= cursor) return sql.slice(start, token.start);
+    start = token.end;
+  }
+
+  return sql.slice(start);
+}
+
 export function getSqlSuggestionContext(beforeCursor: string): SqlSuggestionContext {
+  const tokens = tokenizeSqlStatement(beforeCursor);
+  let end = tokens.length - 1;
+  const last = tokens[end];
+
+  if (last?.kind === 'word' && last.end === beforeCursor.length) end--;
+  const previous = tokens[end];
+
+  if (!previous || previous.value === ';') return 'start';
+
+  if (previous.value === ',' && ['FROM', 'JOIN'].includes(tokens[end - 2]?.value)) return 'relation';
+
+  if (previous.value === '*') {
+    let index = end - 1;
+
+    if (tokens[index]?.value === '.') index -= 2;
+    if (['ALL', 'DISTINCT'].includes(tokens[index]?.value)) index--;
+    if (['SELECT', ','].includes(tokens[index]?.value)) return 'afterWildcard';
+  }
+
+  if (previous.kind === 'word' && ['FROM', 'JOIN', 'UPDATE', 'INTO', 'TABLE', 'VIEW'].includes(previous.value)) return 'relation';
+
+  if (previous.end < beforeCursor.length && (previous.kind === 'word' || previous.kind === 'identifier')
+    && !['WHERE', 'ON', 'SET', 'GROUP', 'ORDER', 'HAVING', 'LIMIT', 'BY', 'AS', 'AND', 'OR'].includes(previous.value)) {
+    let index = end - 1;
+
+    if (tokens[index]?.value === 'AS') index--;
+    if (tokens[index]?.kind === 'identifier' || (tokens[index]?.kind === 'word' && !['FROM', 'JOIN'].includes(tokens[index].value))) index--;
+    if (tokens[index]?.value === 'FROM') return 'afterRelation';
+    if (tokens[index]?.value === 'JOIN') return 'afterJoin';
+  }
+
   const identifier = sqlIdentifierAtCursor(beforeCursor);
 
   if (identifier && /\b(from|join|update|into|table|view)\s*$/iu.test(beforeCursor.slice(0, identifier.start))) return 'relation';
@@ -807,7 +893,7 @@ export function getSqlSuggestionContext(beforeCursor: string): SqlSuggestionCont
     return 'relation';
   }
 
-  if (/(?:select|where|and|or|on|having|set)[\s\S]*\b[a-z_][a-z0-9_]*\(\s*$/iu.test(beforeCursor)) {
+  if (previous.value === '(' && tokens[end - 1]?.kind === 'word') {
     return 'function';
   }
 
@@ -818,77 +904,68 @@ export function getSqlSuggestionContext(beforeCursor: string): SqlSuggestionCont
   return 'generic';
 }
 
-function collectFenceSql(state: EditorState, fence: ActiveFence, cursor?: { lineNumber: number; endCh: number }): string {
+function fenceSections(state: EditorState, fence: ActiveFence): { lines: string[]; sections: QuerySection[] } {
   const lines: string[] = [];
-  const lastLine = Math.min(cursor?.lineNumber ?? fence.endLine, fence.endLine, state.doc.lines);
-  let inConfig = false;
-  let inTemplate = false;
 
-  for (let lineNumber = fence.startLine + 1; lineNumber <= lastLine; lineNumber++) {
-    const fullText = state.doc.line(lineNumber).text;
-    const text = cursor && lineNumber === cursor.lineNumber ? fullText.slice(0, cursor.endCh) : fullText;
-    const trimmed = text.trim();
-
-    if (trimmed.startsWith('```')) {
-      continue;
-    }
-
-    if (trimmed === 'config:') {
-      inConfig = true;
-      continue;
-    }
-
-    if (trimmed.startsWith('template:')) {
-      inTemplate = true;
-      continue;
-    }
-
-    if (inConfig || inTemplate) {
-      continue;
-    }
-
-    lines.push(text);
+  for (let lineNumber = fence.startLine + 1; lineNumber < fence.endLine; lineNumber++) {
+    lines.push(state.doc.line(lineNumber).text);
   }
 
-  return lines.join('\n');
+  return { lines, sections: findQuerySections(lines, fence.language) };
 }
 
-function getQualifiedColumnSuggestions(beforeCursor: string, aliasMap: Map<string, string>, schema: SchemaCache): SuggestionItem[] {
-  const identifier = sqlIdentifierAtCursor(beforeCursor);
-  const qualifierMatch = beforeCursor.match(/([A-Za-z_][\w]*)\.\s*[A-Za-z0-9_]*$/u);
+function fenceSectionAt(state: EditorState, fence: ActiveFence, lineNumber: number): QuerySection {
+  const index = lineNumber - fence.startLine - 1;
 
-  if (!qualifierMatch && !identifier?.qualifier) {
-    return [];
+  const { sections } = fenceSections(state, fence);
+
+  for (let i = sections.length - 1; i > 0; i--) if (sections[i].start <= index) return sections[i];
+
+  return sections[0];
+}
+
+function isSectionBody(section: QuerySection, fence: ActiveFence, lineNumber: number): boolean {
+  return section.start !== lineNumber - fence.startLine - 1;
+}
+
+function collectFenceSql(state: EditorState, fence: ActiveFence, cursor?: { lineNumber: number; endCh: number }): string {
+  const { lines, sections } = fenceSections(state, fence);
+  const sql = lines.slice(0, sections[0].end).join('\n');
+
+  if (!cursor) {
+    return sql;
   }
 
-  const qualifier = identifier?.qualifier ?? qualifierMatch![1];
-  const relation = aliasMap.get(qualifier.toLowerCase()) ?? qualifier;
-  const relationColumns = schema.columnsByRelation.get(relation.toLowerCase()) ?? [];
+  return sql.slice(0, [...lines.slice(0, cursor.lineNumber - fence.startLine - 1), ''].join('\n').length + cursor.endCh);
+}
 
-  return relationColumns.map((column) => ({
-    label: `${qualifier}.${column.label}`,
-    apply: `${identifier?.qualifierSql ?? qualifier}.${column.apply}`,
-    detail: column.detail,
+function columnItem(column: AutocompleteSchemaColumnInfo): SuggestionItem {
+  return {
+    label: column.name,
+    apply: isDataFilePath(column.relation) ? quoteIdentifier(column.name) : column.name,
+    detail: columnDetail(column, true),
+    relation: column.relation,
     type: 'field',
-  }));
+  };
 }
 
 function getPrimaryColumnsForContext(aliasMap: Map<string, string>, schema: SchemaCache): SuggestionItem[] {
-  const seenRelations = new Set<string>();
-  const orderedRelations: string[] = [];
+  const relations = new Set(Array.from(aliasMap.values(), sqliteIdentifierKey));
+  const items: SuggestionItem[] = [];
 
-  for (const relation of aliasMap.values()) {
-    const normalized = relation.toLowerCase();
+  for (const relation of relations) {
+    const fields = schema.columnsByRelation.get(relation) ?? [];
 
-    if (seenRelations.has(normalized)) {
-      continue;
+    for (const column of fields) {
+      items.push(columnItem(column));
+      if (isDataFilePath(column.relation)) continue;
+      const label = `${column.relation}.${column.name}`;
+
+      items.push({ label, apply: label, detail: columnDetail(column), type: 'field' });
     }
-
-    seenRelations.add(normalized);
-    orderedRelations.push(relation);
   }
 
-  return orderedRelations.flatMap((relation) => schema.columnsByRelation.get(relation.toLowerCase()) ?? []);
+  return items;
 }
 
 function columnDetail(column: AutocompleteSchemaColumnInfo, includeRelation = false): string | undefined {
@@ -898,26 +975,14 @@ function columnDetail(column: AutocompleteSchemaColumnInfo, includeRelation = fa
   return includeRelation ? `${column.relation}${detail ? `: ${detail}` : ''}` : detail || undefined;
 }
 
-function buildColumnsByRelation(columns: AutocompleteSchemaColumnInfo[]): Map<string, SuggestionItem[]> {
-  const map = new Map<string, SuggestionItem[]>();
+function buildColumnsByRelation(columns: AutocompleteSchemaColumnInfo[]): Map<string, AutocompleteSchemaColumnInfo[]> {
+  const map = new Map<string, AutocompleteSchemaColumnInfo[]>();
 
   for (const column of columns) {
-    const relation = column.relation.toLowerCase();
+    const relation = sqliteIdentifierKey(column.relation);
     const items = map.get(relation) ?? [];
 
-    items.push({
-      label: column.name,
-      apply: /\.csv$/i.test(column.relation) ? quoteIdentifier(column.name) : column.name,
-      detail: columnDetail(column, true),
-      relation: column.relation,
-      type: 'field',
-    });
-
-    map.set(relation, items);
-  }
-
-  for (const [relation, items] of map) {
-    items.sort((a, b) => a.label.localeCompare(b.label));
+    items.push(column);
     map.set(relation, items);
   }
 
@@ -938,51 +1003,24 @@ function isInsideUnterminatedStatement(state: EditorState, fence: ActiveFence, l
   return false;
 }
 
-function isInTemplateSection(state: EditorState, fence: ActiveFence, lineNumber: number): boolean {
-  for (let line = fence.startLine + 1; line < lineNumber; line++) {
-    if (state.doc.line(line).text.trim().startsWith('template:')) {
-      return true;
-    }
+function getParameterCompletionContext(state: EditorState, fence: ActiveFence, pos: number, explicit: boolean): VaultQueryCompletionContext | null {
+  const line = state.doc.lineAt(pos);
+  const match = /^(\s+(?:-\s+)?|-\s+)([A-Za-z][\w-]*)?(?:\s*:\s*(.*))?$/u.exec(line.text.slice(0, pos - line.from));
+
+  if (!match) return null;
+  const [, prefix, key = '', value] = match;
+
+  if (value === undefined) {
+    if (!key && !explicit) return null;
+
+    return { mode: 'parameterKey', fence, from: line.from + prefix.length, to: pos, query: key };
   }
 
-  return false;
-}
-
-function isInConfigSection(state: EditorState, fence: ActiveFence, lineNumber: number): boolean {
-  let foundConfig = false;
-
-  for (let line = fence.startLine + 1; line <= lineNumber; line++) {
-    const trimmed = state.doc.line(line).text.trim();
-
-    if (trimmed === 'config:') {
-      foundConfig = true;
-      continue;
-    }
-
-    if (trimmed.startsWith('template:')) {
-      return false;
-    }
-  }
-
-  return foundConfig;
+  return { mode: 'parameterValue', fence, from: pos - value.length, to: pos, query: value, key };
 }
 
 export function isInsideQuotedString(text: string): boolean {
-  let singleQuotes = 0;
-  let doubleQuotes = 0;
-
-  for (let index = 0; index < text.length; index++) {
-    const char = text[index];
-
-    if (char === "'" && text[index - 1] !== '\\') {
-      singleQuotes++;
-    }
-    else if (char === '"' && text[index - 1] !== '\\') {
-      doubleQuotes++;
-    }
-  }
-
-  return (singleQuotes % 2) === 1 || (doubleQuotes % 2) === 1;
+  return tokenizeSqlStatement(`${text} `).some(token => (token.kind === 'literal' || token.kind === 'identifier') && token.start < text.length && token.end > text.length);
 }
 
 function boost(items: SuggestionItem[], value: number): SuggestionItem[] {
@@ -1100,7 +1138,7 @@ export function createVaultQueryCompletionExtension(plugin: VaultQueryPluginCont
 
   return {
     extension: [
-      autocompletion(),
+      autocompletion({ tooltipClass: () => 'vaultquery-completions' }),
       EditorState.languageData.of(() => [{ autocomplete: source }]),
       Prec.lowest(completionStarter(provider)),
     ],

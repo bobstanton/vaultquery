@@ -1,3 +1,4 @@
+import { appendAll } from '../utils/ArrayUtils';
 import { readQualifiedSqlIdentifier, readSqlIdentifier, skipParenthesizedTokens, tokenIsWord, tokenizeSqlStatement } from '../utils/SQLParsingUtils';
 import type { SqlLexToken } from '../utils/SQLParsingUtils';
 import { escapeSqlString, sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
@@ -149,7 +150,7 @@ function predicateLiterals(sql: string, tokens: readonly SqlLexToken[], sources:
           cursor++;
         }
 
-        if (tokens[cursor]?.value === ')' && operandBoundary(tokens[cursor + 1], false)) literals.push(...list);
+        if (tokens[cursor]?.value === ')' && operandBoundary(tokens[cursor + 1], false)) appendAll(literals, list);
       }
     }
     else if (token.kind === 'literal') {
@@ -180,7 +181,7 @@ function queryLiterals(sql: string, tokens: readonly SqlLexToken[]): SqlLexToken
 
       if (after < 0 || after > end) return false;
 
-      if (tokenIsWord(tokens[index + 1], 'SELECT')) literals.push(...queryLiterals(sql, tokens.slice(index + 1, after - 1)));
+      if (tokenIsWord(tokens[index + 1], 'SELECT')) appendAll(literals, queryLiterals(sql, tokens.slice(index + 1, after - 1)));
       else if (!collect(index + 1, after - 1)) return false;
       local.push(tokens[after - 1]);
       index = after - 1;
@@ -194,7 +195,7 @@ function queryLiterals(sql: string, tokens: readonly SqlLexToken[]): SqlLexToken
   return [...literals, ...predicateLiterals(sql, local, querySources(sql, local))];
 }
 
-function normalise(name: string): string {
+function normalize(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
@@ -202,10 +203,10 @@ function buildKeyLookup(keys: string[]): Map<string, string | null> {
   const lookup = new Map<string, string | null>();
 
   for (const key of new Set(keys)) {
-    const normalised = normalise(key);
+    const normalized = normalize(key);
 
-    if (normalised.length === 0) continue;
-    lookup.set(normalised, lookup.has(normalised) ? null : key);
+    if (normalized.length === 0) continue;
+    lookup.set(normalized, lookup.has(normalized) ? null : key);
   }
 
   return lookup;
@@ -220,7 +221,7 @@ export function repairPropertyKeys(sql: string, keys: string[] | undefined): str
 
   for (let index = 0; index <= tokens.length; index++) {
     if (index < tokens.length && tokens[index].value !== ';') continue;
-    literals.push(...queryLiterals(sql, tokens.slice(start, index)));
+    appendAll(literals, queryLiterals(sql, tokens.slice(start, index)));
     start = index + 1;
   }
 
@@ -232,7 +233,7 @@ export function repairPropertyKeys(sql: string, keys: string[] | undefined): str
 
     if (literal.start < offset || raw.length < 2 || !raw.endsWith("'") || raw.slice(1, -1).replace(/''/g, '').includes("'")) continue;
     const value = raw.slice(1, -1).replace(/''/g, "'");
-    const stored = lookup.get(normalise(value));
+    const stored = lookup.get(normalize(value));
 
     if (!stored || stored === value) continue;
     logger.debug('Corrected a frontmatter name', `${value} to ${stored}`);

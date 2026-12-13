@@ -1,6 +1,8 @@
 import type { ProviderTableDefinition } from '../Providers/TableProviderTypes';
 import type { IVaultQueryAPI, EventRef } from '../VaultQueryAPI';
 import type { SchemaTable } from '../Database/SchemaDocumentation';
+import { isDataFilePath } from '../Tabular/TabularTableOwnership';
+import { sqliteIdentifierKey } from './SqlIdentifierUtils';
 
 export function subscribeAutocompleteSchemaChanges(api: Pick<IVaultQueryAPI, 'on'>, invalidate: () => void): EventRef[] {
   return [
@@ -8,7 +10,7 @@ export function subscribeAutocompleteSchemaChanges(api: Pick<IVaultQueryAPI, 'on
     api.on('files-indexed', ({ source }) => {
       if (source !== 'image' && source !== 'other-file') invalidate();
     }),
-    api.on('file-removed', ({ path }) => { if (/\.csv$/i.test(path)) invalidate(); }),
+    api.on('file-removed', ({ path }) => { if (isDataFilePath(path)) invalidate(); }),
     api.on('database-restored', invalidate),
   ];
 }
@@ -39,12 +41,12 @@ export function mergeDeclaredProviderTables(schema: AutocompleteSchemaShape, dec
     return schema;
   }
 
-  const knownRelations = new Set(schema.relations.map((relation) => relation.name.toLowerCase()));
+  const knownRelations = new Set(schema.relations.map((relation) => sqliteIdentifierKey(relation.name)));
   const relations = [...schema.relations];
   const columns = [...schema.columns];
 
   for (const table of declaredTables) {
-    const normalized = table.name.toLowerCase();
+    const normalized = sqliteIdentifierKey(table.name);
 
     if (!table.name || knownRelations.has(normalized)) {
       continue;
@@ -64,18 +66,18 @@ export function mergeDeclaredProviderTables(schema: AutocompleteSchemaShape, dec
 }
 
 export function describeAutocompleteSchema(schema: AutocompleteSchemaShape, tables: SchemaTable[]): AutocompleteSchemaShape {
-  const descriptions = new Map(tables.map(table => [table.name.toLowerCase(), {
+  const descriptions = new Map(tables.map(table => [sqliteIdentifierKey(table.name), {
     description: table.description,
-    columns: new Map(table.columns.map(column => [column.name.toLowerCase(), column.description])),
+    columns: new Map(table.columns.map(column => [sqliteIdentifierKey(column.name), column.description])),
   }]));
 
   return {
     ...schema,
     relations: schema.relations.map(relation => ({ ...relation,
-      description: descriptions.get(relation.name.toLowerCase())?.description,
+      description: descriptions.get(sqliteIdentifierKey(relation.name))?.description,
     })),
     columns: schema.columns.map(column => ({ ...column,
-      description: descriptions.get(column.relation.toLowerCase())?.columns.get(column.name.toLowerCase()),
+      description: descriptions.get(sqliteIdentifierKey(column.relation))?.columns.get(sqliteIdentifierKey(column.name)),
     })),
   };
 }

@@ -15,6 +15,7 @@ export interface UpdateListItemParams { path: string; lineNumber: number; itemTe
 export interface AddListItemParams { path: string; text: string; afterLine: number }
 export interface DeleteListItemParams { path: string; lineNumber: number }
 export interface AddTableRowParams { path: string; tableIndex: number; values: Record<string, string> }
+export interface UpdateTableRowParams { path: string; tableIndex: number; rowIndex: number; values: Record<string, string> }
 export interface SetTableCellParams { path: string; tableIndex: number; rowIndex: number; columnName: string; value: string }
 export interface DeleteTableRowParams { path: string; tableIndex: number; rowIndex: number }
 export interface CreateNoteParams { path: string; content: string }
@@ -37,6 +38,7 @@ export type PendingAction =
   | { type: 'add_list_item'; params: AddListItemParams }
   | { type: 'delete_list_item'; params: DeleteListItemParams }
   | { type: 'add_table_row'; params: AddTableRowParams }
+  | { type: 'update_table_row'; params: UpdateTableRowParams }
   | { type: 'set_table_cell'; params: SetTableCellParams }
   | { type: 'delete_table_row'; params: DeleteTableRowParams }
   | { type: 'create_note'; params: CreateNoteParams };

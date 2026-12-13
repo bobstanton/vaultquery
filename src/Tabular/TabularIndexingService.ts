@@ -20,6 +20,14 @@ export interface ExternalCsvMembership {
   retains(path: string): boolean;
 }
 
+export function shouldIndexDataFile(path: string, settings: Pick<VaultQuerySettings, 'enableDataFileReads' | 'excludePatterns'>, exclusions: PathExclusions, external?: ExternalCsvMembership): boolean {
+  if (!settings.enableDataFileReads || !isDataFilePath(path)) return false;
+  if (external?.retains(path)) return false;
+  if (external?.selects(path)) return true;
+
+  return !exclusions.matches(path, settings.excludePatterns);
+}
+
 interface CsvVault {
   getFiles(): readonly { path: string }[];
   adapter: DataFileAdapter;
@@ -70,11 +78,7 @@ export class DataFileIndexingService {
   ) {}
 
   public shouldIndex(path: string): boolean {
-    if (!this.settings.enableDataFileReads || !isDataFilePath(path)) return false;
-    if (this.external?.retains(path)) return false;
-    if (this.external?.selects(path)) return true;
-
-    return !this.exclusions.matches(path, this.settings.excludePatterns);
+    return shouldIndexDataFile(path, this.settings, this.exclusions, this.external);
   }
 
   public updateSettings(): Promise<CsvBatchResult> {
@@ -169,7 +173,7 @@ export class DataFileIndexingService {
       throw new DataFileError(path, 'source-changed', 'The file changed and is waiting to be indexed.');
     }
 
-    const matches = [...this.sourcePathsByKey.get(key) ?? []].map(path => this.sources.get(path)!);
+    const matches = [...this.sourcePathsByKey.get(key) ?? []].map(path => this.sources.get(path)).filter(source => source !== undefined);
 
     if (matches.length !== 1 || matches[0].status !== 'ready') {
       throw new DataFileError(path, 'source-changed', matches.find(source => source.error)?.error ?? 'The file is missing, excluded, or has not been indexed.');
@@ -290,7 +294,7 @@ export class DataFileIndexingService {
       for (let attempt = 0; attempt < 3; attempt++) {
         const generation = this.dirty.get(path);
         const settingsRevision = this.settingsRevision;
-        const cancelled = () => !this.settings.enableDataFileReads || settingsRevision !== this.settingsRevision;
+        const canceled = () => !this.settings.enableDataFileReads || settingsRevision !== this.settingsRevision;
 
         try {
           if (!this.shouldIndex(path) || !groups.get(sqliteIdentifierKey(path))?.includes(path)) {
@@ -304,15 +308,15 @@ export class DataFileIndexingService {
           }
 
           const file = vaultDataFileSource(this.vault.adapter, path, () => {
-            if (cancelled()) throw new Error('Indexing was canceled.');
+            if (canceled()) throw new Error('Indexing was canceled.');
           });
 
           const { document, mtime, revision } = await readDataFile(file, dataFileParseLimits(this.settings.dataFileMaxSizeMiB));
 
-          if (cancelled()) break;
+          if (canceled()) break;
           const latest = await file.stat();
 
-          if (cancelled()) break;
+          if (canceled()) break;
 
           if (!latest || latest.mtime !== mtime || latest.size !== document.sourceBytes || generation !== this.dirty.get(path)) {
             throw new DataFileError(path, 'source-changed', 'The source changed before publication; queue a fresh index.');
@@ -328,10 +332,10 @@ export class DataFileIndexingService {
           }
 
           await this.database.withCsvOperations(operations => {
-            if (!cancelled()) operations.replaceSnapshot(document, revision, mtime);
+            if (!canceled()) operations.replaceSnapshot(document, revision, mtime);
           });
 
-          if (cancelled()) break;
+          if (canceled()) break;
 
           this.setSource({ path, relationName: path, columns: [...document.columns], revision, mtime,
             sourceBytes: document.sourceBytes, format: document.format, status: 'ready', error: null });
@@ -348,7 +352,7 @@ export class DataFileIndexingService {
           break;
         }
         catch (error) {
-          if (cancelled()) break;
+          if (canceled()) break;
           if (attempt < 2 && (generation !== this.dirty.get(path) || error instanceof DataFileError && error.code === 'source-changed')) continue;
           const message = getErrorMessage(error);
 
@@ -356,13 +360,13 @@ export class DataFileIndexingService {
 
           try {
             const source = await this.database.withCsvOperations(operations => {
-              if (cancelled()) return;
+              if (canceled()) return;
               operations.markUnavailable(path, message);
 
-              return operations.getSource(path)!;
+              return operations.getSource(path);
             });
 
-            if (cancelled() || !source) break;
+            if (canceled() || !source) break;
             this.setSource(source);
             changed = true;
 

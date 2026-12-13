@@ -16,12 +16,26 @@ import { INDEXING_SQL } from '../Database/IndexingQueries';
 import { extractTaskMetadata } from '../utils/TaskMetadataParser';
 import { extractAllCodeBlocks, parseSQLObjectName, parseFunctionName } from '../utils/SQLParsingUtils';
 import { logger as rootLogger } from '../utils/logger';
+import { resolveLinkTarget } from '../utils/MarkdownLinkUtils';
+import { frontmatterValueType } from '../utils/FrontmatterValueParser';
+import { readRecord, textValue } from '../Database/QueryValues';
+import { isRecord } from '../utils/TypeGuards';
 import type { IndexNoteData, NoteRecord, IndexingStats, IndexingProgress, IndexingStatus, TableCellData, TaskData, ListItemData, UserViewData, UserFunctionData, UserTriggerData } from '../types';
 
 const logger = rootLogger.scope('Indexing');
 
 /** Sticky regex to measure a whitespace run without copying the string. */
 const WHITESPACE_RUN = /\s*/y;
+
+function sumFileBytes(total: number, file: TFile): number {
+  return total + file.stat.size;
+}
+
+interface PreparedBatch {
+  batchData: IndexNoteData[];
+  fileTimings: FilePreparationTiming[];
+  prepareMs: number;
+}
 
 interface IndexingEventEmitter {
   emitFileIndexed: (path: string, isUpdate: boolean) => void;
@@ -133,6 +147,7 @@ export class IndexingService {
 
   private async performReindex(force: boolean): Promise<void> {
     const reindexId = ++IndexingService.reindexSequence;
+    const startedAt = performance.now();
 
     // Settings may have changed since construction (e.g. exclude patterns edited
     // in the settings tab, which schedules this reindex).
@@ -151,52 +166,43 @@ export class IndexingService {
     });
 
     try {
-      let toIndex: TFile[];
-      let toRemove: string[] = [];
-
       if (force) {
         this.initialIndexingComplete = false;
+
         await this.clearAllNotes();
-        toIndex = this.app.vault.getMarkdownFiles().filter(file => this.shouldIndexFile(file));
       }
-      else {
-        const result = await this.getFilesToProcess();
 
-        toIndex = result.toIndex;
-        toRemove = result.toRemove;
+      const selectionStarted = performance.now();
+      const { toIndex, toRemove } = await this.getFilesToProcess(force);
+      const selectedAt = performance.now();
 
-        if (toRemove.length > 0) {
-          await this.removeDeletedFiles(toRemove);
-          filesRemoved = toRemove.length;
-        }
+      if (toRemove.length > 0) {
+        await this.removeDeletedFiles(toRemove);
+        filesRemoved = toRemove.length;
+      }
 
-        if (toIndex.length === 0) {
-          if (filesRemoved > 0 || await this.isNotePropertiesBootstrapShape()) {
-            await this.rebuildDerivedDatabaseStructures(filesRemoved > 0 ? 'deleted-files' : 'bootstrap-note-properties');
+      if (force || toIndex.length > 0) {
+        try {
+          await this.processFilesInBatches(toIndex, force);
+        } catch (error) {
+          try {
+            await this.database.schema.rebuildPropertiesView();
+          } catch (recoveryError) {
+            logger.error('Failed to restore properties after interrupted indexing', recoveryError);
           }
 
-          await this.finalizeIndexing(force, releaseDeferral);
-          this.setIndexingProgress(filesIndexed, filesIndexed, 'Complete');
-          this.performanceMonitor.finishOperation(filesIndexed);
-          this.eventEmitter?.emitVaultIndexed(filesIndexed, filesRemoved, force);
-
-          logger.info('Vault reindex completed', {
-            reindexId,
-            force,
-            filesIndexed,
-            filesRemoved,
-            initialIndexingComplete: this.initialIndexingComplete,
-            noChanges: filesIndexed === 0 && filesRemoved === 0,
-          });
-
-          return;
+          throw error;
         }
+
+        filesIndexed = toIndex.length;
+
+        await this.rebuildDerivedDatabaseStructures(force ? 'force-reindex' : 'indexed-files');
+      }
+      else if (filesRemoved > 0 || await this.isNotePropertiesBootstrapShape()) {
+        await this.rebuildDerivedDatabaseStructures(filesRemoved > 0 ? 'deleted-files' : 'bootstrap-note-properties');
       }
 
-      await this.processFilesInBatches(toIndex, force);
-      filesIndexed = toIndex.length;
-
-      await this.rebuildDerivedDatabaseStructures(force ? 'force-reindex' : 'indexed-files');
+      const finalizeStarted = performance.now();
 
       await this.finalizeIndexing(force, releaseDeferral);
       this.setIndexingProgress(filesIndexed, filesIndexed, 'Complete');
@@ -204,11 +210,17 @@ export class IndexingService {
       this.eventEmitter?.emitVaultIndexed(filesIndexed, filesRemoved, force);
 
       logger.info('Vault reindex completed', {
+        setupMs: Math.round(selectionStarted - startedAt),
+        fileSelectionMs: Math.round(selectedAt - selectionStarted),
+        indexAndRebuildMs: Math.round(finalizeStarted - selectedAt),
+        finalizeMs: Math.round(performance.now() - finalizeStarted),
+        totalMs: Math.round(performance.now() - startedAt),
         reindexId,
         force,
         filesIndexed,
         filesRemoved,
         initialIndexingComplete: this.initialIndexingComplete,
+        noChanges: !force && filesIndexed === 0 && filesRemoved === 0,
       });
     } finally {
       releaseDeferral();
@@ -240,12 +252,7 @@ export class IndexingService {
     await this.database.schema.rebuildTableViews(this.settings.enableDynamicTableViews);
     await this.yieldToUI();
 
-    try {
-      await this.database.run('ANALYZE');
-    }
-    catch (error) {
-      logger.warn('ANALYZE failed after vault indexing', error);
-    }
+    await this.database.run('ANALYZE');
 
     await this.yieldToUI();
     await this.database.saveToDisk();
@@ -279,7 +286,7 @@ export class IndexingService {
 
     const rows = await this.database.all(INDEXING_SQL.SELECT_NOTE_PROPERTY_KEYS, [path]);
 
-    return new Set(rows.map(row => row.key as string));
+    return new Set(rows.map(row => textValue(row.key)));
   }
 
   private async getPropertyKeyCounts(paths: readonly string[]): Promise<Map<string, number>> {
@@ -341,7 +348,9 @@ export class IndexingService {
       const rows = await this.database.all(`SELECT path, modified FROM notes WHERE path IN (${placeholders})`, chunk);
 
       for (const row of rows) {
-        modifiedByPath.set(row.path as string, row.modified as number);
+        const { path, modified } = readRecord(row, { path: 'text', modified: 'number' });
+
+        modifiedByPath.set(path, modified);
       }
     }
 
@@ -389,6 +398,12 @@ export class IndexingService {
   }
 
   private async indexSingleNote(file: TFile, isUpdate: boolean, content?: string): Promise<void> {
+    if (!this.shouldIndexFile(file)) {
+      if ((await this.getIndexedModifiedByPath([file.path])).has(file.path)) await this.processRealtimeBatch([file.path], []);
+
+      return;
+    }
+
     const indexData = await this.prepareNoteForIndexing(file, content);
     const propertyKeysBefore = await this.getNotePropertyKeySet(file.path);
 
@@ -405,21 +420,18 @@ export class IndexingService {
     const releaseDeferral = this.holdRefreshDeferral();
 
     try {
-      const pathsToRemove = Array.from(new Set(filePathsToRemove));
-      const removalPaths = new Set(pathsToRemove);
+      const removalPaths = new Set(filePathsToRemove);
       const indexedModifiedByPath = await this.getIndexedModifiedByPath(candidateFiles.map(file => file.path));
-      const seenFiles = new Set<string>();
       const filesToIndex: TFile[] = [];
       const updateState = new Map<string, boolean>();
 
       for (const file of candidateFiles) {
-        if (seenFiles.has(file.path) || !this.shouldIndexFile(file)) {
+        const indexedModified = indexedModifiedByPath.get(file.path);
+
+        if (!this.shouldIndexFile(file)) {
+          if (indexedModified !== undefined) removalPaths.add(file.path);
           continue;
         }
-
-        seenFiles.add(file.path);
-
-        const indexedModified = indexedModifiedByPath.get(file.path);
 
         if (!force && !removalPaths.has(file.path) && indexedModified !== undefined && indexedModified === file.stat.mtime) {
           continue;
@@ -428,6 +440,8 @@ export class IndexingService {
         filesToIndex.push(file);
         updateState.set(file.path, indexedModified !== undefined && !removalPaths.has(file.path));
       }
+
+      const pathsToRemove = Array.from(removalPaths);
 
       if (pathsToRemove.length === 0 && filesToIndex.length === 0 && !this.realtimePropertiesRebuildPending) {
         return { filesIndexed: 0, filesRemoved: 0, failedPaths: [], failedRemovalPaths: [] };
@@ -456,7 +470,7 @@ export class IndexingService {
       const failedRemovals = new Set(failedRemovalPaths);
       const { indexedFiles, failedPaths } = await this.processRealtimeFiles(filesToIndex.filter(file => !failedRemovals.has(file.path)));
 
-      failedPaths.push(...filesToIndex.filter(file => failedRemovals.has(file.path)).map(file => file.path));
+      for (const file of filesToIndex) if (failedRemovals.has(file.path)) failedPaths.push(file.path);
 
       const propertyKeysAfter = await this.getPropertyKeyCounts(affectedPaths);
       const propertyKeysChanged = await this.globalPropertyKeysChanged(propertyKeysBefore, propertyKeysAfter);
@@ -535,12 +549,12 @@ export class IndexingService {
       if (ready.length === 0) continue;
 
       try {
-        await this.database.indexNotesBatch(ready.map(entry => entry.data), false, true, true);
-        indexedFiles.push(...ready.map(entry => entry.file));
+        await this.database.indexNotesBatch(ready.map(entry => entry.data), 'realtime', true);
+        for (const entry of ready) indexedFiles.push(entry.file);
       }
       catch (error) {
         logger.error('Could not commit realtime index batch', error);
-        failedPaths.push(...ready.map(entry => entry.file.path));
+        for (const entry of ready) failedPaths.push(entry.file.path);
       }
     }
 
@@ -568,22 +582,37 @@ export class IndexingService {
     for (const callback of this.indexingListeners) callback();
   }
 
-  public waitForIndexing(timeoutMs?: number): Promise<void> {
+  public waitForIndexing(timeoutMs?: number, signal?: AbortSignal): Promise<void> {
+    const abortError = (): Error => signal?.reason instanceof Error ? signal.reason : new DOMException(String(signal?.reason ?? 'Indexing wait canceled'), 'AbortError');
+
+    if (signal?.aborted) return Promise.reject(abortError());
     if (this.isIndexReady()) return Promise.resolve();
 
     return new Promise<void>((resolve, reject) => {
       let timeoutId: number | undefined;
+      const cleanup = () => {
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        signal?.removeEventListener('abort', onAbort);
+        unsubscribe();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(abortError());
+      };
       const unsubscribe = this.onIndexingChange(() => {
         if (!this.isIndexReady()) return;
-        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-        unsubscribe();
+        cleanup();
         resolve();
       });
 
+      signal?.addEventListener('abort', onAbort, { once: true });
+
       if (timeoutMs !== undefined) {
         timeoutId = window.setTimeout(() => {
-          unsubscribe();
-          reject(new Error('Timed out waiting for indexing to complete'));
+          cleanup();
+          reject(Object.assign(new Error('Timed out waiting for indexing to complete'), {
+            code: 'VAULTQUERY_INDEX_TIMEOUT',
+          }));
         }, timeoutMs);
       }
     });
@@ -645,6 +674,12 @@ export class IndexingService {
       return;
     }
 
+    if (await this.database.tryClearNoteIndex()) {
+      await this.yieldToUI();
+
+      return;
+    }
+
     const paths = (await this.database.all('SELECT path FROM notes')).map(row => String(row.path));
     let lastYield = performance.now();
 
@@ -683,40 +718,23 @@ export class IndexingService {
     return file;
   }
 
-  private async getFilesToProcess(): Promise<{ toIndex: TFile[], toRemove: string[] }> {
-    const files = this.app.vault.getMarkdownFiles();
-    const indexedFiles = await getIndexedFilesFromDatabase(this.database);
+  private async getFilesToProcess(force: boolean): Promise<{ toIndex: TFile[], toRemove: string[] }> {
+    const indexedFiles = force ? [] : await getIndexedFilesFromDatabase(this.database);
+    const candidates = new Map<string, TFile>();
+    const toRemove: string[] = [];
 
-    const indexedFileMap = new Map<string, number>();
-
-    for (const indexedFile of indexedFiles) {
-      indexedFileMap.set(indexedFile.path, indexedFile.modified);
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (this.shouldIndexFile(file)) candidates.set(file.path, file);
     }
 
-    const currentFilePaths = new Set<string>();
-    const filesToIndex: TFile[] = [];
+    for (const { path, modified } of indexedFiles) {
+      const file = candidates.get(path);
 
-    for (const file of files) {
-      currentFilePaths.add(file.path);
-
-      if (this.shouldIndexFile(file)) {
-        const indexedModified = indexedFileMap.get(file.path);
-
-        if (indexedModified === undefined || file.stat.mtime !== indexedModified) {
-          filesToIndex.push(file);
-        }
-      }
+      if (!file) toRemove.push(path);
+      else if (file.stat.mtime === modified) candidates.delete(path);
     }
 
-    const filesToRemove: string[] = [];
-
-    for (const indexedFile of indexedFiles) {
-      if (!currentFilePaths.has(indexedFile.path)) {
-        filesToRemove.push(indexedFile.path);
-      }
-    }
-
-    return { toIndex: filesToIndex, toRemove: filesToRemove };
+    return { toIndex: [...candidates.values()], toRemove };
   }
 
   private async removeDeletedFiles(filePaths: string[], emitEvents: boolean = true): Promise<void> {
@@ -742,8 +760,6 @@ export class IndexingService {
   }
 
   private async processFilesInBatches(files: TFile[], isInitialIndexing: boolean = false): Promise<void> {
-    this.detectDuplicateFiles(files);
-
     const totalToIndex = files.length;
     let indexed = 0;
 
@@ -751,10 +767,29 @@ export class IndexingService {
 
     const batches = this.createMemoryAwareBatches(files);
 
+    let prepared: PreparedBatch | undefined;
+    const overlap = isInitialIndexing && this.database instanceof WorkerDatabase &&
+      !this.providerDefinitionBlockHandler?.hasProviderDefinitionDiscovery();
+
     for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
       const batch = batches[batchIndex];
+      const next = batches[batchIndex + 1];
 
-      indexed = await this.processSingleBatch(batch, indexed, totalToIndex, isInitialIndexing);
+      if (overlap && next && batch.reduce(sumFileBytes, 0) + next.reduce(sumFileBytes, 0) <= this.BATCH_SIZE_BYTES) {
+        const current = prepared ?? await this.prepareBatch(batch, indexed, totalToIndex);
+        const [write, read] = await Promise.allSettled([
+          this.processSingleBatch(batch, indexed, totalToIndex, isInitialIndexing, current),
+          this.prepareBatch(next, indexed + batch.length, totalToIndex)
+        ]);
+
+        if (write.status === 'rejected') throw write.reason;
+        if (read.status === 'rejected') throw read.reason;
+        indexed = write.value;
+        prepared = read.value;
+      } else {
+        indexed = await this.processSingleBatch(batch, indexed, totalToIndex, isInitialIndexing, prepared);
+        prepared = undefined;
+      }
 
       if (indexed >= totalToIndex) {
         this.setIndexingProgress(indexed, totalToIndex, 'Complete');
@@ -796,39 +831,22 @@ export class IndexingService {
     return batches;
   }
 
-  private detectDuplicateFiles(files: TFile[]): void {
-    const seen = new Set<string>();
-    const duplicates: string[] = [];
-
-    for (const file of files) {
-      if (seen.has(file.path)) {
-        duplicates.push(file.path);
-      }
-      else {
-        seen.add(file.path);
-      }
-    }
-
-    if (duplicates.length > 0) {
-      logger.warn(`Duplicate files detected in input: ${duplicates.join(', ')}`);
-    }
-  }
-
-  private async processSingleBatch(batch: TFile[], currentIndexed: number, totalToIndex: number, isInitialIndexing: boolean): Promise<number> {
-    if (this.batchHasDuplicates(batch)) {
-      return await this.processBatchIndividually(batch, currentIndexed, totalToIndex);
-    }
-
+  private async prepareBatch(batch: TFile[], currentIndexed: number, totalToIndex: number): Promise<PreparedBatch> {
     const fileTimings: FilePreparationTiming[] = [];
     const prepareStartedAt = performance.now();
     const batchData = await this.prepareBatchData(batch, currentIndexed, totalToIndex, fileTimings);
-    const prepareMs = performance.now() - prepareStartedAt;
+
+    return { batchData, fileTimings, prepareMs: performance.now() - prepareStartedAt };
+  }
+
+  private async processSingleBatch(batch: TFile[], currentIndexed: number, totalToIndex: number, isInitialIndexing: boolean, prepared?: PreparedBatch): Promise<number> {
+    const { batchData, fileTimings, prepareMs } = prepared ?? await this.prepareBatch(batch, currentIndexed, totalToIndex);
 
     const databaseStartedAt = performance.now();
 
-    await this.database.indexNotesBatch(batchData, isInitialIndexing, true);
+    await this.database.indexNotesBatch(batchData, isInitialIndexing ? 'rebuild' : 'incremental', true);
     const databaseMs = performance.now() - databaseStartedAt;
-    const batchBytes = batch.reduce((total, file) => total + file.stat.size, 0);
+    const batchBytes = batch.reduce(sumFileBytes, 0);
 
     const featureRows = batchData.reduce((total, data) => total
       + (data.frontmatterData?.length ?? 0)
@@ -876,29 +894,6 @@ export class IndexingService {
     return currentIndexed + batch.length;
   }
 
-  private batchHasDuplicates(batch: TFile[]): boolean {
-    const batchPaths = new Set(batch.map(f => f.path));
-
-    return batchPaths.size !== batch.length;
-  }
-
-  private async processBatchIndividually(batch: TFile[], currentIndexed: number, totalToIndex: number): Promise<number> {
-    logger.warn('Duplicate files detected in batch, processing individually');
-
-    let indexed = currentIndexed;
-
-    for (const file of batch) {
-      const indexData = await this.prepareNoteForIndexing(file);
-
-      await this.database.indexNote(indexData);
-
-      indexed++;
-      this.setIndexingProgress(indexed, totalToIndex, file.path);
-    }
-
-    return indexed;
-  }
-
   private async prepareBatchData(batch: TFile[], currentIndexed: number, totalToIndex: number, timings: FilePreparationTiming[]): Promise<IndexNoteData[]> {
     let completed = 0;
 
@@ -940,11 +935,11 @@ export class IndexingService {
 
     const frontmatterStartedAt = performance.now();
     const info = getFrontMatterInfo(content);
-    const contentWithoutFrontmatter = this.extractContentWithoutFrontmatter(content);
+    const contentWithoutFrontmatter = this.needsContentProcessing() ? (info.exists ? content.slice(info.contentStart).trim() : content) : '';
     const note = this.createNoteRecord(file, contentWithoutFrontmatter);
     let frontmatter: unknown = cache?.frontmatter;
 
-    if (contentAvailable) {
+    if (contentAvailable && this.settings.enabledFeatures.indexFrontmatter) {
       try {
         frontmatter = info.exists ? parseYaml(info.frontmatter) : undefined;
       }
@@ -955,7 +950,7 @@ export class IndexingService {
 
     const frontmatterData = this.processFrontmatter(frontmatter);
     const featuresStartedAt = performance.now();
-    const features = this.processFeatures(file, content, contentWithoutFrontmatter, cache, contentAvailable);
+    const features = this.processFeatures(file, content, contentWithoutFrontmatter, cache, contentAvailable, info.contentStart);
 
     for (const trigger of features.userTriggers ?? []) {
       if (hasPlaceholders(trigger.trigger_sql)) trigger.activation_sql = await resolveQueryTemplate(trigger.trigger_sql, this.app, file);
@@ -977,16 +972,6 @@ export class IndexingService {
       frontmatterData,
       ...features
     };
-  }
-
-  private extractContentWithoutFrontmatter(content: string): string {
-    if (!this.needsContentProcessing()) {
-      return '';
-    }
-
-    const info = getFrontMatterInfo(content);
-
-    return info.exists ? content.slice(info.contentStart).trim() : content;
   }
 
   private createNoteRecord(file: TFile, contentWithoutFrontmatter: string): NoteRecord {
@@ -1016,7 +1001,7 @@ export class IndexingService {
   }
 
   private processFrontmatter(frontmatter: unknown): IndexNoteData['frontmatterData'] {
-    if (!this.settings.enabledFeatures.indexFrontmatter || !frontmatter || typeof frontmatter !== 'object') {
+    if (!this.settings.enabledFeatures.indexFrontmatter || !isRecord(frontmatter)) {
       return [];
     }
 
@@ -1024,7 +1009,7 @@ export class IndexingService {
 
     if (prototype !== Object.prototype && prototype !== null) return [];
 
-    return this.processFrontmatterProperties(frontmatter as Record<string, unknown>);
+    return this.processFrontmatterProperties(frontmatter);
   }
 
   private cachePositionsMatchContent(cache: CachedMetadata, lines: string[], lineStartOffsets: number[]): boolean {
@@ -1041,8 +1026,7 @@ export class IndexingService {
     return !cache.frontmatterPosition || positionMatches(cache.frontmatterPosition);
   }
 
-  private processFeatures(file: TFile, content: string, contentWithoutFrontmatter: string, cache: CachedMetadata | null, contentAvailable = true): Omit<IndexNoteData, 'note' | 'frontmatterData'> {
-    const frontmatterOffset = getFrontMatterInfo(content).contentStart;
+  private processFeatures(file: TFile, content: string, contentWithoutFrontmatter: string, cache: CachedMetadata | null, contentAvailable: boolean, frontmatterOffset: number): Omit<IndexNoteData, 'note' | 'frontmatterData'> {
     // Count leading whitespace in place; substring().trimStart() here would
     // allocate two copies of the note body just to measure it.
     let trimmedOffset = 0;
@@ -1211,7 +1195,7 @@ export class IndexingService {
     }
 
     const links: NonNullable<IndexNoteData['links']> = cache?.links?.map((link: LinkCache) => {
-      const targetFile = this.app.metadataCache.getFirstLinkpathDest(link.link, sourcePath);
+      const targetFile = resolveLinkTarget(this.app, link.link, sourcePath).file;
 
       return {
         link_text: link.displayText || link.link,
@@ -1227,7 +1211,7 @@ export class IndexingService {
     }) || [];
 
     for (const link of cache?.frontmatterLinks ?? []) {
-      const targetFile = this.app.metadataCache.getFirstLinkpathDest(link.link, sourcePath);
+      const targetFile = resolveLinkTarget(this.app, link.link, sourcePath).file;
 
       links.push({
         link_text: link.displayText || link.link,
@@ -1264,7 +1248,7 @@ export class IndexingService {
     }
 
     const embeds = cache?.embeds?.map((embed: ReferenceCache) => {
-      const targetFile = this.app.metadataCache.getFirstLinkpathDest(embed.link, sourcePath);
+      const targetFile = resolveLinkTarget(this.app, embed.link, sourcePath).file;
 
       return {
         embed_text: embed.displayText || embed.link,
@@ -1433,7 +1417,7 @@ export class IndexingService {
     return byLine;
   }
 
-  private computeListIndentLevelFromCache(item: ListItemCache, itemsByLine: Map<number, ListItemCache>, depthByLine: Map<number, number>, seen = new Set<number>()): number {
+  private computeListIndentLevelFromCache(item: ListItemCache, itemsByLine: Map<number, ListItemCache>, depthByLine: Map<number, number>): number {
     const line = item.position.start.line;
     const cachedDepth = depthByLine.get(line);
 
@@ -1441,24 +1425,9 @@ export class IndexingService {
       return cachedDepth;
     }
 
-    if (item.parent < 0 || seen.has(line)) {
-      depthByLine.set(line, 0);
+    const parent = item.parent < 0 ? undefined : itemsByLine.get(item.parent);
+    const depth = parent ? this.computeListIndentLevelFromCache(parent, itemsByLine, depthByLine) + 1 : 0;
 
-      return 0;
-    }
-
-    const parent = itemsByLine.get(item.parent);
-
-    if (!parent) {
-      depthByLine.set(line, 0);
-
-      return 0;
-    }
-
-    seen.add(line);
-    const depth = this.computeListIndentLevelFromCache(parent, itemsByLine, depthByLine, seen) + 1;
-
-    seen.delete(line);
     depthByLine.set(line, depth);
 
     return depth;
@@ -1491,7 +1460,7 @@ export class IndexingService {
       if (val == null) return { valueType: 'null', valueString: '' };
 
       return {
-        valueType: typeof val,
+        valueType: frontmatterValueType(val),
         valueString: typeof val === 'string' ? val : JSON.stringify(val)
       };
     };
@@ -1508,8 +1477,8 @@ export class IndexingService {
           results.push({ key: fullKey, value: valueString, valueType, arrayIndex: index });
         });
       }
-      else if (typeof value === 'object' && value !== null) {
-        results.push(...this.processFrontmatterProperties(value as Record<string, unknown>, fullKey));
+      else if (isRecord(value)) {
+        for (const child of this.processFrontmatterProperties(value, fullKey)) results.push(child);
       }
       else {
         const { valueType, valueString } = convertValue(value);
@@ -1660,7 +1629,7 @@ export class IndexingService {
         start_date: metadata.startDate,
         created_date: metadata.createdDate,
         done_date: metadata.doneDate,
-        cancelled_date: metadata.cancelledDate,
+        cancelled_date: metadata.canceledDate,
         recurrence: metadata.recurrence,
         on_completion: metadata.onCompletion,
         task_id: metadata.taskId,

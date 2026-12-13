@@ -2,7 +2,8 @@ import { Component, MarkdownRenderer, requireApiVersion } from 'obsidian';
 import type { ChartConfig } from './ChartRenderer';
 import type { RenderContext } from './BaseRenderer';
 import { INFO_MESSAGES } from '../utils/ErrorMessages';
-import { formatUnknownValue } from '../utils/ResultFormatUtils';
+import { formatUnknownValue, toFiniteNumber } from '../utils/ResultFormatUtils';
+import { CHART_TYPES } from '../Constants/BlockConfigCatalog';
 
 const renderedCharts = new Map<HTMLElement, { component: Component; source: string }>();
 
@@ -12,25 +13,16 @@ function unsupported(message: string): never {
 
 function singleLine(value: string): string {
   return Array.from(value, char => {
-    const code = char.codePointAt(0)!;
+    const code = char.charCodeAt(0);
 
     return code < 32 || code === 127 || code === 0x2028 || code === 0x2029 ? ' ' : char;
   }).join('');
 }
 
 function quoted(value: string): string {
-  const escaped = singleLine(value).replace(/[&<>"#%`\\]/g, char => `#${char.codePointAt(0)!};`);
+  const escaped = singleLine(value).replace(/[&<>"#%`\\]/g, char => `#${char.charCodeAt(0)};`);
 
   return `"${escaped}"`;
-}
-
-function numeric(value: unknown): number {
-  if (value instanceof Uint8Array) throw new Error('Binary values cannot be used as chart numbers.');
-  const number = Number(value ?? 0);
-
-  if (!Number.isFinite(number)) throw new Error('Pele charts require finite numeric values.');
-
-  return number;
 }
 
 function decimal(value: number): string {
@@ -67,7 +59,7 @@ export class PeleChartRenderer {
   }
 
   static createSource(results: Record<string, unknown>[], config: ChartConfig): string {
-    if (!config.type) throw new Error('Chart type required. Add type: bar, line, pie, or doughnut.');
+    if (!config.type) throw new Error(`Chart type required. Add type: ${CHART_TYPES.join(', ')}.`);
     if (config.type === 'scatter') unsupported('Pele does not support scatter charts.');
 
     if (config.datasetBackgroundColor !== undefined || config.datasetBorderColor !== undefined ||
@@ -94,7 +86,9 @@ export class PeleChartRenderer {
 
     for (const row of results) {
       const label = singleLine(formatUnknownValue(row.label) || 'Unknown');
-      const value = numeric(row.value);
+      const value = toFiniteNumber(row.value);
+
+      if (value === undefined) continue;
       const name = singleLine(hasSeries ? formatUnknownValue(row.series) || 'Unknown' : config.datasetLabel ?? '');
 
       if (hasSeries && !('series' in row)) throw new Error('Every chart row must include a series column.');
@@ -113,8 +107,9 @@ export class PeleChartRenderer {
           ? config.type : typeof row.chartType === 'string' ? row.chartType.toLowerCase() : undefined;
 
         if (type !== 'bar' && type !== 'line') unsupported('Pele mixed charts support only bar and line series.');
-        if (!series.has(name)) series.set(name, { type, values: new Map() });
-        const dataset = series.get(name)!;
+        const dataset = series.get(name) ?? { type, values: new Map<string, number>() };
+
+        series.set(name, dataset);
 
         if (dataset.type !== type) throw new Error('Each Pele series must have a consistent chartType.');
         dataset.values.set(label, value);
@@ -136,7 +131,9 @@ export class PeleChartRenderer {
       lines.push(`  title ${circular ? title.slice(1, -1) : title}`);
     }
 
-    if (circular) lines.push(...slices);
+    if (circular) {
+      for (const slice of slices) lines.push(slice);
+    }
     else {
       lines.push(`  x-axis ${config.xLabel ? quoted(config.xLabel) + ' ' : ''}[${labels.map(quoted).join(', ')}]`);
       if (config.yLabel) lines.push(`  y-axis ${quoted(config.yLabel)}`);
@@ -176,7 +173,7 @@ export class PeleChartRenderer {
     const drawing = container.createDiv({ cls: 'vaultquery-pele-chart' });
 
     try {
-      await (context.MarkdownRenderer ?? MarkdownRenderer).render(
+      await MarkdownRenderer.render(
         context.app, '```mermaid\n' + source + '\n```', drawing, context.sourcePath ?? '', component
       );
 

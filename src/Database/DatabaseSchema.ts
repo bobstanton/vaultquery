@@ -1,5 +1,5 @@
 import { escapeSqlString, quoteIdentifier } from '../utils/SqlIdentifierUtils';
-import { LIST_PROPERTY_KEYS, getPropertyColumns } from '../utils/PropertyViewUtils';
+import { getPropertyColumns } from '../utils/PropertyViewUtils';
 import type { PropertyColumn } from '../utils/PropertyViewUtils';
 
 const TABLE_DEFINITIONS = `
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS table_cells (
   row_index INTEGER NOT NULL,
   column_name TEXT NOT NULL,
   cell_value TEXT NOT NULL,
-  value_type TEXT NOT NULL DEFAULT 'text',
+  value_type TEXT NOT NULL DEFAULT 'string',
   line_number INTEGER,
   FOREIGN KEY (path) REFERENCES notes(path) ON DELETE CASCADE
 );
@@ -390,7 +390,7 @@ BEGIN
          next_row_idx.row_idx,
          key,
          value,
-         'text'
+         'string'
   FROM json_each(NEW.row_json), next_row_idx;
 
   -- Sync to file if triggers are enabled (handler registered)
@@ -419,7 +419,7 @@ BEGIN
   WHERE path = OLD.path AND table_index = COALESCE(OLD.table_index, 0) AND row_index = OLD.row_index;
 
   INSERT INTO table_cells (path, table_index, row_index, column_name, cell_value, value_type)
-  SELECT NEW.path, COALESCE(NEW.table_index, 0), NEW.row_index, key, value, 'text'
+  SELECT NEW.path, COALESCE(NEW.table_index, 0), NEW.row_index, key, value, 'string'
   FROM json_each(NEW.row_json);
 
   -- Sync to file if triggers are enabled (handler registered)
@@ -677,16 +677,13 @@ BEGIN
 END;
 
 -- Auto-derive properties.value_type from value if not provided
-CREATE TRIGGER IF NOT EXISTS trg_properties_auto_type
+DROP TRIGGER IF EXISTS trg_properties_auto_type;
+CREATE TRIGGER trg_properties_auto_type
 AFTER INSERT ON properties
 WHEN NEW.value_type IS NULL OR NEW.value_type = ''
 BEGIN
   UPDATE properties
-  SET value_type = CASE
-    WHEN NEW.value IN ('true', 'false') THEN 'boolean'
-    WHEN NEW.value GLOB '[0-9]*' AND NEW.value NOT GLOB '*[^0-9.]*' THEN 'number'
-    ELSE 'string'
-  END
+  SET value_type = ${propertyValueType('json_type(_vq_property_value(NEW.value, NULL))')}
   WHERE path = NEW.path AND key = NEW.key AND COALESCE(array_index, -1) = COALESCE(NEW.array_index, -1);
 END;
 
@@ -713,17 +710,12 @@ BEGIN
   WHERE id = NEW.id;
 END;
 
--- Auto-derive table_cells.value_type from cell_value if not provided
-CREATE TRIGGER IF NOT EXISTS trg_table_cells_auto_type
+DROP TRIGGER IF EXISTS trg_table_cells_auto_type;
+CREATE TRIGGER trg_table_cells_auto_type
 AFTER INSERT ON table_cells
-WHEN NEW.value_type IS NULL OR NEW.value_type = ''
+WHEN NEW.value_type IS NOT 'string'
 BEGIN
-  UPDATE table_cells
-  SET value_type = CASE
-    WHEN NEW.cell_value GLOB '[0-9]*' AND NEW.cell_value NOT GLOB '*[^0-9.]*' THEN 'number'
-    ELSE 'text'
-  END
-  WHERE id = NEW.id;
+  UPDATE table_cells SET value_type = 'string' WHERE id = NEW.id;
 END;
 `;
 
@@ -739,65 +731,36 @@ FROM notes;
 
 export const PROPERTIES_MAT_TABLE = '_vq_props_mat';
 
-function isJsonArray(value: string): string {
-  return `COALESCE(CASE WHEN json_valid(${value}) THEN json_type(${value}) END = 'array', 0)`;
+function propertyValueType(jsonType: string): string {
+  return `CASE ${jsonType} WHEN 'text' THEN 'string' WHEN 'integer' THEN 'number' WHEN 'real' THEN 'number' WHEN 'true' THEN 'boolean' WHEN 'false' THEN 'boolean'
+    WHEN 'null' THEN 'null' ELSE 'object' END`;
 }
 
-function listShapeCondition(key: string, keyList: string, pathRef: string, oldValue: string | null): string {
-  const listElsewhere = `EXISTS (SELECT 1 FROM properties WHERE key IN (${keyList}) AND array_index IS NOT NULL AND path <> ${pathRef})`;
-  const unseen = LIST_PROPERTY_KEYS.has(key) ? ` OR NOT EXISTS (SELECT 1 FROM properties WHERE key IN (${keyList}) AND path <> ${pathRef})` : '';
-  const vaultShape = `(${listElsewhere}${unseen})`;
-
-  return oldValue ? `(${isJsonArray(oldValue)} OR (${oldValue} IS NULL AND ${vaultShape}))` : vaultShape;
-}
-
-function buildPropertyWriteStatements(propertyColumnsConfig: PropertyColumn[], pathRef: string, oldRef: string | null, changedCondition: (column: string) => string): string {
+function buildPropertyWriteStatements(propertyColumnsConfig: PropertyColumn[], pathRef: string, changedCondition: (column: string) => string): string {
   return propertyColumnsConfig.map(({columnName, keys}) => {
-    const keyList = keys.map(key => `'${escapeSqlString(key)}'`).join(', ');
-    const column = quoteIdentifier(columnName);
+    const changed = changedCondition(quoteIdentifier(columnName));
     const key = `'${escapeSqlString(keys[0])}'`;
-    const changed = changedCondition(column);
-    const value = `NEW.${column}`;
+    const current = `SELECT CASE WHEN MIN(array_index) < -1 THEN 'list' ELSE MAX(value_type) END FROM properties WHERE path = ${pathRef} AND key = ${key} AND array_index < 0`;
 
     if (keys.length !== 1) {
       return `  SELECT RAISE(ABORT, 'Ambiguous property column: use properties with the exact key') WHERE ${changed};`;
     }
 
-    const isList = listShapeCondition(keys[0], keyList, pathRef, oldRef ? `${oldRef}.${column}` : null);
-    const written = `${changed} AND ${value} IS NOT NULL`;
-
-    return `  DELETE FROM properties
-  WHERE path = ${pathRef} AND key IN (${keyList}) AND ${changed};
+    return `  UPDATE properties SET array_index = -2 - COALESCE(array_index, -1) WHERE path = ${pathRef} AND key = ${key} AND ${changed};
   INSERT INTO properties (path, key, value, value_type, array_index)
-  SELECT ${pathRef}, ${key}, CASE item.type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE COALESCE(item.value, '') END,
-    CASE item.type WHEN 'text' THEN 'string' WHEN 'integer' THEN 'number' WHEN 'real' THEN 'number' WHEN 'true' THEN 'boolean' WHEN 'false' THEN 'boolean'
-      WHEN 'null' THEN 'null' ELSE 'object' END, item.key
-  FROM json_each(CASE WHEN ${isJsonArray(value)} THEN ${value} ELSE '[]' END) item
-  WHERE ${written};
-  INSERT INTO properties (path, key, value, value_type, array_index)
-  SELECT ${pathRef}, ${key}, ${value}, 'string', NULL
-  WHERE ${written} AND NOT ${isJsonArray(value)} AND NOT ${isList};
-  INSERT INTO properties (path, key, value, value_type, array_index)
-  SELECT ${pathRef}, ${key}, element, 'string', position
-  FROM (
-    WITH RECURSIVE split(element, rest, position) AS (
-      SELECT NULL, ${value} || ',', -1
-      UNION ALL
-      SELECT TRIM(SUBSTR(rest, 1, INSTR(rest, ',') - 1)), SUBSTR(rest, INSTR(rest, ',') + 1), position + 1
-      FROM split WHERE rest <> ''
-    )
-    SELECT element, position FROM split WHERE position >= 0 AND element <> ''
-  )
-  WHERE ${written} AND NOT ${isJsonArray(value)} AND ${isList};`;
+  SELECT ${pathRef}, ${key}, CASE item.type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE COALESCE(item.value, '') END, ${propertyValueType('item.type')}, item.key
+  FROM json_each(_vq_property_value(NEW.${quoteIdentifier(columnName)}, (${current}))) item
+  WHERE ${changed};
+  DELETE FROM properties WHERE path = ${pathRef} AND key = ${key} AND array_index < 0;`;
   }).join('\n');
 }
 
 function buildPropertyColumnUpdateStatements(propertyColumnsConfig: PropertyColumn[]): string {
-  return buildPropertyWriteStatements(propertyColumnsConfig, 'OLD.path', 'OLD', column => `NEW.${column} IS NOT OLD.${column}`);
+  return buildPropertyWriteStatements(propertyColumnsConfig, 'OLD.path', column => `NEW.${column} IS NOT OLD.${column}`);
 }
 
 function buildPropertyColumnInsertStatements(propertyColumnsConfig: PropertyColumn[]): string {
-  return buildPropertyWriteStatements(propertyColumnsConfig, 'NEW.path', null, column => `NEW.${column} IS NOT NULL`);
+  return buildPropertyWriteStatements(propertyColumnsConfig, 'NEW.path', column => `NEW.${column} IS NOT NULL`);
 }
 
 function buildPivotSelect(propertyColumnsConfig: PropertyColumn[], pathCondition: string): string {
@@ -849,6 +812,7 @@ export function generateDynamicPropertiesView(propertyKeys: string[]): string {
   if (propertyKeys.length === 0) {
     return `
 DROP VIEW IF EXISTS notes_with_properties;
+DROP TRIGGER IF EXISTS trg_props_mat_note_delete;
 DROP TABLE IF EXISTS ${PROPERTIES_MAT_TABLE};
 CREATE VIEW notes_with_properties AS
 SELECT path, title, content, created, modified, size

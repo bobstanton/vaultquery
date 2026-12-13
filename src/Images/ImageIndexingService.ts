@@ -29,10 +29,8 @@ interface ImageVault extends SnapshotVault {
 export class ImageIndexingService extends SnapshotIndexingService<ImageStore, ImageIndexState, IndexedImage, ImageVault> {
   private readonly parser = new ImageMetadataWorker();
   public constructor(vault: ImageVault, private readonly settings: ImageIndexSettings,
-    database: () => ImageStore | undefined, publish: (publication: ImagePublication) => Promise<void>,
-    progress: (current: number, total: number, path: string) => void = () => {},
-    external?: ExternalFileMembership) {
-    super(vault, { database, publish, progress, external, batchGrowth: BATCH_GROWTH, readConcurrency: READ_CONCURRENCY,
+    database: () => ImageStore | undefined, publish: (publication: ImagePublication) => Promise<void>, external: ExternalFileMembership) {
+    super(vault, { database, publish, external, batchGrowth: BATCH_GROWTH, readConcurrency: READ_CONCURRENCY,
       publicationIntervalMs: PUBLICATION_INTERVAL_MS, diagnostics: timing => logger.debug('Image indexing phases', timing) });
   }
 
@@ -42,7 +40,7 @@ export class ImageIndexingService extends SnapshotIndexingService<ImageStore, Im
 
   public selected(path: string): boolean {
     if (!this.enabled) return false;
-    if (this.external?.selects(path)) return isImageExtension(pathExtension(path));
+    if (this.external.selects(path)) return isImageExtension(pathExtension(path));
 
     return isIndexableImage(path) && !this.exclusions.matches(path, this.settings.excludePatterns);
   }
@@ -62,7 +60,7 @@ export class ImageIndexingService extends SnapshotIndexingService<ImageStore, Im
     return state;
   }
 
-  protected async read(file: IndexableFile, metadata: OtherFileMetadata, cancelled: () => boolean): Promise<SnapshotRead<IndexedImage> | undefined> {
+  protected async read(file: IndexableFile, metadata: OtherFileMetadata, canceled: () => boolean): Promise<SnapshotRead<IndexedImage> | undefined> {
     const generation = this.dirty.get(file.path);
 
     if (metadata.size === null || metadata.revision === null) {
@@ -74,9 +72,9 @@ export class ImageIndexingService extends SnapshotIndexingService<ImageStore, Im
       resourceUrl: () => this.vault.resourceUrl(file),
       open: () => this.vault.open?.(file),
       readAll: () => this.vault.read(file),
-    }, cancelled, this.parser.process);
+    }, canceled, this.parser.process);
 
-    if (cancelled()) return undefined;
+    if (canceled()) return undefined;
     const after = this.vault.getFile(metadata.path);
 
     if (!after || this.metadata(after).revision !== metadata.revision) return undefined;

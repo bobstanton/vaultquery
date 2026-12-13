@@ -2,6 +2,7 @@ import type { Database } from 'sql.js';
 import { processEscapeSequences } from '../utils/StringUtils';
 import { convertDistance, parseNumber } from '../utils/MeasurementUtils';
 import { pathName, pathParent, pathBasename, pathExtension } from '../utils/PathUtils';
+import { convertWrittenValue } from '../utils/FrontmatterValueParser';
 
 type MarkdownLinkGenerator = (path: string, subpath: string, alias: string | null) => string | null;
 
@@ -18,30 +19,12 @@ export class SharedSQLFunctions {
     db.create_function('convert_distance', (value: unknown, targetUnit: unknown, bareUnit: unknown) => convertDistance(value, targetUnit, bareUnit));
   }
 
-  static normalizeWikilink(wikilink: unknown): string | null {
-    if (typeof wikilink !== 'string') return null;
+  protected static registerPropertyFunctions(db: Database): void {
+    db.create_function('_vq_property_value', (value: unknown, currentType: unknown) => {
+      const text = typeof value === 'number' ? String(value) : value;
 
-    let linkText = wikilink.trim();
-
-    if (linkText.startsWith('[[') && linkText.endsWith(']]')) {
-      linkText = linkText.slice(2, -2);
-    }
-
-    const pipeIndex = linkText.indexOf('|');
-
-    if (pipeIndex !== -1) {
-      linkText = linkText.substring(0, pipeIndex);
-    }
-
-    const hashIndex = linkText.indexOf('#');
-
-    if (hashIndex !== -1) {
-      linkText = linkText.substring(0, hashIndex);
-    }
-
-    linkText = linkText.trim();
-
-    return linkText || null;
+      return typeof text === 'string' ? JSON.stringify(convertWrittenValue(text, typeof currentType === 'string' ? currentType : null)) : null;
+    });
   }
 
   protected static registerRegexFunctions(db: Database): void {

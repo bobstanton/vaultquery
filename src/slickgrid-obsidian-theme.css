@@ -7,15 +7,18 @@
 
 /* Container styles for VaultQuery data-grid instances */
 .vaultquery-data-grid {
-    --vaultquery-table-row-height: 32px;
-    --vaultquery-table-header-height: 32px;
-    --vaultquery-table-cell-padding-y: 0;
-    --vaultquery-table-cell-padding-x: var(--size-4-2);
-    --vaultquery-table-border-color: var(--background-modifier-border);
-    --vaultquery-table-row-border-color: var(--table-border-color, var(--background-modifier-border));
-    --vaultquery-table-background: var(--background-primary);
-    --vaultquery-table-header-background: var(--background-secondary);
-    --vaultquery-table-row-hover-background: var(--background-modifier-hover);
+    --slick-bg-color: var(--vaultquery-table-background);
+    --slick-canvas-bg-color: var(--vaultquery-table-background);
+    --slick-odd-row-color: var(--vaultquery-table-background);
+    --slick-header-bg-color: var(--vaultquery-table-header-background);
+    --slick-header-background-color: var(--vaultquery-table-header-background);
+    --slick-header-footer-bg-color: var(--vaultquery-table-header-background);
+    --slick-headerrow-bg-color: var(--vaultquery-table-background);
+    --slick-border-color: var(--vaultquery-table-border-color);
+    --slick-pinned-border-color: var(--vaultquery-table-border-color);
+    --slick-pinned-border-top: 1px solid var(--vaultquery-table-border-color);
+    --slick-pinned-border-bottom: 1px solid var(--vaultquery-table-border-color);
+    --slick-font-color: var(--text-normal);
     width: 100%;
     height: var(--vaultquery-grid-height, auto);
     min-height: var(--vaultquery-grid-min-height, 400px);
@@ -131,12 +134,156 @@
     background: var(--background-modifier-active);
 }
 
+.vaultquery-data-grid :is(.vaultquery-grid-toggle, .vaultquery-tree-leaf) {
+    display: inline-block;
+    flex: none;
+    width: 1em;
+    height: 1em;
+    margin-inline-end: 4px;
+    vertical-align: middle;
+}
+
+.vaultquery-data-grid .vaultquery-grid-toggle {
+    cursor: var(--cursor);
+    background-color: var(--icon-color);
+    -webkit-mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>') no-repeat center / contain;
+    mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>') no-repeat center / contain;
+    transition: transform 100ms ease-in-out;
+}
+
+.vaultquery-data-grid .vaultquery-grid-toggle:hover {
+    background-color: var(--icon-color-hover);
+}
+
+.vaultquery-data-grid .vaultquery-grid-toggle.is-collapsed {
+    transform: rotate(-90deg);
+}
+
+.vaultquery-data-grid .slick-row.slick-group,
+.vaultquery-data-grid .slick-row.slick-group:hover {
+    background: var(--background-secondary);
+    cursor: var(--cursor);
+}
+
+.vaultquery-data-grid.vaultquery-grouped .slick-row:not(.slick-group) .slick-cell.l0 {
+    padding-inline-start: calc(var(--vaultquery-table-cell-padding-x) + (var(--vaultquery-group-levels) - 1) * 16px + 1em + 4px);
+}
+
+.vaultquery-data-grid .slick-group .slick-cell {
+    cursor: var(--cursor);
+    font-weight: var(--font-semibold);
+}
+
+.vaultquery-data-grid .vaultquery-group-count {
+    margin-inline-start: 8px;
+    color: var(--text-faint);
+    font-size: var(--font-ui-smaller);
+    font-weight: var(--font-normal);
+}
+
+.vaultquery-data-grid .vaultquery-group-blank {
+    color: var(--text-faint);
+}
+
+.vaultquery-data-grid .vaultquery-tree-prefix {
+    display: inline-flex;
+    align-items: center;
+    padding-inline-start: calc(min(var(--vaultquery-tree-depth, 0), 10) * 16px);
+    vertical-align: middle;
+}
+
+.vaultquery-data-grid .slick-cell.vaultquery-tree-markdown {
+    display: flex;
+    align-items: center;
+}
+
+.vaultquery-data-grid .vaultquery-tree-prefix + .vaultquery-markdown-cell {
+    flex: 1;
+    min-width: 0;
+}
+
 /* Viewport */
 .vaultquery-data-grid .slick-viewport {
     background: var(--vaultquery-table-background);
     border: none;
     height: 100%;
     min-height: 350px;
+}
+
+.vaultquery-data-grid .slick-row-docked > .slick-pinned-left-cells,
+.vaultquery-data-grid .slick-row-docked > .slick-pinned-right-cells,
+.vaultquery-data-grid .slick-row-docked > .slick-scrolling-cells {
+    background-color: inherit;
+}
+
+.vaultquery-data-grid :is(.slick-headerrow-column, .slick-footerrow-column):is(.slick-column-pinned-left, .slick-column-pinned-right) {
+    z-index: 20;
+}
+
+.vaultquery-data-grid.vaultquery-grid-extra-rows .slick-viewport {
+    min-height: 0;
+}
+
+.vaultquery-data-grid .slick-headerrow {
+    background: var(--vaultquery-table-background);
+    border-bottom: 1px solid var(--vaultquery-table-border-color);
+}
+
+.vaultquery-data-grid .slick-headerrow-column {
+    padding: 0;
+    border: 0;
+    background: var(--vaultquery-table-background);
+}
+
+.vaultquery-data-grid .slick-headerrow-column input.vaultquery-grid-filter {
+    width: calc(100% - 2 * var(--size-4-1));
+    height: calc(100% - 2 * var(--size-4-1));
+    margin: var(--size-4-1);
+    padding: 0 var(--size-4-2);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--input-radius, var(--radius-s));
+    background: var(--background-modifier-form-field);
+    color: var(--text-normal);
+    font-size: var(--font-ui-small);
+}
+
+.vaultquery-data-grid .slick-headerrow-column input.vaultquery-grid-filter:focus {
+    border-color: var(--interactive-accent);
+    box-shadow: none;
+}
+
+.vaultquery-data-grid .slick-footerrow {
+    background: var(--vaultquery-table-header-background);
+    border-top: 1px solid var(--vaultquery-table-border-color);
+}
+
+.vaultquery-data-grid .slick-footerrow-column {
+    padding: 0 var(--vaultquery-table-cell-padding-x);
+    border: 0;
+    background: var(--vaultquery-table-header-background);
+    color: var(--text-normal);
+    font-size: var(--font-ui-medium);
+    font-weight: var(--font-semibold);
+    line-height: 32px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.vaultquery-data-grid .slick-row.slick-group-totals,
+.vaultquery-data-grid .slick-row.slick-group-totals:hover {
+    background: var(--vaultquery-table-background);
+    font-weight: var(--font-semibold);
+}
+
+.vaultquery-data-grid .vaultquery-total + .vaultquery-total {
+    margin-inline-start: var(--size-4-3);
+}
+
+.vaultquery-data-grid .vaultquery-total-label {
+    margin-inline-end: var(--size-4-1);
+    color: var(--text-faint);
+    font-size: var(--font-ui-smaller);
+    font-weight: var(--font-normal);
 }
 
 /* Scrollbar styling */

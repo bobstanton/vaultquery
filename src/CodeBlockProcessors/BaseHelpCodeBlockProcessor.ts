@@ -1,5 +1,5 @@
 import { App, Component, MarkdownPostProcessorContext, MarkdownRenderer } from 'obsidian';
-import { createHelpRenderContext, renderHelpSchema, renderUnknownDynamicContent } from './HelpRendering';
+import { createHelpRenderContext, renderUnknownDynamicContent } from './HelpRendering';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import type { RenderContext } from '../generated-help/index.generated';
@@ -11,7 +11,7 @@ interface HelpPageModule {
 export class BaseHelpCodeBlockProcessor {
   protected component: Component;
 
-  public constructor(protected app: App, protected plugin: VaultQueryPluginContext, private readonly containerClassName: string, private readonly helpPage: HelpPageModule, private readonly schemaLoadingMessage?: string) {
+  public constructor(protected app: App, protected plugin: VaultQueryPluginContext, private readonly containerClassName: string, private readonly helpPage: HelpPageModule) {
     this.component = new Component();
     this.component.load();
   }
@@ -28,12 +28,6 @@ export class BaseHelpCodeBlockProcessor {
   }
 
   protected renderDynamicContent(container: HTMLElement, key: string): void {
-    if (key === 'schema' && this.schemaLoadingMessage) {
-      this.renderSchema(container, this.schemaLoadingMessage);
-
-      return;
-    }
-
     renderUnknownDynamicContent(container, key);
   }
 
@@ -48,10 +42,6 @@ export class BaseHelpCodeBlockProcessor {
           text: `Failed to load help content: ${getErrorMessage(error)}`
         });
       });
-  }
-
-  protected renderSchema(container: HTMLElement, loadingMessage: string): void {
-    void renderHelpSchema(this.app, this.plugin, this.component, container, loadingMessage);
   }
 
   public unload(): void {
