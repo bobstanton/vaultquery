@@ -69,6 +69,7 @@ export interface ParameterSetOptions {
 }
 
 export interface ParameterControlsOptions {
+  includeNote?: boolean;
   layout?: 'horizontal' | 'vertical';
   collapsed?: boolean;
 }

@@ -467,7 +467,7 @@ export const LINKS_ENTITY = defineEntity<InputLinkData, typeof LINK_COLUMNS>({
 
 const TAG_COLUMNS = {
   tag_name: TEXT,
-  line_number: INT,
+  line_number: INT_NULL,
 } satisfies Record<string, ColumnDef>;
 
 export type InputTagData = NonNullable<IndexNoteData['tags']>[number];
@@ -476,7 +476,7 @@ export const TAGS_ENTITY = defineEntity<InputTagData, typeof TAG_COLUMNS>({
   table: 'tags',
   columns: TAG_COLUMNS,
   normalize: tag => tag,
-  match: matchInOrderByKey(row => row.tag_name),
+  match: matchInOrderByKey(row => JSON.stringify([row.tag_name, row.line_number === null])),
   updateColumns: ['line_number'],
 });
 

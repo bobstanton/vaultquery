@@ -89,6 +89,8 @@ export async function schemaTables(settings: VaultQuerySettings, schema: SchemaV
 
   if (settings.enabledFeatures.indexTags) {
     tables.push({ name: 'tags', columns: TAGS_COLUMNS, isView: false, notes: [] });
+    tables.push({ name: 'note_tags', columns: TAGS_COLUMNS.filter(column => column.name === 'path' || column.name === 'tag_name'), isView: true,
+      notes: ['One row per note and tag across frontmatter and body text. Use tags for edits and line numbers.'] });
   }
 
   if (settings.enabledFeatures.indexLinks) {
@@ -126,7 +128,7 @@ export async function schemaTables(settings: VaultQuerySettings, schema: SchemaV
   }
 
   const views = await schema.getViewNames();
-  const builtInViews = ['notes_with_properties', 'headings_view', 'list_items_view', 'tasks_view', 'table_rows', 'table_columns', 'note_properties'];
+  const builtInViews = ['note_tags', 'notes_with_properties', 'headings_view', 'list_items_view', 'tasks_view', 'table_rows', 'table_columns', 'note_properties'];
   const dynamicViews = views.filter((v: string) => !builtInViews.includes(v));
 
   for (const viewName of dynamicViews) {
@@ -162,7 +164,7 @@ export function disabledSchemaTables(settings: VaultQuerySettings): string[] {
   if (!settings.enabledFeatures.indexLinks) disabledFeatures.push('links');
   if (!settings.enabledFeatures.indexUnresolvedLinks) disabledFeatures.push('unresolved_links');
   if (!settings.enabledFeatures.indexEmbeds) disabledFeatures.push('embeds');
-  if (!settings.enabledFeatures.indexTags) disabledFeatures.push('tags');
+  if (!settings.enabledFeatures.indexTags) disabledFeatures.push('tags', 'note_tags');
   if (!settings.enabledFeatures.indexBlocks) disabledFeatures.push('blocks');
   if (!settings.enabledFeatures.indexListItems) disabledFeatures.push('list_items');
 

@@ -22,16 +22,24 @@ interface ImageStore {
 }
 
 interface ImageVault extends SnapshotVault {
+  loadExifKit: () => Promise<WebAssembly.Module>;
   resourceUrl(file: IndexableFile): string | null;
   open?(file: IndexableFile): Promise<ForwardReader> | undefined;
 }
 
 export class ImageIndexingService extends SnapshotIndexingService<ImageStore, ImageIndexState, IndexedImage, ImageVault> {
-  private readonly parser = new ImageMetadataWorker();
+  private readonly parser: ImageMetadataWorker;
   public constructor(vault: ImageVault, private readonly settings: ImageIndexSettings,
     database: () => ImageStore | undefined, publish: (publication: ImagePublication) => Promise<void>, external: ExternalFileMembership) {
     super(vault, { database, publish, external, batchGrowth: BATCH_GROWTH, readConcurrency: READ_CONCURRENCY,
       publicationIntervalMs: PUBLICATION_INTERVAL_MS, diagnostics: timing => logger.debug('Image indexing phases', timing) });
+    this.parser = new ImageMetadataWorker(vault.loadExifKit);
+  }
+
+  public editImage(buffer: ArrayBuffer, change: import('./ImageWriteStaging').ImageChange): Promise<ArrayBuffer> {
+    if (!this.settings.enableExifKit) throw new Error('Enable exifkit to edit image metadata.');
+
+    return this.parser.edit(buffer, pathExtension(change.path), change);
   }
 
   public get enabled(): boolean { return this.settings.indexImageMetadata; }
@@ -39,7 +47,7 @@ export class ImageIndexingService extends SnapshotIndexingService<ImageStore, Im
   public override dispose(): void { super.dispose(); this.parser.dispose(); }
 
   public selected(path: string): boolean {
-    if (!this.enabled) return false;
+    if (!this.enabled || (!this.settings.enableExifKit && pathExtension(path).toLowerCase() === 'cr3')) return false;
     if (this.external.selects(path)) return isImageExtension(pathExtension(path));
 
     return isIndexableImage(path) && !this.exclusions.matches(path, this.settings.excludePatterns);

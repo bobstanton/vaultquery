@@ -1,5 +1,5 @@
 import { syntaxTree } from '@codemirror/language';
-import { RangeSetBuilder, EditorState, Transaction, Prec } from '@codemirror/state';
+import { RangeSetBuilder, EditorState, Transaction } from '@codemirror/state';
 import type { SyntaxNode } from '@lezer/common';
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate } from '@codemirror/view';
 import { PROVIDER_DEFINITION_LANGUAGES, VAULTQUERY_LANGUAGES, YAML_BLOCK_LANGUAGES } from '../Constants/EditorConstants';
@@ -71,12 +71,6 @@ const codeBlockLineMark = Decoration.line({
 
 interface TokenSink {
   add(start: number, end: number, mark: Decoration): void;
-}
-
-function builderTokenSink(baseOffset: number, builder: RangeSetBuilder<Decoration>): TokenSink {
-  return {
-    add: (start, end, mark) => builder.add(baseOffset + start, baseOffset + end, mark)
-  };
 }
 
 interface DecorationRange {
@@ -312,10 +306,6 @@ function tokenizeTemplateString(text: string, pos: number, sink: TokenSink): num
   return pos;
 }
 
-function tokenizeJavaScript(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>): void {
-  tokenizeJavaScriptTokens(text, builderTokenSink(baseOffset, builder), true);
-}
-
 const CHART_TYPE_VALUES = new Set<string>(CHART_TYPES);
 const CHART_RENDERER_VALUES = new Set<string>(CHART_RENDERERS);
 
@@ -389,7 +379,24 @@ function classifyGenericYamlValue(_key: string, value: string): Decoration {
   return stringMark;
 }
 
-function tokenizeYamlConfigLine(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>, classifyValue: YamlValueClassifier): void {
+function classifyProviderValue(key: string, value: string): Decoration {
+  if (key === 'storage' && /^(disk|memory)$/i.test(value)) return keywordMark;
+  if (key === 'loadmode' && /^(lazy|eager)$/i.test(value)) return keywordMark;
+  if (key === 'refresh' && /^(watch|interval|manual)$/i.test(value)) return keywordMark;
+  if (key === 'storagename') return stringMark;
+
+  return classifyGenericYamlValue(key, value);
+}
+
+function tokenizeYamlConfigLine(text: string, baseOffset: number, builder: RangeSetBuilder<Decoration>, classifyValue: YamlValueClassifier, inlineJson = false): void {
+  const trimmed = text.trimStart();
+
+  if (trimmed.startsWith('#')) {
+    builder.add(baseOffset + text.length - trimmed.length, baseOffset + text.length, commentMark);
+
+    return;
+  }
+
   const entry = parseYamlEntry(text);
 
   if (!entry) return;
@@ -397,7 +404,8 @@ function tokenizeYamlConfigLine(text: string, baseOffset: number, builder: Range
   addYamlEntryScaffold(entry, baseOffset, builder);
   if (!entry.value) return;
 
-  addYamlValue(entry, baseOffset, builder, classifyValue(entry.key, entry.value));
+  if (inlineJson) highlightJsonLine(entry.value, baseOffset + entry.valueStart, builder);
+  else addYamlValue(entry, baseOffset, builder, classifyValue(entry.key, entry.value));
 }
 
 function highlightJsonLine(text: string, offset: number, builder: RangeSetBuilder<Decoration>): void {
@@ -424,20 +432,9 @@ function highlightRemoteLine(text: string, offset: number, builder: RangeSetBuil
     return;
   }
 
-  if (scanned.kind === 'comment') {
-    builder.add(offset + text.length - text.trimStart().length, offset + text.length, commentMark);
+  const inlineJson = scanned.kind === 'entry' && scanned.key === 'body' && scanned.value !== REMOTE_BODY_BLOCK;
 
-    return;
-  }
-
-  const entry = parseYamlEntry(text);
-
-  if (!entry) return;
-  addYamlEntryScaffold(entry, offset, builder);
-  if (!entry.value) return;
-
-  if (scanned.kind === 'entry' && scanned.key === 'body' && scanned.value !== REMOTE_BODY_BLOCK) highlightJsonLine(entry.value, offset + entry.valueStart, builder);
-  else addYamlValue(entry, offset, builder, classifyGenericYamlValue(entry.key, entry.value));
+  tokenizeYamlConfigLine(text, offset, builder, scanned.kind === 'entry' ? classifyProviderValue : classifyGenericYamlValue, inlineJson);
 }
 
 function buildDecorations(view: EditorView): DecorationSet {
@@ -469,11 +466,18 @@ function buildDecorations(view: EditorView): DecorationSet {
           const first = doc.line(currentBlock.openingLine + 1).from;
           const lines = doc.sliceString(first, doc.line(lastLine).to).split('\n');
           const sections = isProviderDefinitionBlock ? [] : findQuerySections(lines, currentBlock.language);
-          const sqlRanges: DecorationRange[] = [];
-          let sqlRangeIndex = 0;
+          const tokenRanges: DecorationRange[] = [];
+          let tokenRangeIndex = 0;
           let sectionIndex = 0;
 
-          if (!isProviderDefinitionBlock) tokenizeSql(lines.slice(0, sections[0].end).join('\n'), rangeTokenSink(first, sqlRanges));
+          if (!isProviderDefinitionBlock) tokenizeSql(lines.slice(0, sections[0].end).join('\n'), rangeTokenSink(first, tokenRanges));
+
+          for (const section of sections) {
+            if (section.name !== 'template') continue;
+            const start = doc.line(currentBlock.openingLine + 1 + section.start).from + section.markerTo;
+
+            tokenizeJavaScriptTokens(lines.slice(section.start, section.end).join('\n').slice(section.markerTo), rangeTokenSink(start, tokenRanges), true);
+          }
 
           for (let number = currentBlock.openingLine + 1; number <= lastLine; number++) {
             const line = doc.line(number);
@@ -492,18 +496,23 @@ function buildDecorations(view: EditorView): DecorationSet {
             }
 
             if (isProviderDefinitionBlock) {
-              tokenizeYamlConfigLine(content, line.from, builder, classifyGenericYamlValue);
+              tokenizeYamlConfigLine(content, line.from, builder, classifyProviderValue);
               continue;
             }
 
             while (sections[sectionIndex + 1]?.start <= lineIndex) sectionIndex++;
             const section = sections[sectionIndex];
 
-            if (section.name === 'body') {
-              while (sqlRanges[sqlRangeIndex]?.to <= line.from) sqlRangeIndex++;
+            const bodyStart = section.start === lineIndex ? section.markerTo : 0;
 
-              for (let index = sqlRangeIndex; index < sqlRanges.length && sqlRanges[index].from < line.to; index++) {
-                const range = sqlRanges[index];
+            if (bodyStart) builder.add(line.from + content.length - content.trimStart().length, line.from + bodyStart, labelMark);
+
+            if (section.name === 'body' || section.name === 'template') {
+              if (line.from === line.to) continue;
+              while (tokenRanges[tokenRangeIndex]?.to <= line.from) tokenRangeIndex++;
+
+              for (let index = tokenRangeIndex; index < tokenRanges.length && tokenRanges[index].from < line.to; index++) {
+                const range = tokenRanges[index];
 
                 builder.add(Math.max(line.from, range.from), Math.min(line.to, range.to), range.mark);
               }
@@ -511,12 +520,7 @@ function buildDecorations(view: EditorView): DecorationSet {
               continue;
             }
 
-            const bodyStart = section.start === lineIndex ? section.markerTo : 0;
-
-            if (bodyStart) builder.add(line.from + content.length - content.trimStart().length, line.from + bodyStart, labelMark);
-
-            if (section.name === 'template') tokenizeJavaScript(content.slice(bodyStart), line.from + bodyStart, builder);
-            else tokenizeYamlConfigLine(content.slice(bodyStart), line.from + bodyStart, builder, section.name === 'config' ? classifyConfigYamlValue : classifyGenericYamlValue);
+            tokenizeYamlConfigLine(content.slice(bodyStart), line.from + bodyStart, builder, section.name === 'config' ? classifyConfigYamlValue : classifyGenericYamlValue);
           }
         }
 
@@ -548,23 +552,6 @@ export const sqlHighlightPlugin = ViewPlugin.fromClass(
     decorations: (v) => v.decorations,
   }
 );
-
-const vaultQueryEditorAttributes = Prec.highest(EditorView.editorAttributes.of({
-  spellcheck: 'false',
-}));
-
-const vaultQueryContentAttributes = Prec.highest(EditorView.contentAttributes.of({
-  spellcheck: 'false',
-  autocorrect: 'off',
-  autocapitalize: 'off',
-  writingsuggestions: 'false',
-  translate: 'no',
-}));
-
-export const vaultQueryEditorAttributesExtension = [
-  vaultQueryEditorAttributes,
-  vaultQueryContentAttributes,
-];
 
 function isInsideVaultqueryBlock(state: EditorState, pos: number): boolean {
   const tree = syntaxTree(state);

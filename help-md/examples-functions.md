@@ -3,295 +3,160 @@ id: examples-functions
 title: Custom Function Examples
 ---
 
-Use `vaultquery-function` to create functions which can be used from queries.
-
 # Custom function examples
 
-> [!important] Requirements
-> **Setting:** **Settings > VaultQuery > Changes and automation > Scripts and triggers > Enable JavaScript SQL functions**.
->
-> **Plugin default:** Off. 
 
-The sample value describes the saved configuration of the VaultQuery demo vault.
+> [!important] Requirements
+> Turn on **Settings > VaultQuery > Changes and automation > Scripts and triggers > Enable JavaScript SQL functions** only for trusted definitions.
 
 ## Text formatting
 
-### Title case
+### Capitalize each word
 
 ~~~vaultquery-function
-function title_case(str) {
-  if (!str) return null;
-  return str.replace(/\w\S*/g, txt =>
-    txt.charAt(0).toUpperCase() + txt.substr(1).toLowerCase()
-  );
+function title_case(text) {
+  return text?.toLowerCase().replace(/(^|\s)\p{L}/gu, s => s.toUpperCase()) ?? null;
 }
 ~~~
 
 ~~~vaultquery
-SELECT title, title_case(title) AS formatted_title
-FROM notes
-ORDER BY title
-LIMIT 10;
+SELECT title_case('dunder mifflin paper company') AS company
 ~~~
 
-### Extract first word
+### First word
 
 ~~~vaultquery-function
 function first_word(text) {
-  if (!text) return null;
-  const match = text.match(/^\s*(\S+)/);
-  return match ? match[1] : null;
+  return text?.match(/\S+/)?.[0] ?? null;
 }
 ~~~
 
 ~~~vaultquery
-SELECT title, first_word(title) AS first_word
+SELECT first_word(title) AS first_name, title
 FROM notes
-ORDER BY title
-LIMIT 10;
+WHERE path LIKE 'Personnel/%'
+ORDER BY first_name
 ~~~
 
-### Word count
-
-~~~vaultquery-function
-function word_count(text) {
-  if (!text) return 0;
-  return text.trim().split(/\s+/).filter(w => w.length > 0).length;
-}
-~~~
-
-~~~vaultquery
-SELECT title, word_count(content) as words
-FROM notes
-ORDER BY word_count(content) DESC
-LIMIT 10
-~~~
-
-### Truncate with ellipsis
+### Truncate with an ellipsis
 
 ~~~vaultquery-function
 function truncate(text, maxLen) {
-  if (!text) return null;
-  if (text.length <= maxLen) return text;
-  return text.substring(0, maxLen - 3) + '...';
+  if (text == null || !Number.isInteger(maxLen) || maxLen < 0) return null;
+  const chars = Array.from(text);
+  if (chars.length <= maxLen) return text;
+  if (maxLen <= 3) return '.'.repeat(maxLen);
+  return chars.slice(0, maxLen - 3).join('') + '...';
 }
 ~~~
 
 ~~~vaultquery
 SELECT title, truncate(title, 20) AS short_title
 FROM notes
+WHERE length(title) > 20
 ORDER BY title
-LIMIT 10;
+LIMIT 10
 ~~~
 
-### Remove Markdown
+### Strip common Markdown formatting
 
 ~~~vaultquery-function
 function strip_markdown(text) {
-  if (!text) return null;
+  if (text == null) return null;
   return text
-    .replace(/\*\*(.+?)\*\*/g, '$1')
-    .replace(/\*(.+?)\*/g, '$1')
-    .replace(/\[\[(.+?)\]\]/g, '$1')
-    .replace(/\[(.+?)\]\(.+?\)/g, '$1')
-    .replace(/^#+\s*/gm, '')
-    .replace(/^[-*]\s*/gm, '');
+    .replace(/^(?:#{1,6}|[-*+])[ \t]+/gm, '')
+    .replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_, target, alias) => alias ?? target)
+    .replace(/\[([^\]\n]+)\]\([^)]+\)/g, '$1')
+    .replace(/(\*{1,2})([^*\n]+)\1/g, '$2');
 }
 ~~~
 
 ~~~vaultquery
-SELECT strip_markdown('# **Scranton** and *Schrute Farms*') AS plain_text;
+SELECT strip_markdown('# **Scranton** and *Schrute Farms*') AS plain_text
 ~~~
 
-## Numeric utilities
+## Tasks
 
-### Clamp value
-
-~~~vaultquery-function
-function clamp(value, min, max) {
-  if (value === null) return null;
-  return Math.min(Math.max(value, min), max);
-}
-~~~
-
-~~~vaultquery
-SELECT
-  clamp(-5, 0, 100) AS below_range,
-  clamp(42, 0, 100) AS within_range,
-  clamp(120, 0, 100) AS above_range;
-~~~
-
-### Round to decimal places
-
-~~~vaultquery-function
-function round_to(value, decimals) {
-  if (value === null) return null;
-  const factor = Math.pow(10, decimals || 0);
-  return Math.round(value * factor) / factor;
-}
-~~~
-
-~~~vaultquery
-SELECT
-  round_to(123.4567, 2) AS two_decimal_places,
-  round_to(123.4567, 0) AS nearest_integer;
-~~~
-
-### Percentage
+### Percentage by status
 
 ~~~vaultquery-function
 function percentage(part, total) {
-  if (part === null || total === null || total === 0) return null;
-  return Math.round((part / total) * 100);
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total === 0) return null;
+  return Math.round(100 * part / total);
 }
 ~~~
 
 ~~~vaultquery
-SELECT
-  status,
-  COUNT(*) as count,
-  percentage(COUNT(*), (SELECT COUNT(*) FROM tasks)) || '%' as pct
+SELECT status, COUNT(*) AS tasks,
+       percentage(COUNT(*), SUM(COUNT(*)) OVER ()) AS percent
 FROM tasks
 GROUP BY status
 ~~~
 
-## Date calculations
+### Custom priority markers
 
-### Days until date
-
-~~~vaultquery-function
-function days_until(dateStr) {
-  if (!dateStr) return null;
-  const target = new Date(dateStr);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  return Math.ceil((target - today) / (1000 * 60 * 60 * 24));
-}
-~~~
-
-~~~vaultquery
-SELECT task_text, due_date, days_until(due_date) as days_left
-FROM tasks
-WHERE due_date IS NOT NULL AND days_until(due_date) >= 0
-ORDER BY days_until(due_date)
-~~~
-
-### Days since date
-
-~~~vaultquery-function
-function days_since(dateStr) {
-  if (!dateStr) return null;
-  const past = new Date(dateStr);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  return Math.floor((today - past) / (1000 * 60 * 60 * 24));
-}
-~~~
-
-~~~vaultquery
-SELECT days_since('2020-01-01T00:00:00') AS days_since_start;
-~~~
-
-### Week number
-
-~~~vaultquery-function
-function week_number(dateStr) {
-  if (!dateStr) return null;
-  const date = new Date(dateStr);
-  const start = new Date(date.getFullYear(), 0, 1);
-  const days = Math.floor((date - start) / (1000 * 60 * 60 * 24));
-  return Math.ceil((days + start.getDay() + 1) / 7);
-}
-~~~
-
-~~~vaultquery
-SELECT week_number('2026-01-15T00:00:00') AS week;
-~~~
-
-## Tag and metadata
-
-### Extract priority from text
+Use `tasks.priority` for indexed priorities. This function recognizes custom markers such as `!high`, `@medium` and `#urgent`.
 
 ~~~vaultquery-function
 function extract_priority(text) {
-  if (!text) return null;
-  const match = text.match(/[!@#]\s*(high|medium|low|urgent)/i);
-  return match ? match[1].toLowerCase() : null;
+  const match = text?.match(/(?:^|\s)[!@#](high|medium|low|urgent)(?![\w/-])/i);
+  return match?.[1].toLowerCase() ?? null;
 }
 ~~~
 
 ~~~vaultquery
-SELECT extract_priority('!high Call the client') AS priority;
+SELECT extract_priority('!high Call the client') AS priority
 ~~~
 
-### Has hashtag
+## Built-in SQL alternatives
 
-~~~vaultquery-function
-function has_tag(text, tag) {
-  if (!text || !tag) return 0;
-  const pattern = new RegExp('#' + tag + '\\b', 'i');
-  return pattern.test(text) ? 1 : 0;
-}
+These queries run with JavaScript SQL functions disabled.
+
+### Clamp and round
+
+~~~vaultquery
+SELECT min(100, max(0, 120)) AS clamped, round(123.4567, 2) AS rounded
+~~~
+
+### Days until or since a date (UTC)
+
+~~~vaultquery
+SELECT task_text, due_date, days_until_due
+FROM tasks_view
+WHERE due_date IS NOT NULL
+ORDER BY due_date
 ~~~
 
 ~~~vaultquery
-SELECT title, path
-FROM notes
-WHERE has_tag(content, 'important') = 1
+SELECT CAST(julianday(date('now')) - julianday('2005-03-24') AS INTEGER) AS days_since_start
 ~~~
 
-### Extract all hashtags
-
-~~~vaultquery-function
-function extract_tags(text) {
-  if (!text) return null;
-  const tags = text.match(/#[^\s\u2000-\u206F\u2E00-\u2E7F'!"#$%&()*+,.:;<=>?@^`{|}~[\]\\]+/g);
-  return tags ? tags.join(' ') : null;
-}
-~~~
+### ISO week
 
 ~~~vaultquery
-SELECT extract_tags('Call #sales about #paper-orders') AS tags;
+SELECT strftime('%G-W%V', '2005-09-20') AS week
 ~~~
 
-## JSON handling
+### Tags on notes with a specific tag
 
-### Get JSON property
-
-~~~vaultquery-function
-function json_get(jsonStr, key) {
-  if (!jsonStr || !key) return null;
-  try {
-    const obj = JSON.parse(jsonStr);
-    return obj[key] ?? null;
-  } catch {
-    return null;
-  }
-}
-~~~
+`note_tags` includes frontmatter and inline tags once per note.
 
 ~~~vaultquery
-SELECT
-  json_get('{"branch":"Scranton","employees":12}', 'branch') AS branch,
-  json_get('{"branch":"Scranton","employees":12}', 'employees') AS employees;
+SELECT path, group_concat(tag_name, ' ') AS tags
+FROM note_tags
+GROUP BY path
+HAVING MAX(tag_name = '#sales')
 ~~~
 
-### Get nested JSON property
-
-~~~vaultquery-function
-function json_path(jsonStr, path) {
-  if (!jsonStr || !path) return null;
-  try {
-    const obj = JSON.parse(jsonStr);
-    return path.split('.').reduce((o, k) => o?.[k], obj) ?? null;
-  } catch {
-    return null;
-  }
-}
-~~~
+### JSON properties
 
 ~~~vaultquery
-SELECT json_path(row_json, 'Status') as status
+SELECT json_extract(row_json, '$.Status') AS status, COUNT(*) AS row_count
 FROM table_rows
-WHERE json_path(row_json, 'Status') = 'Active'
+WHERE status IS NOT NULL
+GROUP BY status
+~~~
+
+~~~vaultquery
+SELECT json_extract('{"branch":{"name":"Scranton"}}', '$.branch.name') AS branch
 ~~~

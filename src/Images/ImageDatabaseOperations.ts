@@ -1,3 +1,5 @@
+import { stageImageWrites } from './ImageWriteStaging';
+import type { SqlParameter } from '../Database/QueryValues';
 import { SnapshotTable, SnapshotTableOperations } from '../OtherFiles/SnapshotTable';
 import type { SnapshotMirror } from '../OtherFiles/SnapshotTable';
 import type { Database } from 'sql.js';
@@ -40,6 +42,16 @@ export function ensureImageSchema(db: Database): void {
 export class ImageDatabaseOperations extends SnapshotTableOperations<ImageIndexState, IndexedImage> {
   public constructor(db: Database, invalidateStatements: () => void) {
     super(TABLE, db, invalidateStatements);
+  }
+
+  public stageWrites(sql: string, params: SqlParameter[]) {
+    this.invalidateStatements();
+
+    try {
+      return stageImageWrites(this.db, sql, params, TABLE.guards);
+    } finally {
+      this.invalidateStatements();
+    }
   }
 }
 

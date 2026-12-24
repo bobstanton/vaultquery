@@ -78,6 +78,9 @@ export const VAULTQUERY_FUNCTION_SIGNATURES: readonly SqlFunctionSignature[] = [
 
   { name: 'geo_lat', args: ['text'], detail: 'Latitude from lat,lng or lat lng text; NULL for invalid coordinates', scope: 'query' },
   { name: 'geo_lng', args: ['text'], detail: 'Longitude from lat,lng or lat lng text; NULL for invalid coordinates', scope: 'query' },
+  { name: 'geo_within_radius', args: ['lat', 'lng', 'centerLat', 'centerLng', 'radius'], detail: 'Alias for geo_within_radius_km. Bare numbers use kilometers.', scope: 'query' },
+  { name: 'geo_within_radius_km', args: ['lat', 'lng', 'centerLat', 'centerLng', 'radius'], detail: 'Within a radius in kilometers or with units such as 1mi', scope: 'query' },
+  { name: 'geo_within_radius_mi', args: ['lat', 'lng', 'centerLat', 'centerLng', 'radius'], detail: 'Within a radius in miles or with units such as 500m', scope: 'query' },
   { name: 'geo_distance_mi', args: ['lat1', 'lng1', 'lat2', 'lng2'], detail: 'Great-circle distance in miles', scope: 'query' },
   { name: 'geo_distance_km', args: ['lat1', 'lng1', 'lat2', 'lng2'], detail: 'Great-circle distance in kilometers', scope: 'query' },
 
@@ -93,6 +96,7 @@ export const VAULTQUERY_FUNCTION_SIGNATURES: readonly SqlFunctionSignature[] = [
   { name: 'vq_debounce', args: ['key', 'ms'], detail: 'Return 1 on the first call, then after ms milliseconds since the last accepted call for that key', scope: 'trigger' },
   { name: 'vq_defer', args: ['key', 'ms'], detail: 'Call first to delay queued actions until ms milliseconds after the last call for this key', scope: 'trigger' },
 
+  { name: 'vq_move_completed_tasks', args: ['path', 'line_number'], detail: 'Move checked tasks below unfinished tasks in the same list', scope: 'trigger' },
   { name: 'vq_complete_task', args: ['path', 'line_number'], detail: 'Set status to DONE; preserve task text and metadata', scope: 'trigger' },
   { name: 'vq_uncomplete_task', args: ['path', 'line_number'], detail: 'Set status to TODO; preserve task text and metadata', scope: 'trigger' },
   { name: 'vq_set_task_status', args: ['path', 'line_number', 'status'], detail: 'Accepts TODO, DONE, IN_PROGRESS or CANCELLED', scope: 'trigger' },

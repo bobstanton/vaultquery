@@ -1,6 +1,7 @@
-import { hasPlaceholders, type TemplateRenderer } from 'placeholder-resolver/core';
+import { resolveProviderIdentifier } from './ProviderIdentifiers';
+import type { TemplateRenderer } from 'placeholder-resolver/core';
 import { REMOTE_BLOCK_LANGUAGES } from '../Constants/RemoteDataLanguages';
-import { noteTextResolver } from '../Services/NoteText';
+import { hasNotePlaceholders, noteTextResolver } from '../Services/NoteText';
 import type { ResolveNoteText } from '../Services/NoteText';
 import { sha256Hex, sha256HexOfText } from '../utils/Sha256';
 import { decodeDataFileBytes } from '../Tabular/TabularByteDecoder';
@@ -35,16 +36,16 @@ const URL_PLACEMENT = 'Remote URL placeholders belong in path segments or query 
 
 function remoteBlockKeys(format: DataFileFormat): ProviderDefinitionCompletionItem[] {
   return [
-    { label: 'id', detail: 'Required; starts with a letter; letters, digits and underscores only' },
+    { label: 'id', detail: 'Required identifier starting with a letter. Use letters, digits and underscores only' },
     { label: 'url', detail: `HTTPS ${format.toUpperCase()} address` },
-    { label: 'table', detail: `Defaults to remote_${format}_<id>` },
-    { label: 'cache', detail: 'Cache duration such as 30m, 2h, 7d or 1w; defaults to 1h' },
+    { label: 'table', detail: 'Table name used in SQL queries' },
+    { label: 'cache', detail: 'How long downloaded data stays fresh' },
     { label: 'loadMode', detail: 'When to download the source' },
     { label: 'headers', detail: 'Indented HTTP request headers' },
-    { label: 'method', detail: 'Defaults to GET' },
+    { label: 'method', detail: 'HTTP request method' },
     { label: 'body', detail: 'JSON input for POST requests' },
-    { label: 'paging', detail: 'Indented offset, page or cursor query parameter' },
-    ...(format === 'json' ? [{ label: 'rowProperty', detail: 'Top-level property containing a row or an array of rows' }] : []),
+    { label: 'paging', detail: 'Pagination settings for multi-page responses' },
+    ...(format === 'json' ? [{ label: 'rowProperty', detail: 'Property path containing a row or an array of rows' }] : []),
   ];
 }
 
@@ -164,10 +165,10 @@ const renderUrlSuffix: TemplateRenderer = (strings, substitutions) => {
 };
 
 async function resolveRemoteUrl(template: string, resolve: ResolveNoteText): Promise<string> {
-  if (!hasPlaceholders(template)) return remoteSourceUrl(template).href;
+  if (!hasNotePlaceholders(template)) return remoteSourceUrl(template).href;
   const origin = /^https:\/\/[^/?#\\]+/i.exec(template)?.[0];
 
-  if (!origin || hasPlaceholders(origin) || /[\s\p{Cc}]/u.test(origin) || template.includes('\0')) throw new Error(URL_PLACEMENT);
+  if (!origin || hasNotePlaceholders(origin) || /[\s\p{Cc}]/u.test(origin) || template.includes('\0')) throw new Error(URL_PLACEMENT);
   remoteSourceUrl(origin);
   const suffix = await resolve(template.slice(origin.length), undefined, renderUrlSuffix);
 
@@ -212,23 +213,24 @@ export async function parseRemoteDataDefinition(source: string, format: DataFile
   const label = format.toUpperCase();
   const fields = readRemoteBlock(source, format);
   const { values } = fields;
-  const id = values.get('id') ?? '';
+  const id = await resolveProviderIdentifier(values.get('id') ?? '', resolve);
 
   if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(id)) throw new Error(`Remote ${label} id must start with a letter and contain only letters, digits, and underscores.`);
   const prefix = `remote_${format}`;
-  const table = values.get('table') ?? `${prefix}_${id}`;
+  const table = await resolveProviderIdentifier(values.get('table') ?? `${prefix}_${id}`, resolve);
 
   validateSnapshotTableName(table);
   if (new RegExp(`^${prefix}$`, 'i').test(table)) throw new Error(`The ${prefix} table name is reserved.`);
   const url = await resolveRemoteUrl(values.get('url') ?? '', resolve);
-  const age = parseDuration((values.get('cache') ?? '1h').trim().toLowerCase());
+  const age = parseDuration((await resolve(values.get('cache') ?? '1h')).trim().toLowerCase());
 
   if (age === null || age <= 0) throw new Error(`Remote ${label} cache must be a positive duration such as 30m, 1h, or 2d.`);
   const cacheDurationMs = Math.round(age);
 
   if (!Number.isSafeInteger(cacheDurationMs) || cacheDurationMs <= 0 || !Number.isSafeInteger(Date.now() + cacheDurationMs)) throw new Error(`Remote ${label} cache is outside the supported range.`);
   const loadMode = values.get('loadMode');
-  const rowProperty = values.get('rowProperty');
+  const property = values.get('rowProperty');
+  const rowProperty = property === undefined ? undefined : await resolve(property);
   const method = (values.get('method') ?? 'GET').toUpperCase();
 
   if (loadMode !== undefined && loadMode !== 'eager' && loadMode !== 'lazy') throw new Error(`Remote ${label} loadMode must be eager or lazy.`);
@@ -290,7 +292,19 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
 
         return { ...definition, request };
       },
-      completions: { keys: remoteBlockKeys(format), nestedKeys: { headers: [], paging: pagingKeys(format) }, values: { method: [{ label: 'GET', detail: 'Default' }, { label: 'POST' }], loadMode: [{ label: 'eager', detail: 'During indexing' }, { label: 'lazy', detail: 'On first query' }], cache: [{ label: '1h', detail: 'Default' }, { label: '30m' }, { label: '1d' }] } },
+      completions: {
+        keys: remoteBlockKeys(format),
+        nestedKeys: { headers: [], paging: pagingKeys(format) },
+        values: {
+          method: [{ label: 'GET', detail: 'Request data without a body (default)' }, { label: 'POST', detail: 'Send a JSON request body' }],
+          loadMode: [{ label: 'eager', detail: 'During indexing (default)' }, { label: 'lazy', detail: 'On first query' }],
+          cache: [
+            { label: '1h', detail: 'One hour (default)' },
+            { label: '30m', detail: 'Thirty minutes' },
+            { label: '1d', detail: 'One day' },
+          ],
+        },
+      },
     },
     refresh: async context => {
       const table = context.requestedTables?.[0];
@@ -363,6 +377,11 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
         rejectWrongDocument(response.bytes, format);
 
         const document = decodeDataFileBytes(response.bytes, table, format, limits, { rowProperty: request.rowProperty, emptyColumns: previous?.columns ?? [] });
+
+        if (document.format.kind === 'json' && document.format.single && !request.rowProperty && document.columns.length === 1 && /^errors?$/.test(document.columns[0].name)) {
+          throw new Error('The endpoint returned a JSON error document.');
+        }
+
         const revision = await sha256Hex(response.bytes);
 
         if (previous?.revision === revision) return { tables: {}, unchangedSnapshots: [{ ...metadata, asOf: previous.asOf, revision }] };

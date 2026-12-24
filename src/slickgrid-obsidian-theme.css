@@ -134,6 +134,36 @@
     background: var(--background-modifier-active);
 }
 
+.vaultquery-data-grid .slick-cell.vaultquery-editable {
+    cursor: text;
+}
+
+.vaultquery-data-grid .slick-row.active.vaultquery-editing-row {
+    background: color-mix(in srgb, var(--color-blue, #3490dc) 11%, var(--background-primary));
+}
+
+.vaultquery-data-grid .slick-cell.active.editable {
+    background: var(--background-primary);
+    box-shadow: var(--slick-cell-editable-box-shadow, inset 0 0 0 2px var(--color-blue, #3490dc));
+    border: 0;
+    border-radius: 0;
+}
+
+.vaultquery-data-grid .slick-cell.editable input.editor-text {
+    display: block;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    outline: none;
+    box-shadow: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+}
+
 .vaultquery-data-grid :is(.vaultquery-grid-toggle, .vaultquery-tree-leaf) {
     display: inline-block;
     flex: none;
@@ -204,6 +234,7 @@
 
 /* Viewport */
 .vaultquery-data-grid .slick-viewport {
+    cursor: default;
     background: var(--vaultquery-table-background);
     border: none;
     height: 100%;
@@ -347,6 +378,7 @@
 
 /* Column resizing handle */
 .vaultquery-data-grid .slick-resizable-handle {
+    touch-action: none;
     width: 4px;
     right: 0;
     cursor: col-resize;
@@ -386,14 +418,6 @@
     outline: none;
 }
 
-/* Subgrid styling (for nested/expandable rows) */
-.vaultquery-subgrid .vaultquery-data-grid {
-    border: none;
-    border-radius: 0;
-    min-height: 200px;
-    max-height: 400px;
-}
-
 /* Current/proposed column styling for write previews */
 .vaultquery-data-grid .slick-header-column.vaultquery-current-column {
     background: var(--background-modifier-hover);
@@ -401,4 +425,8 @@
 
 .vaultquery-data-grid .slick-header-column.vaultquery-proposed-column {
     background: var(--background-modifier-hover);
+}
+
+.vaultquery-data-grid.slick-docking-horizontal-scroll-proxy .slick-viewport {
+    touch-action: pan-y pinch-zoom;
 }

@@ -1,3 +1,4 @@
+import { jsonSourceName } from './JsonViews';
 import { isDataFilePath } from './TabularTableOwnership';
 import { isAbsoluteRootPath } from '../External/ExternalRootSettings';
 import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
@@ -38,7 +39,7 @@ export interface PreparedCsvWrite {
 export function csvWriteTarget(sql: string): string | null {
   const statements = splitSqlStatements(sql);
   const targets = statements.map(extractDmlTargetTable);
-  const target = targets.find((path): path is string => path !== null && isDataFilePath(path));
+  const target = targets.find((path): path is string => path !== null && isDataFilePath(jsonSourceName(path)));
 
   if (!target) return null;
 
@@ -59,7 +60,7 @@ export function csvWriteTarget(sql: string): string | null {
     }
   }
 
-  return target;
+  return jsonSourceName(target);
 }
 
 export class CsvWriteService {
@@ -111,7 +112,7 @@ export class CsvWriteService {
         original: document.source, output, outputRevision } satisfies PreparedCsvWrite, assertAccess);
 
       const decorate = (result: PreviewResult): void => {
-        result.dataFileColumns = columnNames(document.columns);
+        result.dataFileColumns ??= columnNames(document.columns);
         result.multiResults?.forEach(decorate);
       };
 

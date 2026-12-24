@@ -4,13 +4,67 @@ export { EventRef } from 'obsidian';
 type QueryValue = string | number | boolean | null | Uint8Array;
 type SqlParameter = number | string | Uint8Array | null;
 
+interface AttachedDatabaseOptions {
+    id: string;
+    path: string;
+    loadMode?: 'lazy' | 'eager';
+    refresh?: 'watch' | 'interval' | 'manual';
+    refreshMinutes?: number;
+}
+interface AttachedDatabaseSchema {
+    name: string;
+    type: 'table' | 'view';
+    columns: {
+        name: string;
+        type: string;
+    }[];
+    indexes: {
+        name: string;
+        unique: boolean;
+        columns: string[];
+    }[];
+}
+interface AttachedDatabaseStatus extends Required<AttachedDatabaseOptions> {
+    state: 'pending' | 'loading' | 'ready' | 'error';
+    sourcePath?: string;
+    bytes?: number;
+    tableCount?: number;
+    lastRefreshAt?: number;
+    error?: string;
+}
+interface AttachedDatabaseRegistration {
+    refresh(): Promise<void>;
+    unregister(): void;
+}
+interface AttachedDatabaseChange {
+    id: string;
+    tables: string[];
+}
+
+interface TemplateSubstitution {
+    readonly value: unknown;
+    readonly text: string;
+    readonly directHelper?: string;
+}
+type TemplateRenderer = (strings: readonly string[], substitutions: readonly TemplateSubstitution[]) => string;
+
+type ResolveNoteText = (text: string, format?: (value: string) => string, render?: TemplateRenderer) => Promise<string>;
+
 interface CsvFormat {
     readonly kind: 'csv';
     readonly bom: boolean;
     readonly newline: '\n' | '\r\n';
     readonly terminalNewline: boolean;
 }
+interface JsonArrayView {
+    readonly steps: string[][];
+    readonly wrapper?: boolean;
+    readonly suffix?: number;
+    readonly fields: string[];
+}
 interface JsonFormat {
+    readonly arrays?: JsonArrayView[];
+    readonly single?: boolean;
     readonly kind: 'json';
     readonly bom: boolean;
     readonly indent: string;
@@ -37,52 +91,12 @@ interface TabularDocument<Format extends TabularFormat = TabularFormat> {
     readonly format: Format;
     readonly source: string;
     readonly sourceBytes: number;
+    readonly wrapper?: string;
 }
 interface TabularParseLimits {
     readonly maxFileBytes: number;
     readonly maxColumns: number;
 }
-
-type Row = Record<string, unknown>;
-type SqlAndParams = {
-    sql: string;
-    params?: SqlParameter[];
-};
-type PreviewResult = {
-    op: "insert" | "update" | "delete" | "multi";
-    table: string;
-    pkCols: string[];
-    ids: unknown[][];
-    rowids?: number[];
-    before: Row[];
-    after: Row[];
-    sqlToApply: SqlAndParams[];
-    multiResults?: PreviewResult[];
-    planId?: string;
-    dataFileColumns?: readonly string[];
-};
-
-declare const DATA_FILE_STATUSES: readonly ["ready", "unvalidated", "unavailable"];
-interface IndexedDataFile {
-    readonly path: string;
-    readonly relationName: string | null;
-    readonly columns: readonly TabularColumn[];
-    readonly revision: string;
-    readonly mtime: number;
-    readonly sourceBytes: number;
-    readonly format: TabularFormat | null;
-    readonly status: typeof DATA_FILE_STATUSES[number];
-    readonly error: string | null;
-}
-
-interface TemplateSubstitution {
-    readonly value: unknown;
-    readonly text: string;
-    readonly directHelper?: string;
-}
-type TemplateRenderer = (strings: readonly string[], substitutions: readonly TemplateSubstitution[]) => string;
-
-type ResolveNoteText = (text: string, format?: (value: string) => string, render?: TemplateRenderer) => Promise<string>;
 
 interface ParameterRange {
     min: number;
@@ -121,6 +135,14 @@ interface ProviderIndexDefinition {
     name: string;
     columns: string[];
     unique?: boolean;
+    noCase?: boolean;
+}
+interface ProviderForeignKeyDefinition {
+    columns: string[];
+    references: {
+        table: string;
+        columns: string[];
+    };
 }
 interface ProviderTableDefinition {
     name: string;
@@ -128,6 +150,8 @@ interface ProviderTableDefinition {
     columns: ProviderColumnDefinition[];
     primaryKey: string[];
     indexes?: ProviderIndexDefinition[];
+    foreignKeys?: ProviderForeignKeyDefinition[];
+    retiredIndexes?: ProviderIndexDefinition[];
     defaultStaleAfterMs?: number;
 }
 type ProviderLoadMode = 'eager' | 'lazy';
@@ -169,6 +193,7 @@ interface ProviderRefreshContext<Request = Record<string, unknown>> {
     request: Request;
     existingStatus: TableProviderStatus[];
     existingSnapshots?: ProviderExistingSnapshot[];
+    forceRefresh?: boolean;
     signal?: AbortSignal;
 }
 interface ProviderSnapshotMetadata {
@@ -184,6 +209,9 @@ interface ProviderExistingSnapshot extends ProviderSnapshotMetadata {
     columns?: readonly TabularColumn[];
 }
 interface ProviderTableSnapshot extends ProviderSnapshotMetadata {
+    indexes?: ProviderIndexDefinition[];
+    foreignKeys?: ProviderForeignKeyDefinition[];
+    maxSnapshotBytes?: number | null;
     kind: 'table';
     document: TabularDocument;
 }
@@ -223,6 +251,9 @@ interface TableProviderRegistration {
     }>;
 }
 interface TableProviderStatus {
+    storage?: 'disk' | 'memory';
+    storageName?: string;
+    storageBytes?: number;
     providerId: string;
     displayName: string;
     tableName: string;
@@ -244,6 +275,38 @@ interface IndexedProviderDefinitionBlock {
     source: string;
     blockIndex: number;
     blockHash: string;
+}
+
+type Row = Record<string, unknown>;
+type SqlAndParams = {
+    sql: string;
+    params?: SqlParameter[];
+};
+type PreviewResult = {
+    op: "insert" | "update" | "delete" | "multi";
+    table: string;
+    pkCols: string[];
+    ids: unknown[][];
+    rowids?: number[];
+    before: Row[];
+    after: Row[];
+    sqlToApply: SqlAndParams[];
+    multiResults?: PreviewResult[];
+    planId?: string;
+    dataFileColumns?: readonly string[];
+};
+
+declare const DATA_FILE_STATUSES: readonly ["ready", "unvalidated", "unavailable"];
+interface IndexedDataFile {
+    readonly path: string;
+    readonly relationName: string | null;
+    readonly columns: readonly TabularColumn[];
+    readonly revision: string;
+    readonly mtime: number;
+    readonly sourceBytes: number;
+    readonly format: TabularFormat | null;
+    readonly status: typeof DATA_FILE_STATUSES[number];
+    readonly error: string | null;
 }
 
 type ExternalRefreshMode = 'watch' | 'interval' | 'manual';
@@ -289,9 +352,20 @@ interface IndexingStats {
   }>;
 }
 
+interface SnapshotTimings {
+    templateMs?: number;
+    prepareMs?: number;
+    mirrorSyncMs?: number;
+    providerReadyMs?: number;
+    databaseMs?: number;
+    workerQueueMs?: number;
+    workerSqlMs?: number;
+}
 interface QueryIterationOptions {
     signal?: AbortSignal;
     snapshot?: boolean;
+    snapshotTimings?: SnapshotTimings;
+    onSnapshotRead?: () => void;
 }
 declare class QueryIterationInvalidatedError extends Error {
     constructor();
@@ -392,6 +466,7 @@ interface ParameterSetOptions {
     origin?: object;
 }
 interface ParameterControlsOptions {
+    includeNote?: boolean;
     layout?: 'horizontal' | 'vertical';
     collapsed?: boolean;
 }
@@ -429,6 +504,18 @@ interface VaultQueryParameterAPI {
     openScope(request: ParameterScopeRequest): Promise<ParameterScope>;
 }
 
+interface WatchQueryOptions {
+    sourcePath?: string;
+    onResults(rows: QueryResult[], signal: AbortSignal): void | Promise<void>;
+    onError(error: unknown): void;
+}
+interface QuerySubscription {
+    refresh(): void;
+    pause(): void;
+    resume(): void;
+    dispose(): void;
+}
+
 interface SchemaColumnDoc {
     name: string;
     type: string;
@@ -447,11 +534,13 @@ interface SchemaTable {
 }
 
 interface AutocompleteSchemaRelationInfo {
+    database?: string;
     name: string;
     type: 'table' | 'view';
     description?: string;
 }
 interface AutocompleteSchemaColumnInfo {
+    database?: string;
     relation: string;
     name: string;
     type: string;
@@ -660,7 +749,14 @@ interface IVaultQueryAPI {
     getTableProviderStatus(providerId?: string): Promise<TableProviderStatus[]>;
     getQueryProviderStatus(sql: string): Promise<TableProviderStatus[]>;
     getProviderDefinitionCompletions(language: string): ProviderDefinitionCompletionConfig | null;
+    registerDatabase(options: AttachedDatabaseOptions): Promise<AttachedDatabaseRegistration>;
+    getDatabases(): AttachedDatabaseStatus[];
+    getDatabaseSchema(id: string): Promise<AttachedDatabaseSchema[]>;
+    getDatabaseStatus(id: string): AttachedDatabaseStatus | undefined;
+    refreshDatabase(id: string): Promise<void>;
+    clearProviderDiskStorage(): Promise<void>;
     getQueryRelations(sql: string): Promise<QueryRelations>;
+    watchQuery(sql: string, options: WatchQueryOptions): QuerySubscription;
     /**
      * Preview an INSERT, UPDATE, or DELETE without committing it.
      */
@@ -674,6 +770,9 @@ interface IVaultQueryAPI {
      */
     on(event: 'file-indexed', callback: (event: FileIndexedEvent) => void): EventRef;
     on(event: 'files-indexed', callback: (event: FilesIndexedEvent) => void): EventRef;
+    on(event: 'index-sweep-complete', callback: (event: {
+        table: string;
+    }) => void): EventRef;
     /**
      * Fired after one file has been removed from the index.
      */
@@ -693,12 +792,25 @@ interface IVaultQueryAPI {
     /**
      * Fired after a third-party provider table refresh has been materialized.
      */
+    on(event: 'database-changed', callback: (event: AttachedDatabaseChange) => void): EventRef;
     on(event: 'provider-tables-changed', callback: (event: ProviderTablesChangedEvent) => void): EventRef;
     on(event: 'external-roots-changed', callback: (event: ExternalRootsChangedEvent) => void): EventRef;
     /**
      * Remove a listener returned from `on()`.
      */
     off(ref: EventRef): void;
+}
+
+declare const PROVIDER_WAIT_CEILING_MS = 30000;
+declare function isProviderTableArriving(status: TableProviderStatus | undefined, waitedMs: number): boolean;
+declare class ProviderSnapshotUnavailableError extends Error {
+    readonly tableName?: string | undefined;
+    providerWait?: {
+        tableName: string;
+        timeoutMs: number;
+        status: TableProviderStatus;
+    };
+    constructor(message: string, tableName?: string | undefined);
 }
 
 /**
@@ -816,5 +928,5 @@ interface VaultQueryPlugin {
     api: IVaultQueryAPI;
 }
 
-export { FilePreviewStaleError, FileWriteApplyError, QueryIterationInvalidatedError, VAULTQUERY_API_READY_EVENT, declareVaultQueryProviderBlockLanguages, getVaultQueryAPI, isVaultQueryEnabled, registerVaultQueryTableProviders, retainsRows, waitForVaultQueryAPI };
-export type { AutocompleteSchemaColumnInfo, AutocompleteSchemaRelationInfo, AutocompleteSchemaShape, CsvFormat, DataFileFormat, DatabaseHealth, DatabaseLostEvent, DatabaseRestoredEvent, ExternalRoot, ExternalRootFailure, ExternalRootState, ExternalRootStatus, ExternalRootsChangedEvent, FileIndexedEvent, FileIndexedSource, FileRemovedEvent, FileWritePhase, FilesIndexedEvent, IVaultQueryAPI, IndexedProviderDefinitionBlock, IndexingStats, JsonFormat, ManagedVaultQueryTableProviderRegistration, NoteSource, ParameterChange, ParameterControlContext, ParameterControlExtension, ParameterControlsOptions, ParameterDefinition, ParameterDisplay, ParameterDraft, ParameterKeyExtension, ParameterKeyInfo, ParameterRange, ParameterScale, ParameterScope, ParameterScopeRequest, ParameterSetOptions, ParameterTypeExtension, ParameterValue, PreviewResult, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderExistingSnapshot, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, QueryIterationOptions, QueryMirrorStatus, QueryRelations, QueryResult, QueryTemplateOptions, QueryValue, RegisterVaultQueryTableProvidersOptions, RenderedParameterControls, SchemaColumnDoc, SchemaTable, SqlCompletionItem, SqlCompletionRequest, SqlCompletionResult, SqlHighlightKind, SqlHighlightToken, TableProviderRegistration, TableProviderStatus, TabularColumn, TabularColumnType, TabularDocument, TabularFormat, TabularParseLimits, TabularValue, VaultIndexedEvent, VaultQueryAppLike, VaultQueryCapabilities, VaultQueryParameterAPI, VaultQueryPlugin, VaultQueryProviderRegistrationLogger, VaultQueryTableProvider, WaitForAPIOptions };
+export { FilePreviewStaleError, FileWriteApplyError, PROVIDER_WAIT_CEILING_MS, ProviderSnapshotUnavailableError, QueryIterationInvalidatedError, VAULTQUERY_API_READY_EVENT, declareVaultQueryProviderBlockLanguages, getVaultQueryAPI, isProviderTableArriving, isVaultQueryEnabled, registerVaultQueryTableProviders, retainsRows, waitForVaultQueryAPI };
+export type { AttachedDatabaseChange, AttachedDatabaseOptions, AttachedDatabaseRegistration, AttachedDatabaseSchema, AttachedDatabaseStatus, AutocompleteSchemaColumnInfo, AutocompleteSchemaRelationInfo, AutocompleteSchemaShape, CsvFormat, DataFileFormat, DatabaseHealth, DatabaseLostEvent, DatabaseRestoredEvent, ExternalRoot, ExternalRootFailure, ExternalRootState, ExternalRootStatus, ExternalRootsChangedEvent, FileIndexedEvent, FileIndexedSource, FileRemovedEvent, FileWritePhase, FilesIndexedEvent, IVaultQueryAPI, IndexedProviderDefinitionBlock, IndexingStats, JsonFormat, ManagedVaultQueryTableProviderRegistration, NoteSource, ParameterChange, ParameterControlContext, ParameterControlExtension, ParameterControlsOptions, ParameterDefinition, ParameterDisplay, ParameterDraft, ParameterKeyExtension, ParameterKeyInfo, ParameterRange, ParameterScale, ParameterScope, ParameterScopeRequest, ParameterSetOptions, ParameterTypeExtension, ParameterValue, PreviewResult, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderExistingSnapshot, ProviderForeignKeyDefinition, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, QueryIterationOptions, QueryMirrorStatus, QueryRelations, QueryResult, QuerySubscription, QueryTemplateOptions, QueryValue, RegisterVaultQueryTableProvidersOptions, RenderedParameterControls, SchemaColumnDoc, SchemaTable, SqlCompletionItem, SqlCompletionRequest, SqlCompletionResult, SqlHighlightKind, SqlHighlightToken, TableProviderRegistration, TableProviderStatus, TabularColumn, TabularColumnType, TabularDocument, TabularFormat, TabularParseLimits, TabularValue, VaultIndexedEvent, VaultQueryAppLike, VaultQueryCapabilities, VaultQueryParameterAPI, VaultQueryPlugin, VaultQueryProviderRegistrationLogger, VaultQueryTableProvider, WaitForAPIOptions, WatchQueryOptions };

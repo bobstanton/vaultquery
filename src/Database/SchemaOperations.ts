@@ -2,7 +2,8 @@ import { ensureOtherFileSchema } from '../OtherFiles/OtherFileDatabaseOperations
 import { ensureImageSchema } from '../Images/ImageDatabaseOperations';
 import { ensureExternalFolderSchema } from '../External/ExternalFolderSchema';
 import type { Database } from 'sql.js';
-import { getTablesOnlySQL, getIndexesForFeatures, generatePropertiesMatRefreshSql, PROPERTIES_MAT_TABLE } from './DatabaseSchema';
+import { getTablesOnlySQL, getIndexesForFeatures, generatePropertiesMatRefreshSql, PROPERTIES_MAT_TABLE, PROPERTIES_TABLE_SQL } from './DatabaseSchema';
+import { withSavepoint } from './SqlScopes';
 import type { EnabledFeatures } from './DatabaseSchema';
 import { PRAGMA_STATEMENTS } from './SchemaQueries';
 
@@ -35,11 +36,26 @@ export function execSchemaBundle(db: Database, sql: string): void {
 }
 
 export function createSchema(db: Database): void {
+  migratePropertiesValueTypeDefault(db);
   execSchemaBundle(db, getTablesOnlySQL());
 
   ensureOtherFileSchema(db);
   ensureImageSchema(db);
   ensureExternalFolderSchema(db);
+}
+
+function migratePropertiesValueTypeDefault(db: Database): void {
+  const valueType = db.exec('PRAGMA main.table_info(properties)')[0]?.values.find(column => column[1] === 'value_type');
+
+  if (!valueType || valueType[4] !== null) return;
+
+  withSavepoint(db, 'vq_properties_value_type_default', () => {
+    db.run('CREATE TEMP TABLE _vq_properties_migration AS SELECT path, key, value, value_type, array_index FROM main.properties');
+    db.run('DROP TABLE main.properties');
+    db.run(PROPERTIES_TABLE_SQL);
+    db.run('INSERT INTO main.properties (path, key, value, value_type, array_index) SELECT path, key, value, value_type, array_index FROM temp._vq_properties_migration');
+    db.run('DROP TABLE temp._vq_properties_migration');
+  });
 }
 
 export interface IndexCreationState {
@@ -69,13 +85,13 @@ export function runPragmaStatements(db: Database): void {
 }
 
 export class MatRefreshSqlCache {
-  private cache: { deleteSql: string; insertSql: string } | null | undefined = undefined;
+  private cache: { statements: string[] } | null | undefined = undefined;
 
   public invalidate(): void {
     this.cache = undefined;
   }
 
-  public get(db: Database, getAllPropertyKeys: () => string[]): { deleteSql: string; insertSql: string } | null {
+  public get(db: Database, getAllPropertyKeys: () => string[]): { statements: string[] } | null {
     if (this.cache === undefined) {
       const pragma = db.exec(`PRAGMA table_info(${PROPERTIES_MAT_TABLE})`);
       const columns = (pragma[0]?.values ?? []).map(row => String(row[1]));

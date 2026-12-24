@@ -1,3 +1,8 @@
+import { expandRadiusFilters } from './GeoRadius';
+import type { ProviderImage } from '../Providers/ProviderStorage';
+import { stageAttachedWrite } from './AttachedWrites';
+import { inspectDatabase } from './InspectDatabase';
+import { DatabaseAttachments } from './DatabaseAttachments';
 import { persistDatabase } from './DatabasePersistence';
 import { runDatabaseTransaction } from './DatabaseTransactions';
 import type { QueryRow, SqlParameter } from './QueryValues';
@@ -8,7 +13,7 @@ import { ImageDatabaseOperations } from '../Images/ImageDatabaseOperations';
 import { DataFileDatabaseOperations } from '../Tabular/TabularDatabaseOperations';
 import { ProviderSnapshotOperations } from '../Providers/ProviderSnapshotOperations';
 import { extractSqlFunctionCalls, extractSqlReferencedTables, sqlUpdatesColumn } from '../utils/SQLParsingUtils';
-import type { Database, QueryExecResult, Statement } from 'sql.js';
+import type { Database, QueryExecResult, Statement, SqlJsStatic } from 'sql.js';
 import { App } from 'obsidian';
 import { getDatabasePath } from '../Settings/Settings';
 import type { WasmSettings } from '../Settings/Settings';
@@ -21,7 +26,7 @@ import { DatabaseLock, runBatchIndexing, readUserViews, readUserFunctions, readU
 import type { UserViewRow, UserFunctionRow, UserTriggerRow } from './DatabaseCore';
 import { INDEXING_SQL, PREPARED_STATEMENT_CACHE_LIMIT, MAX_ROWS_PER_INSERT_BATCH } from './IndexingQueries';
 import { tryClearIndex, tryInsertRebuildBatch } from './RebuildBatch';
-import { insertNoteCore, replaceTasksCore, replaceHeadingsCore, replaceListItemsCore, replacePropertiesCore, replaceUserFunctionsCore, replaceUserTriggersCore, performIndexingOperationsCore } from './IndexingOperations';
+import { installUserView, insertNoteCore, replaceTasksCore, replaceHeadingsCore, replaceListItemsCore, replacePropertiesCore, replaceUserFunctionsCore, replaceUserTriggersCore, performIndexingOperationsCore } from './IndexingOperations';
 import type { IndexBatchMode, IndexingDbAdapter } from './IndexingOperations';
 import { CustomSQLFunctions } from './CustomSQLFunctions';
 import { DatabaseSchemaManager } from './DatabaseSchemaManager';
@@ -38,8 +43,8 @@ import type { IndexNoteData, NoteRecord } from '../types';
 import type { PreviewResult } from '../Services/PreviewService';
 import { logger as rootLogger } from '../utils/logger';
 import { elapsedMs } from '../utils/LoadTiming';
-import { activateUserTrigger, USER_TRIGGER_PREFIX } from './TriggerActivation';
-import { withReadOnlyQuery } from './ReadOnlyQuery';
+import { activateUserTrigger, dropUserTriggers, USER_TRIGGER_PREFIX } from './TriggerActivation';
+import { sqlSyntaxError, withReadOnlyQuery } from './ReadOnlyQuery';
 import { QueryBatchCursors, iterateQueryCursor, throwIfQueryAborted, queryChangesDatabase } from './QueryIteration';
 import type { QueryIterationOptions } from './QueryIteration';
 import type { TabularValue } from '../Tabular/TabularTypes';
@@ -49,7 +54,6 @@ const logger = rootLogger.scope('Database');
 /** Options for creating a VaultDatabase instance */
 interface DatabaseOptions {
   fileAdapter: VaultFileAdapter | null;
-  useMemoryStorage: boolean;
   pluginDir: string;
   wasmAdapter: VaultFileAdapter;
   wasmSettings: WasmSettings;
@@ -61,13 +65,25 @@ export interface QueryMirrorSnapshot {
   version: string;
 }
 
+type DatabaseWrite =
+  | { kind: 'run'; sql: string; params?: SqlParameter[] }
+  | { kind: 'indexNote'; data: IndexNoteData }
+  | { kind: 'indexBatch'; data: IndexNoteData[]; mode: IndexBatchMode };
+
+type WriteObserver = <T>(write: DatabaseWrite, execute: () => Promise<T>) => Promise<T>;
+
 export class VaultDatabase {
+  private observeWrite: WriteObserver = (_write, execute) => execute();
+
+  public setWriteObserver(observer: WriteObserver): void {
+    this.observeWrite = observer;
+  }
+
   private csvOperations?: DataFileDatabaseOperations;
   private db: Database;
   private fileAdapter: VaultFileAdapter | null;
   private databasePath: string;
   private configDir: string;
-  public readonly useMemoryStorage: boolean;
 
   private statementCache = new StatementCache(PREPARED_STATEMENT_CACHE_LIMIT);
   private multiRowInsertSqlCache = new Map<string, string>();
@@ -84,12 +100,13 @@ export class VaultDatabase {
   private matRefreshSqlCache = new MatRefreshSqlCache();
   private exportGeneration = 0;
   private readonly queryCursors = new QueryBatchCursors(() => this.db);
+  private readonly attachments = new DatabaseAttachments(() => !this.queryCursors.size, () => this.cleanupPreparedStatements());
+  private userTriggersEnabled = true;
   private readonly activeTriggerSql = new Map<string, string>();
 
-  private constructor(_app: App, db: Database, fileAdapter: VaultFileAdapter | null, useMemoryStorage: boolean, databasePath: string, configDir: string, triggerFunctions: TriggerFunctions) {
+  private constructor(_app: App, db: Database, fileAdapter: VaultFileAdapter | null, databasePath: string, configDir: string, triggerFunctions: TriggerFunctions, private readonly sqlite: SqlJsStatic) {
     this.db = db;
     this.fileAdapter = fileAdapter;
-    this.useMemoryStorage = useMemoryStorage;
     this.databasePath = databasePath;
     this.configDir = configDir;
     this.previewService = new PreviewService(db);
@@ -100,7 +117,7 @@ export class VaultDatabase {
   }
 
   public static async createFromBinary(app: App, configDir: string, data: ArrayBuffer, options: DatabaseOptions): Promise<VaultDatabase> {
-    const { fileAdapter, useMemoryStorage, pluginDir, wasmAdapter, wasmSettings, triggerFunctions } = options;
+    const { fileAdapter, pluginDir, wasmAdapter, wasmSettings, triggerFunctions } = options;
     const actualDatabasePath = getDatabasePath(configDir);
 
     const { wasmBinary } = await loadWasmBinary(wasmAdapter, pluginDir, wasmSettings);
@@ -111,8 +128,9 @@ export class VaultDatabase {
 
     const db = new sqlJs.Database(new Uint8Array(data));
 
-    const instance = new VaultDatabase(app, db, fileAdapter, useMemoryStorage, actualDatabasePath, configDir, triggerFunctions);
+    const instance = new VaultDatabase(app, db, fileAdapter, actualDatabasePath, configDir, triggerFunctions, sqlJs);
 
+    dropUserTriggers(db);
     instance.runPragmaStatements();
     CustomSQLFunctions.register(db, app);
     instance.createSchema();
@@ -121,7 +139,7 @@ export class VaultDatabase {
   }
 
   public static async create(app: App, configDir: string, options: DatabaseOptions): Promise<VaultDatabase> {
-    const { fileAdapter, useMemoryStorage, pluginDir, wasmAdapter, wasmSettings, triggerFunctions } = options;
+    const { fileAdapter, pluginDir, wasmAdapter, wasmSettings, triggerFunctions } = options;
     const actualDatabasePath = getDatabasePath(configDir);
     const startedAt = performance.now();
 
@@ -139,8 +157,7 @@ export class VaultDatabase {
 
     let db: Database;
 
-    const shouldLoadFromDisk = !useMemoryStorage
-      && fileAdapter
+    const shouldLoadFromDisk = fileAdapter
       && await fileAdapter.exists(actualDatabasePath);
 
     if (!shouldLoadFromDisk) {
@@ -158,8 +175,9 @@ export class VaultDatabase {
     }
 
     const openedAt = performance.now();
-    const instance = new VaultDatabase(app, db, fileAdapter, useMemoryStorage, actualDatabasePath, configDir, triggerFunctions);
+    const instance = new VaultDatabase(app, db, fileAdapter, actualDatabasePath, configDir, triggerFunctions, sqlJs);
 
+    dropUserTriggers(db);
     instance.runPragmaStatements();
     CustomSQLFunctions.register(db, app);
     instance.createSchema();
@@ -195,7 +213,6 @@ export class VaultDatabase {
   private async saveToDiskNow(options: { throwOnError?: boolean; lockExport?: boolean }): Promise<void> {
     try {
       await persistDatabase({
-        useMemoryStorage: this.useMemoryStorage,
         fileAdapter: this.fileAdapter,
         configDir: this.configDir,
         databasePath: this.databasePath,
@@ -277,6 +294,47 @@ export class VaultDatabase {
     return (await this.all('SELECT 1 FROM sqlite_schema WHERE name = ? COLLATE NOCASE', ['_vq_provider_snapshots'])).length > 0;
   }
 
+  public stageAttachedWrite(data: ArrayBuffer, sql: string, params: unknown[]) {
+    return stageAttachedWrite(this.sqlite, data, sql, params);
+  }
+
+  public inspectDatabase(data: ArrayBuffer) {
+    return inspectDatabase(this.sqlite, data);
+  }
+
+  public async updateSharedImage(previous: Uint8Array | undefined, work: (db: Pick<VaultDatabase, 'run'>) => Promise<void>): Promise<Uint8Array> {
+    const image = new this.sqlite.Database(previous);
+
+    try {
+      image.run('PRAGMA journal_mode = MEMORY; PRAGMA foreign_keys = ON; BEGIN');
+      await work({
+        run: (sql, params) => {
+          image.run(sql, params);
+
+          return Promise.resolve(image.getRowsModified());
+        },
+      });
+      image.run('COMMIT');
+
+      return image.export();
+    } finally {
+      image.close();
+    }
+  }
+
+  public createProviderImage<T>(previous: Uint8Array | undefined, work: (operations: ProviderSnapshotOperations) => T): { result: T; bytes: Uint8Array } {
+    const image = new this.sqlite.Database(previous);
+
+    try {
+      image.run('PRAGMA journal_mode = MEMORY');
+      const result = work(new ProviderSnapshotOperations(image));
+
+      return { result, bytes: image.export() };
+    } finally {
+      image.close();
+    }
+  }
+
   public async withProviderSnapshots<T>(work: (operations: ProviderSnapshotOperations) => T): Promise<T> {
     return this.withLockedOperations(() => work(new ProviderSnapshotOperations(this.db, () => this.cleanupPreparedStatements())));
   }
@@ -354,6 +412,14 @@ export class VaultDatabase {
     }
   }
 
+  public async stageImageWrites(sql: string, params: import('./QueryValues').SqlParameter[]) {
+    return this.withImageIndex(operations => {
+      this.assertPreparedWriteFunctions(sql);
+
+      return this.triggerFunctions.withReadOnlyExecution(() => operations.stageWrites(sql, params));
+    });
+  }
+
   public async stageOtherFileWrites(sql: string, params: unknown[], limits: import('../OtherFiles/OtherFileWriteStaging').OtherFileStageLimits) {
     return this.withOtherFileIndex(operations => {
       this.assertPreparedWriteFunctions(sql);
@@ -402,7 +468,11 @@ export class VaultDatabase {
     createIndexesCore(this.db, features, this.indexState, (message, error) => logger.error(message, error));
   }
 
-  public async indexNote(data: IndexNoteData): Promise<void> {
+  public indexNote(data: IndexNoteData): Promise<void> {
+    return this.observeWrite({ kind: 'indexNote', data }, () => this.indexSingleNote(data));
+  }
+
+  private async indexSingleNote(data: IndexNoteData): Promise<void> {
     logger.debug(`indexNote called for: ${data.note.path}`);
     this.createIndexes();
 
@@ -428,7 +498,7 @@ export class VaultDatabase {
       replaceHeadings: (path, headings, shouldSkipDeletes) => this.replaceHeadings(path, headings, shouldSkipDeletes, skipAutoSync),
       replaceListItems: (path, listItems, shouldSkipDeletes) => this.replaceListItems(path, listItems, shouldSkipDeletes, skipAutoSync),
       replaceUserFunctions: (path, userFunctions, shouldSkipDeletes) => this.replaceUserFunctions(path, userFunctions, shouldSkipDeletes),
-      replaceUserTriggers: (path, userTriggers, shouldSkipDeletes) => this.replaceUserTriggers(path, userTriggers, shouldSkipDeletes),
+      replaceUserTriggers: (path, userTriggers, shouldSkipDeletes) => this.replaceUserTriggers(path, userTriggers, shouldSkipDeletes, mode === 'realtime'),
     }, logger);
   }
 
@@ -499,8 +569,13 @@ export class VaultDatabase {
     }
   }
 
-  public run(sql: string, params: SqlParameter[] = []): Promise<number> {
+  public run(sql: string, params?: SqlParameter[]): Promise<number> {
+    return this.observeWrite({ kind: 'run', sql, params }, () => this.executeWrite(sql, params ?? []));
+  }
+
+  private executeWrite(sql: string, params: SqlParameter[]): Promise<number> {
     this.queryCursors.invalidate();
+    this.attachments.beforeWrite(this.db);
     this.db.run(sql, params);
 
     return Promise.resolve(this.db.getRowsModified());
@@ -542,8 +617,8 @@ export class VaultDatabase {
     this.registeredFunctionSources.set(name, source);
   }
 
-  public viewNeedsRecreation(viewName: string, newSql: string): boolean {
-    return this.storedHashNeedsUpdate(INDEXING_SQL.SELECT_VIEW_HASH, viewName, newSql);
+  public async registerNoteView(path: string, name: string, sql: string): Promise<boolean> {
+    return this.withTx(() => installUserView(this.createIndexingAdapter(), path, { view_name: name, sql }));
   }
 
   public functionNeedsRecreation(functionName: string, newSource: string): boolean {
@@ -568,6 +643,10 @@ export class VaultDatabase {
     return existingHash !== sourceHash;
   }
 
+  public async syntaxError(sql: string): Promise<string | null> {
+    return sqlSyntaxError(await initSqlJs(), sql);
+  }
+
   public all(sql: string, params: SqlParameter[] = []): Promise<QueryRow[]> {
     try {
       return Promise.resolve(this.readRows(sql, params));
@@ -578,15 +657,19 @@ export class VaultDatabase {
   }
 
   private readRows(sql: string, params: SqlParameter[]): QueryRow[] {
-    if (queryChangesDatabase(sql)) this.queryCursors.invalidate();
+    if (queryChangesDatabase(sql)) {
+      this.queryCursors.invalidate();
+      this.attachments.beforeWrite(this.db);
+    }
 
-    return queryStatementRows(this.getPreparedStatement(sql), params);
+    return queryStatementRows(this.getPreparedStatement(expandRadiusFilters(sql, params)), params);
   }
 
-  public async allReadOnly(sql: string, params: SqlParameter[] = []): Promise<QueryRow[]> {
+  public async allReadOnly(sql: string, params: SqlParameter[] = [], images?: ProviderImage[]): Promise<QueryRow[]> {
     const releaseLock = await this.acquireDatabaseLock();
 
     try {
+      await this.attachments.prepare(this.db, this.sqlite, images);
       const read = () => withReadOnlyQuery(this.db, sql, () => this.readRows(sql, params));
 
       return this.triggerFunctions.withReadOnlyExecution(read);
@@ -596,10 +679,10 @@ export class VaultDatabase {
     }
   }
 
-  public iterateQueryBatches(sql: string, params: SqlParameter[] = [], options: QueryIterationOptions = {}): AsyncGenerator<QueryRow[]> {
+  public iterateQueryBatches(sql: string, params: SqlParameter[] = [], options: QueryIterationOptions & { images?: ProviderImage[] } = {}): AsyncGenerator<QueryRow[]> {
     let workStarted = performance.now();
 
-    const locked = async <T>(read: () => T): Promise<T> => {
+    const locked = async <T>(read: () => T, opening = false): Promise<T> => {
       if (performance.now() - workStarted >= 8) {
         await new Promise<void>(resolve => window.setTimeout(resolve, 0));
         workStarted = performance.now();
@@ -611,6 +694,8 @@ export class VaultDatabase {
       try {
         throwIfQueryAborted(options.signal);
 
+        if (opening) await this.attachments.prepare(this.db, this.sqlite, options.images);
+
         return this.triggerFunctions.withReadOnlyExecution(read);
       } finally {
         release();
@@ -618,7 +703,7 @@ export class VaultDatabase {
     };
 
     return iterateQueryCursor({
-      open: () => locked(() => this.queryCursors.open(sql, params)),
+      open: () => locked(() => this.queryCursors.open(sql, params), true),
       next: id => locked(() => this.queryCursors.next(id)),
       close: id => {
         this.queryCursors.close(id);
@@ -659,7 +744,11 @@ export class VaultDatabase {
     }
   }
 
-  public async indexNotesBatch(notesData: IndexNoteData[], mode: IndexBatchMode, skipDiskSave: boolean = false): Promise<void> {
+  public indexNotesBatch(notesData: IndexNoteData[], mode: IndexBatchMode, skipDiskSave: boolean = false): Promise<void> {
+    return this.observeWrite({ kind: 'indexBatch', data: notesData, mode }, () => this.indexBatch(notesData, mode, skipDiskSave));
+  }
+
+  private async indexBatch(notesData: IndexNoteData[], mode: IndexBatchMode, skipDiskSave: boolean): Promise<void> {
     if (notesData.length === 0) return;
 
     await runBatchIndexing(
@@ -785,7 +874,7 @@ export class VaultDatabase {
   public checkHealth(): { healthy: boolean; error?: string; diagnostics: Record<string, unknown> } {
     return checkSqlJsDatabaseHealth(this.db, {
       timestamp: new Date().toISOString(),
-      useMemoryStorage: this.useMemoryStorage,
+      useMemoryStorage: this.fileAdapter === null,
       preparedStatementCount: this.statementCache.size,
       queryCursorCount: this.queryCursors.size,
     });
@@ -798,6 +887,7 @@ export class VaultDatabase {
       this.cleanupPreparedStatements();
 
       this.db.close();
+      this.attachments.close();
 
       return true;
     }
@@ -927,15 +1017,14 @@ export class VaultDatabase {
   }
 
   /**
-   * Store and activate user triggers during indexing.
    * Triggers are both stored in _user_triggers table AND activated in SQLite.
    *
    * IMPORTANT: If userTriggers is undefined (not extracted during this indexing pass),
    * we preserve existing triggers. Only when userTriggers is explicitly provided
    * (even if empty) do we delete/replace.
    */
-  private replaceUserTriggers(path: string, userTriggers?: IndexNoteData['userTriggers'], skipDeletes: boolean = false): void {
-    replaceUserTriggersCore(this.createIndexingAdapter(), path, userTriggers, skipDeletes, (name, sql) => this.activateTrigger(name, sql), logger);
+  private replaceUserTriggers(path: string, userTriggers: IndexNoteData['userTriggers'], skipDeletes: boolean, realtime: boolean): void {
+    replaceUserTriggersCore(this.createIndexingAdapter(), path, userTriggers, skipDeletes, realtime && this.userTriggersEnabled ? (name, sql) => this.activateTrigger(name, sql) : null, logger);
   }
 
   private queryCatalogRows<T>(sql: string, read: (result: QueryExecResult | undefined) => T[]): T[] {
@@ -946,7 +1035,21 @@ export class VaultDatabase {
     return this.queryCatalogRows(INDEXING_SQL.SELECT_ALL_USER_TRIGGERS, readUserTriggers);
   }
 
-  /** Activates every stored trigger. `resolve` fills in the note placeholders of each one. */
+  public setUserTriggersEnabled(enabled: boolean): boolean {
+    if (enabled === this.userTriggersEnabled) return false;
+
+    if (!enabled) {
+      this.queryCursors.invalidate();
+      dropUserTriggers(this.db);
+      this.activeTriggerSql.clear();
+      this.triggerFunctions.clearDeferTimers();
+    }
+
+    this.userTriggersEnabled = enabled;
+
+    return true;
+  }
+
   public async registerUserTriggers(resolve: (triggerSql: string, path: string) => Promise<string>): Promise<void> {
     for (const trigger of this.getAllUserTriggers()) {
       try {
@@ -962,7 +1065,7 @@ export class VaultDatabase {
     this.matRefreshSqlCache.invalidate();
   }
 
-  private getPropertiesMatRefreshSql(): { deleteSql: string; insertSql: string } | null {
+  private getPropertiesMatRefreshSql(): { statements: string[] } | null {
     return this.matRefreshSqlCache.get(this.db, () => this.schema.getAllPropertyKeys());
   }
 
@@ -980,6 +1083,8 @@ export class VaultDatabase {
   }
 
   public registerTrigger(triggerName: string, triggerSql: string, sourcePath: string | undefined, activationSql: string): void {
+    if (!this.userTriggersEnabled) throw new Error('Triggers are disabled.');
+
     if (sqlUpdatesColumn(triggerSql, 'notes', 'content')) {
       throw new Error('UPDATE notes SET content is not auto-synced. Use vq_replace_content() or vq_set_content() instead.');
     }
@@ -998,6 +1103,7 @@ export class VaultDatabase {
   }
 
   private activateTrigger(triggerName: string, activationSql: string): void {
+    if (!this.userTriggersEnabled) return;
     this.queryCursors.invalidate();
     logger.debug(`Activating trigger ${USER_TRIGGER_PREFIX}${triggerName}`);
     activateUserTrigger(this.db, triggerName, activationSql);

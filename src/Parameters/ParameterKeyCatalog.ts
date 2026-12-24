@@ -2,25 +2,26 @@ import type { ParameterKeyInfo } from './ParameterTypes';
 import type { ParameterRegistry } from './ParameterRegistry';
 
 const BUILTIN_KEYS: readonly ParameterKeyInfo[] = [
-  { key: 'name', description: 'Parameter name, referenced as {parameter.name} in the query or any other setting', examples: ['days'] },
-  { key: 'type', description: 'Value type; defaults to string' },
-  { key: 'control', description: 'Input control; inferred from type when omitted' },
-  { key: 'label', description: 'Display label; defaults to the parameter name', examples: ['Days ahead'] },
-  { key: 'default', description: 'Initial value. On a list parameter, all selects every option, including options an optionsQuery resolves later', examples: ['all', '7'] },
+  { key: 'name', description: 'Identifier for parameter references in queries and block settings', examples: ['days'], choiceDetails: { days: 'Reference with {parameter.days}' } },
+  { key: 'type', description: 'How to interpret the input', choiceDetails: { string: 'Text (default)' } },
+  { key: 'control', description: 'How to enter the value' },
+  { key: 'label', description: 'Text beside the control', examples: ['Days ahead'] },
+  { key: 'default', description: 'Initial selection or input', examples: ['all', '7'], choiceDetails: { all: 'Select every list option', '7': 'Start with a numeric value' } },
   { key: 'min', description: 'Minimum for numeric parameters' },
   { key: 'max', description: 'Maximum for numeric parameters' },
   { key: 'step', description: 'Slider or number step for numeric parameters', examples: ['1', '0.5'] },
   { key: 'range', description: 'Shorthand for min, max', examples: ['[0, 100]'] },
   {
     key: 'scale',
-    description: 'control: range only. log spaces values by ratio, giving values near min most of the slider',
+    description: 'How values are spaced along the slider',
     choices: ['linear', 'log'],
-    choiceDetails: { linear: 'Equal slider length per step', log: 'Equal slider length per tenfold; values near min get most of the slider' },
+    choiceDetails: { linear: 'Equal slider length per step (default)', log: 'Equal ratios, with more room near the minimum' },
   },
-  { key: 'showValue', description: 'control: range only. false hides the min-max readout beside the slider', choices: ['true', 'false'] },
-  { key: 'width', description: 'Fixed lengths size the input; percentages size the parameter relative to the control strip', examples: ['240px', '50%'] },
-  { key: 'options', description: 'Allowed values for enum and list parameters; suggestions for combobox', examples: ['[a, b, c]'] },
-  { key: 'optionsQuery', description: 'First SQL column supplies choices or numeric range limits; may reference earlier parameters' },
+  { key: 'showValue', description: 'Display the selected bounds beside the slider', choices: ['true', 'false'], choiceDetails: { true: 'Default' } },
+  { key: 'width', description: 'Space reserved for the parameter control', examples: ['240px', '50%'],
+    choiceDetails: { '240px': 'Fixed input width in pixels', '50%': 'Half the control strip width' } },
+  { key: 'options', description: 'Choices available in the control', examples: ['[a, b, c]'] },
+  { key: 'optionsQuery', description: 'Query whose first column supplies choices or range limits. May reference earlier parameters' },
 ];
 
 export function parameterKeys(registry: ParameterRegistry): ParameterKeyInfo[] {

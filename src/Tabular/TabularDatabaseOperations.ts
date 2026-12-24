@@ -6,7 +6,9 @@ import type { Database } from 'sql.js';
 import { columnNames, DataFileError, isTabularColumn, isTabularFormat } from './TabularTypes';
 import { CSV_TABLE_OWNERSHIP_SQL, csvDropOwnedTableSql, ensureRegistry, validateDataFilePath } from './TabularTableOwnership';
 import type { RowOrigins, TabularColumn, TabularDocument, TabularFormat, TabularValue } from './TabularTypes';
-import { loadTabularTable, nullableColumn } from './TabularTableLoader';
+import { applyArrayUpdates } from './JsonCodec';
+import { arraySelect, jsonViewName, publicSelect, storageName } from './JsonViews';
+import { loadTabularTable, nullableColumn, tabularTableSql } from './TabularTableLoader';
 import type { PreviewResult } from '../Services/PreviewService';
 import { splitSqlStatements, extractDmlTargetTable, detectDmlOperation } from '../utils/SQLParsingUtils';
 
@@ -120,7 +122,7 @@ export class DataFileDatabaseOperations {
       this.dropOwnedTable(path, true);
       loadTabularTable(this.db, document);
 
-      for (const sql of dataFileWriteGuardSql(path)) {
+      for (const sql of dataFileWriteGuardSql(storageName(document))) {
         this.db.run(sql);
       }
 
@@ -155,7 +157,9 @@ export class DataFileDatabaseOperations {
       throw new DataFileError(path, 'source-changed', 'The source is unavailable.');
     }
 
-    const expectedGuards = new Set(dataFileWriteGuardSql(path));
+    const schema = source.format && { path, columns: source.columns, format: source.format };
+    const binary = schema && storageName(schema) !== path;
+    const expectedGuards = new Set(binary ? [] : dataFileWriteGuardSql(path));
     const triggers = readRows(this.db, "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE", [path]);
 
     if (triggers.some(trigger => !expectedGuards.has(String(trigger[1])))) {
@@ -163,6 +167,46 @@ export class DataFileDatabaseOperations {
     }
 
     const statements = splitSqlStatements(sql);
+    const target = extractDmlTargetTable(statements[0] ?? '');
+    const view = schema?.format.kind === 'json' && target
+      ? schema.format.arrays?.find(item => sqliteIdentifierKey(jsonViewName(path, item)) === sqliteIdentifierKey(target)) : undefined;
+
+    if (view && schema) {
+      if (view.wrapper) throw new DataFileError(path, 'format', 'Arrays outside the main records are read-only.');
+      if (statements.length !== 1 || detectDmlOperation(sql) !== 'update') throw new DataFileError(path, 'format', 'Array views support one UPDATE statement at a time.');
+      const name = jsonViewName(path, view);
+      const table = quoteIdentifier(name);
+      const fields = view.fields.length ? view.fields : ['value'];
+      const select = arraySelect(storageName(schema), view);
+      const definition = readRows(this.db, 'SELECT sql FROM sqlite_schema WHERE type = ? AND name = ?', ['view', name])[0];
+
+      if (definition?.[0] !== `CREATE VIEW ${table} AS ${select}` ||
+        readRows(this.db, 'SELECT 1 FROM sqlite_temp_schema WHERE tbl_name = ? COLLATE NOCASE UNION ALL SELECT 1 FROM sqlite_schema WHERE type = ? AND tbl_name = ? COLLATE NOCASE', [name, 'trigger', name]).length) {
+        throw new DataFileError(path, 'ownership', 'The array view has changed or is shadowed.');
+      }
+
+      this.invalidateStatements();
+
+      try {
+        return withSavepoint(this.db, '_vq_json_array', () => {
+          this.db.run(`DROP VIEW main.${table}`);
+          this.db.run(`CREATE TABLE main.${table} (_vq_row_id TEXT PRIMARY KEY, _vq_parent_id, _vq_index INTEGER, ${fields.map(quoteIdentifier).join(', ')})`);
+          this.db.run(`INSERT INTO main.${table} ${select}`);
+          this.db.run(`CREATE TRIGGER "_vq_array_identity" BEFORE UPDATE OF _vq_row_id, _vq_parent_id, _vq_index, rowid, _rowid_, oid ON ${table}
+            BEGIN SELECT RAISE(ABORT, 'Array identities cannot be edited'); END`);
+          const result = preview(statements[0]);
+          const rows = this.readRecords(path);
+
+          applyArrayUpdates(path, view, schema.columns, rows, result);
+          result.dataFileColumns = fields;
+
+          return { preview: result, rows };
+        }, true);
+      }
+      finally {
+        this.invalidateStatements();
+      }
+    }
 
     for (const statement of statements) {
       const target = extractDmlTargetTable(statement);
@@ -179,6 +223,12 @@ export class DataFileDatabaseOperations {
 
     try {
       return withSavepoint(this.db, '_vq_csv_write_stage', () => {
+        if (binary) {
+          this.db.run(`DROP VIEW main.${table}`);
+          this.db.run(tabularTableSql(schema, path));
+          this.db.run(`INSERT INTO main.${table} ${publicSelect(schema)}`);
+        }
+
         for (const trigger of triggers) {
           this.db.run(`DROP TRIGGER ${quoteIdentifier(String(trigger[0]))}`);
         }
@@ -280,7 +330,7 @@ export class DataFileDatabaseOperations {
   private dropOwnedTable(path: string, replacing = false): void {
     const sql = csvDropOwnedTableSql(path, readRows(this.db, CSV_TABLE_OWNERSHIP_SQL, [path])[0], replacing);
 
-    if (sql) this.db.run(sql);
+    for (const statement of sql) this.db.run(statement);
   }
 
   private transaction(work: () => void): void {

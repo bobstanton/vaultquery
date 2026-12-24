@@ -9,10 +9,14 @@ export function withSavepoint<T>(db: Database, name: string, work: () => T, roll
   const identifier = quoteIdentifier(name);
 
   db.run(`SAVEPOINT ${identifier}`);
-  let result: T;
 
   try {
-    result = work();
+    const result = work();
+
+    if (rollback) db.run(`ROLLBACK TO ${identifier}`);
+    db.run(`RELEASE ${identifier}`);
+
+    return result;
   } catch (error) {
     try {
       db.run(`ROLLBACK TO ${identifier}`);
@@ -23,9 +27,4 @@ export function withSavepoint<T>(db: Database, name: string, work: () => T, roll
 
     throw error;
   }
-
-  if (rollback) db.run(`ROLLBACK TO ${identifier}`);
-  db.run(`RELEASE ${identifier}`);
-
-  return result;
 }

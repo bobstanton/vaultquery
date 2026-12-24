@@ -10,7 +10,7 @@ import { SQL_PROMPT_VERSION } from '../LLM/PromptBuilder';
 import { EndpointProvider } from '../LLM/EndpointProvider';
 import { generateAndRun, SqlGenerationError } from '../LLM/LlmService';
 import { GeneratedSqlCache } from '../LLM/GeneratedSqlCache';
-import { LatestRuns } from '../LLM/LatestRuns';
+import { SharedRuns } from '../LLM/SharedRuns';
 import { outputFenceLanguage, READ_OUTPUT_KINDS, resolveOutput } from '../LLM/LlmTypes';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { hashString } from '../utils/StringUtils';
@@ -106,7 +106,7 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
   protected readonly language = 'vaultquery-nl';
   private readonly cache = new GeneratedSqlCache(this.app);
   private readonly writeProcessor = new WriteCodeBlockProcessor(this.app, this.plugin);
-  private readonly generations = new LatestRuns<GeneratedVaultQuery>((key, generated) => this.cache.set(key, generated));
+  private readonly generations = new SharedRuns<GeneratedVaultQuery>();
   private generationGuard = new RenderVersionGuard();
   private regenerateHandlers = new WeakMap<HTMLElement, () => Promise<void>>();
 
@@ -195,30 +195,27 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
 
       const allowWriteOperations = this.plugin.settings.llm.allowWriteOperations && this.plugin.settings.allowWriteOperations;
       const key = createCacheKey(request, providerConfig, JSON.stringify(schema), allowWriteOperations);
-      let run = regenerate ? undefined : this.generations.current(key);
 
-      if (!regenerate && !run) {
+      if (!regenerate && !this.generations.current(key)) {
         loading.setStage('Checking saved query...');
         const cached = await this.cache.get(key);
 
         if (!isCurrent()) return;
 
-        if (cached) {
+        if (cached && !this.generations.current(key)) {
           loading.setStage(cached.statementKind === 'write' ? 'Preparing saved change preview...' : 'Running saved query...');
           await this.renderGeneratedQuery(container, cached, request, ctx, version, onRegenerate);
 
           return;
         }
-
-        run = this.generations.current(key);
       }
 
-      run ??= this.generations.start(key, async () => {
+      const generated = await this.generations.run(key, async () => {
         if (regenerate) await this.cache.invalidate(key);
         loading.setStage('Reading property names...');
         const propertyKeys = await this.readPropertyKeys();
 
-        return generateAndRun(request.question, {
+        const result = await generateAndRun(request.question, {
           schema,
           propertyKeys,
           provider: createProvider(providerConfig),
@@ -229,18 +226,13 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
           requestedOutputOptions: request.outputOptions,
           onProgress: progress => loading.setProgress(progress)
         });
+
+        await this.cache.set(key, result);
+
+        return result;
       });
 
-      const generated = await this.generations.settle(key, run) ?? await this.cache.get(key);
-
       if (!isCurrent()) return;
-
-      if (!generated) {
-        // A newer run for this question finished without leaving a result; ask again rather than show its stale outcome.
-        await this.renderQuestion(container, request, ctx);
-
-        return;
-      }
 
       loading.setStage('Displaying results...');
 

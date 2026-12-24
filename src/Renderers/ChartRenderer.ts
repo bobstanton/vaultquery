@@ -330,6 +330,16 @@ export class ChartRenderer {
 
     const isMixedChart = datasets.some(ds => 'type' in ds && ds.type !== config.type);
 
+    for (const dataset of datasets) {
+      if (dataset.backgroundColor !== undefined && dataset.borderColor === undefined) {
+        dataset.borderColor = dataset.backgroundColor;
+      }
+
+      if (isMixedChart && dataset.order === undefined) {
+        dataset.order = (dataset.type ?? config.type) === 'line' ? 0 : 1;
+      }
+    }
+
     return {
       type: config.type,
       data: chartData,
@@ -348,7 +358,8 @@ export class ChartRenderer {
             text: config.title
           },
           legend: {
-            display: showLegend
+            display: showLegend,
+            ...(isMixedChart && { labels: { sort: (a, b) => (a.datasetIndex ?? 0) - (b.datasetIndex ?? 0) } })
           },
           colors: {
             enabled: !hasCustomColors,

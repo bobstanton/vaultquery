@@ -15,6 +15,9 @@ interface CapacitorEntry {
 }
 
 interface CapacitorFilesystem {
+  writeFile(options: { path: string; data: string }): Promise<void>;
+  rename(options: { from: string; to: string }): Promise<void>;
+  deleteFile(options: { path: string }): Promise<void>;
   readdir(options: { path: string }): Promise<{ files: CapacitorEntry[] }>;
   stat(options: { path: string }): Promise<CapacitorEntry>;
 }
@@ -42,6 +45,20 @@ export function capacitorFileSystem(): ExternalFileSystem | undefined {
   };
 
   return {
+    writer: {
+      write: async (path, data) => {
+        const reader = new FileReader();
+        const encoded = await new Promise<string>((resolve, reject) => {
+          reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result.split(',')[1]) : reject(new Error('Failed to encode SQLite data.'));
+          reader.onerror = () => reject(reader.error ?? new Error('Failed to encode SQLite data.'));
+          reader.readAsDataURL(new Blob([data]));
+        });
+
+        await files.writeFile({ path: confined(path), data: encoded });
+      },
+      rename: (from, to) => files.rename({ from: confined(from), to: confined(to) }),
+      remove: path => files.deleteFile({ path: confined(path) }),
+    },
     readdir: async path => (await files.readdir({ path })).files.map(toDirent),
     stat: async path => toStat(await files.stat({ path })),
     realpath: async path => confined(path),

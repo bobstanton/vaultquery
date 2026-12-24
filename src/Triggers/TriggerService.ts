@@ -1,13 +1,15 @@
-import { toFrontmatterValue } from '../utils/FrontmatterValueParser';
+import { moveCompletedTasks } from './MoveCompletedTasks';
+import { replaceNoteBody } from '../WriteSync/FileWriteOperations';
+import { applyPropertyMutations, type PropertyMutation } from '../WriteSync/PropertyMutations';
 import { App, TFile, Notice, normalizePath } from 'obsidian';
 import { assertNever } from './TriggerFunctions';
-import type { TriggerFunctions, PendingAction, SetPropertyParams, RemovePropertyParams, RenameNoteParams, SetContentParams, ReplaceContentParams, UpdateTaskParams, CompleteTaskParams, AddTaskParams, DeleteTaskParams, UpdateHeadingParams, AddHeadingParams, DeleteHeadingParams, UpdateListItemParams, AddListItemParams, DeleteListItemParams, AddTableRowParams, UpdateTableRowParams, SetTableCellParams, DeleteTableRowParams, CreateNoteParams } from './TriggerFunctions';
+import type { TriggerFunctions, PendingAction, RenameNoteParams, SetContentParams, ReplaceContentParams, UpdateTaskParams, CompleteTaskParams, AddTaskParams, DeleteTaskParams, UpdateHeadingParams, AddHeadingParams, DeleteHeadingParams, UpdateListItemParams, AddListItemParams, DeleteListItemParams, AddTableRowParams, UpdateTableRowParams, SetTableCellParams, DeleteTableRowParams, CreateNoteParams } from './TriggerFunctions';
 import { logger as rootLogger } from '../utils/logger';
 import { createFileWithFolders, resolveVaultFile } from '../utils/VaultUtils';
 import { MarkdownTableUtils } from '../utils/MarkdownTableUtils';
 import { ContentLocationService } from '../Services/ContentLocationService';
 import type { Range } from '../Services/ContentLocationService';
-import { HeadingEditPlanner, ListItemEditPlanner, TableEditPlanner } from '../EditPlanner';
+import { HeadingEditPlanner, ListItemEditPlanner, TableEditPlanner, TaskEditPlanner } from '../EditPlanner';
 import type { ListItemRow } from '../EditPlanner';
 
 const logger = rootLogger.scope('Triggers');
@@ -20,7 +22,7 @@ interface TriggerServiceDependencies {
 }
 
 const MAX_CASCADE_DEPTH = 10;
-const MAX_ACTIONS_PER_PASS = 50;
+const ACTION_BATCH_SIZE = 50;
 const MAX_ISSUES_IN_NOTICE = 3;
 
 /**
@@ -30,10 +32,6 @@ const HEADING_CAPTURE = /^(#{1,6})\s+(.*)$/;
 
 const TODO_CHECKBOX = ContentLocationService.statusToCheckbox('TODO') ?? ' ';
 
-function clampHeadingLevel(level: number): number {
-  return Math.max(1, Math.min(6, level));
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -41,7 +39,7 @@ function errorMessage(error: unknown): string {
 interface ParsedTaskLine {
   prefix: string;
   checkbox: string;
-  rest: string;
+  spacing: string;
   text: string;
 }
 
@@ -49,7 +47,13 @@ function parseTaskLine(line: string): ParsedTaskLine | null {
   const parsed = ContentLocationService.parseTaskLine(line);
 
   return parsed ? { prefix: `${parsed.indent}${parsed.bullet}${parsed.markerSpacing}[`, checkbox: parsed.checkbox,
-    rest: `]${parsed.spacing}${parsed.text}`, text: parsed.text } : null;
+    spacing: parsed.spacing, text: parsed.text } : null;
+}
+
+type PropertyAction = Extract<PendingAction, { type: 'set_property' | 'remove_property' }>;
+
+function isPropertyAction(action: PendingAction): action is PropertyAction {
+  return action.type === 'set_property' || action.type === 'remove_property';
 }
 
 export class TriggerService {
@@ -98,7 +102,7 @@ export class TriggerService {
 
     const shown = this.runIssues.slice(0, MAX_ISSUES_IN_NOTICE);
     const extra = this.runIssues.length - shown.length;
-    const suffix = extra > 0 ? `\n…and ${extra} more (see console)` : '';
+    const suffix = extra > 0 ? `\n${extra} more (see console)` : '';
 
     new Notice(`VaultQuery: ${this.runIssues.length} trigger action(s) did not apply:\n${shown.join('\n')}${suffix}`);
     this.runIssues = [];
@@ -158,8 +162,50 @@ export class TriggerService {
         const actions = this.triggerFunctions.getPendingActions();
         const affectedPaths = new Set<string>();
 
-        for (const action of actions) {
+        for (let index = 0; index < actions.length; index++) {
+          const action = actions[index];
+
+          if (index && index % ACTION_BATCH_SIZE === 0) await new Promise<void>(resolve => window.setTimeout(resolve, 0));
+
           try {
+            if (isPropertyAction(action)) {
+              const group = [action];
+
+              while (index + 1 < actions.length) {
+                const next = actions[index + 1];
+
+                if (!isPropertyAction(next) || next.params.path !== action.params.path) break;
+                group.push(next);
+                index++;
+              }
+
+              await this.applyProperties(action.params.path, group);
+              affectedPaths.add(action.params.path);
+              continue;
+            }
+
+            if (action.type === 'move_completed_tasks') {
+              const { path, lineNumber } = action.params;
+              const numbers = [lineNumber];
+
+              while (index + 1 < actions.length) {
+                const next = actions[index + 1];
+
+                if (next.type !== action.type || next.params.path !== path) break;
+                numbers.push(next.params.lineNumber);
+                index++;
+              }
+
+              const file = this.getFile(path, action.type);
+
+              if (file) {
+                await this.transformFile(file, content => moveCompletedTasks(content, numbers));
+                affectedPaths.add(path);
+              }
+
+              continue;
+            }
+
             const result = await this.executeAction(action);
 
             if (result.affectedPath) {
@@ -186,13 +232,6 @@ export class TriggerService {
         }
 
         this.triggerFunctions.setProcessingTriggers(true);
-
-        const pendingCount = this.triggerFunctions.getPendingActionsCount();
-
-        if (pendingCount > MAX_ACTIONS_PER_PASS) {
-          logger.warn(`Too many actions queued (${pendingCount}), limiting to ${MAX_ACTIONS_PER_PASS}`);
-          this.triggerFunctions.limitPendingActions(MAX_ACTIONS_PER_PASS);
-        }
       }
 
       if (cascadeDepth >= MAX_CASCADE_DEPTH) {
@@ -207,18 +246,8 @@ export class TriggerService {
     if (throwOnError && issues.length > 0) throw new Error(`Trigger actions failed: ${issues.join('; ')}`);
   }
 
-  private async executeAction(action: PendingAction): Promise<{ affectedPath?: string }> {
+  private async executeAction(action: Exclude<PendingAction, PropertyAction | { type: 'move_completed_tasks' }>): Promise<{ affectedPath?: string }> {
     switch (action.type) {
-      case 'set_property':
-        await this.setProperty(action.params);
-
-        return { affectedPath: action.params.path };
-
-      case 'remove_property':
-        await this.removeProperty(action.params);
-
-        return { affectedPath: action.params.path };
-
       case 'notify':
         new Notice(action.params.message);
 
@@ -320,25 +349,17 @@ export class TriggerService {
     }
   }
 
-  private async setProperty({ path, key, value }: SetPropertyParams): Promise<void> {
-    const file = this.getFile(path, 'set_property');
+  private async applyProperties(path: string, actions: PropertyAction[]): Promise<void> {
+    const file = this.getFile(path, actions[0].type);
 
     if (!file) return;
+    const edits = actions.map<PropertyMutation>(action => action.type === 'set_property'
+      ? { type: 'setProperty', ...action.params, valueType: null }
+      : { type: 'deleteProperty', ...action.params });
 
-    await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+    await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
       this.deps.assertAccess();
-      fm[key] = toFrontmatterValue(value, null, fm[key]);
-    });
-  }
-
-  private async removeProperty({ path, key }: RemovePropertyParams): Promise<void> {
-    const file = this.getFile(path, 'remove_property');
-
-    if (!file) return;
-
-    await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-      this.deps.assertAccess();
-      delete fm[key];
+      applyPropertyMutations(frontmatter, edits);
     });
   }
 
@@ -360,14 +381,7 @@ export class TriggerService {
 
     if (!file) return;
 
-    await this.transformFile(file, (currentContent) => {
-      // Preserve frontmatter when setting content
-      // The content parameter is just the body; we need to keep existing frontmatter
-      const frontmatterMatch = currentContent.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
-      const frontmatter = frontmatterMatch ? frontmatterMatch[0] : '';
-
-      return frontmatter + content;
-    });
+    await this.transformFile(file, current => replaceNoteBody(current, content));
   }
 
   private async replaceContent({ path, search, replacement }: ReplaceContentParams): Promise<void> {
@@ -452,14 +466,14 @@ export class TriggerService {
 
   private async updateTask({ path, lineNumber, status, taskText }: UpdateTaskParams): Promise<void> {
     await this.rewriteTask(path, lineNumber, 'update_task', status, (parsed, checkbox) => {
-      const text = taskText === null ? parsed.text : taskText;
+      const text = taskText === null ? parsed.text : TaskEditPlanner.replaceTaskText(parsed.text, taskText, checkbox);
 
-      return `${parsed.prefix}${checkbox}] ${text}`;
+      return `${parsed.prefix}${checkbox}]${parsed.spacing || ' '}${text}`;
     });
   }
 
   private async setTaskStatus({ path, lineNumber, status }: CompleteTaskParams): Promise<void> {
-    await this.rewriteTask(path, lineNumber, 'complete_task', status, (parsed, checkbox) => `${parsed.prefix}${checkbox}${parsed.rest}`);
+    await this.rewriteTask(path, lineNumber, 'complete_task', status, (parsed, checkbox) => `${parsed.prefix}${checkbox}]${parsed.spacing}${parsed.text}`);
   }
 
   private async rewriteTask(path: string, lineNumber: number, action: string, status: string | null, render: (parsed: ParsedTaskLine, checkbox: string) => string): Promise<void> {
@@ -502,20 +516,16 @@ export class TriggerService {
         return null;
       }
 
-      if (level === null && headingText !== null) {
-        return this.headingPlanner.emitHeadingLine({ path, level: match[1].length, heading_text: headingText }, line);
-      }
-
       return this.headingPlanner.emitHeadingLine({
         path,
-        level: clampHeadingLevel(level ?? match[1].length),
+        level: level ?? match[1].length,
         heading_text: headingText ?? match[2],
-      });
+      }, line);
     });
   }
 
   private async addHeading({ path, level, text, afterLine }: AddHeadingParams): Promise<void> {
-    const line = this.headingPlanner.emitHeadingLine({ path, level: clampHeadingLevel(level), heading_text: text });
+    const line = this.headingPlanner.emitHeadingLine({ path, level, heading_text: text });
 
     await this.insertLineAfter(path, 'add_heading', afterLine, line);
   }
@@ -554,7 +564,7 @@ export class TriggerService {
     if (!file) return;
 
     await this.transformFile(file, (content) => {
-      const range = MarkdownTableUtils.findTableByIndex(content, tableIndex);
+      const range = MarkdownTableUtils.findTableByIndex(content, tableIndex, this.app.metadataCache.getFileCache(file)?.sections);
 
       if (!range) {
         this.reportIssue(action, `table ${tableIndex} not found in ${path}`);

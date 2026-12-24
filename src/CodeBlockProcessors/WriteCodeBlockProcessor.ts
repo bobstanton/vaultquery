@@ -1,5 +1,5 @@
 import { processQueryBlock } from './QueryBlockLifecycle';
-import { App, MarkdownPostProcessorContext, MarkdownRenderChild, Notice, setIcon } from 'obsidian';
+import { App, MarkdownPostProcessorContext, MarkdownRenderChild, setIcon } from 'obsidian';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { createLoadingIndicator } from '../utils/IndexingUtils';
 import { parseQueryBlock } from '../utils/QueryParsingUtils';
@@ -139,7 +139,7 @@ export class WriteCodeBlockProcessor {
         app: this.app,
         settings: this.plugin.settings,
         parsed: parsed,
-        openFile: createOpenFileHandler(this.app),
+        openFile: createOpenFileHandler(this.app, ctx.sourcePath),
         onApply: async () => {
           const recoverStale = planId ? async () => {
             if (!this.renderGuard.isCurrent(container, renderVersion)) return;
@@ -180,10 +180,7 @@ export class WriteCodeBlockProcessor {
       PreviewGridRenderer.renderPreview(currentPreviewResult, previewContext);
 
       if (planNotice) {
-        const notice = writeContainer.createDiv({ cls: 'vaultquery-preview-notice', text: planNotice });
-
-        notice.setAttribute('role', 'alert');
-        writeContainer.prepend(notice);
+        BaseRenderer.renderError(writeContainer, { title: 'Apply failed', message: planNotice }).setAttribute('role', 'alert');
       }
     }
 
@@ -299,7 +296,6 @@ export class WriteCodeBlockProcessor {
     catch (error: unknown) {
       if (error instanceof FilePreviewStaleError && recoverStale) {
         logger.info('Write preview requires another review', { table: previewResult.table, operation: previewResult.op, reason: error.message });
-        new Notice('Nothing was written. Review the refreshed preview and apply again.');
         await recoverStale();
 
         return;

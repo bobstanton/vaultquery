@@ -1,11 +1,12 @@
+import { checkNoteDestinations } from './NoteFileEdits';
 import { appendAll } from '../utils/ArrayUtils';
 import { App, TFile, normalizePath, getFrontMatterInfo, parseYaml } from 'obsidian';
 import { ContentLocationService } from '../Services/ContentLocationService';
 import { HeadingEditPlanner, ListItemEditPlanner, TableEditPlanner, TaskEditPlanner } from '../EditPlanner';
-import { toFrontmatterValue } from '../utils/FrontmatterValueParser';
+import { applyPropertyMutations, type PropertyMutation } from './PropertyMutations';
 import { createFileWithFolders, resolveVaultFile } from '../utils/VaultUtils';
 import { pathParent } from '../utils/PathUtils';
-import { assertTextFileSource, processFileContents, readTextFileSource } from './FileWriteOperations';
+import { assertTextFileSource, processFileContents, readTextFileSource, replaceNoteBody } from './FileWriteOperations';
 import type { TextFileSource } from './FileWriteOperations';
 import { FilePreviewStaleError, FileWriteApplyError } from './FileWriteTypes';
 import { getErrorMessage } from '../utils/ErrorMessages';
@@ -30,13 +31,14 @@ interface PathIntentGroup {
   headings: HeadingIntent[];
   listItems: ListItemIntent[];
   tables: TableIntent[];
-  properties: Array<Extract<ObsidianEditIntent, { type: 'setProperty' | 'deleteProperty' }>>;
+  properties: PropertyMutation[];
 }
 
 interface PreparedPathEdits {
   content: string;
   properties: PathIntentGroup['properties'];
   frontmatter: unknown;
+  modified?: number;
 }
 
 interface ApplyContext {
@@ -68,7 +70,7 @@ export class ObsidianEditApplier {
     this.tablePlanner = new TableEditPlanner();
   }
 
-  public async applyIntents(intents: ObsidianEditIntent[], sources: ReadonlyMap<string, TextFileSource>, assertAccess: () => void): Promise<ApplyIntentsResult> {
+  public async applyIntents(intents: ObsidianEditIntent[], sources: ReadonlyMap<string, TextFileSource>, assertAccess: () => void, strict = false): Promise<ApplyIntentsResult> {
     const warnings: string[] = [];
     const context: ApplyContext = { sources: new Map(sources), assertAccess, completed: new Set(), changed: new Set(), writing: false };
 
@@ -77,7 +79,10 @@ export class ObsidianEditApplier {
         await this.checkSource(path, context);
       }
 
+      checkNoteDestinations(this.app.vault, intents);
       const prepared = await this.preparePathGroups(intents, warnings, context);
+
+      if (strict && warnings.length) throw new FilePreviewStaleError(warnings[0]);
 
       for (const intent of intents) {
         if (intent.type === 'createNote' || intent.type === 'deleteNote') {
@@ -102,6 +107,27 @@ export class ObsidianEditApplier {
 
       await this.applyPathGroups(prepared, context);
 
+      for (const intent of intents) {
+        if (intent.type !== 'editNoteFile' || !intent.destination) continue;
+        const { path, destination } = intent;
+
+        context.currentPath = path;
+        context.assertAccess();
+        const file = this.getFile(path);
+
+        if (file !== context.sources.get(path)?.file || this.app.vault.getAbstractFileByPath(destination)) {
+          throw new FilePreviewStaleError(`Cannot rename ${path} to ${destination}`);
+        }
+
+        context.writing = true;
+        await this.app.fileManager.renameFile(file, destination);
+        context.writing = false;
+        context.changed.delete(path);
+        context.changed.add(destination);
+        context.completed.delete(path);
+        context.completed.add(destination);
+      }
+
       return { affectedPaths: [...context.changed], warnings };
     } catch (error) {
       if (!context.changed.size && error instanceof FilePreviewStaleError) throw error;
@@ -121,6 +147,7 @@ export class ObsidianEditApplier {
     const expected = preparedSource(context.sources, path);
 
     assertTextFileSource(path, expected, await readTextFileSource(this.app.vault, path, expected.frontmatterOnly));
+    if (expected.modified !== undefined && expected.file?.stat.mtime !== expected.modified) throw new FilePreviewStaleError(`File changed since preview: ${path}`);
     context.assertAccess();
   }
 
@@ -151,7 +178,7 @@ export class ObsidianEditApplier {
     else if (this.isTableIntent(intent)) {
       group.tables.push(intent);
     }
-    else if (intent.type === 'setProperty' || intent.type === 'deleteProperty') {
+    else if (intent.type === 'editFrontmatterTags' || intent.type === 'setProperty' || intent.type === 'deleteProperty') {
       group.properties.push(intent);
     }
   }
@@ -217,7 +244,11 @@ export class ObsidianEditApplier {
         throw new Error(`Frontmatter must be a mapping to edit its properties: ${path}`);
       }
 
-      prepared.set(path, { content: planned, properties: group.properties, frontmatter });
+      if (group.properties.length && isRecord(frontmatter)) applyPropertyMutations(structuredClone(frontmatter), group.properties);
+      const modified = group.ordered.reduce<number | undefined>((value, intent) =>
+        intent.type === 'editNoteFile' ? intent.modified ?? value : value, undefined);
+
+      prepared.set(path, { content: planned, properties: group.properties, frontmatter, modified });
     }
 
     return prepared;
@@ -253,10 +284,27 @@ export class ObsidianEditApplier {
             throw new FilePreviewStaleError(`Frontmatter changed before writing: ${path}`);
           }
 
-          this.applyPropertyMutations(frontmatter, edits.properties);
+          applyPropertyMutations(frontmatter, edits.properties);
         });
 
         context.changed.add(path);
+        context.writing = false;
+      }
+
+      if (edits.modified !== undefined) {
+        const { mtime, size } = file.stat;
+        const bytes = await this.app.vault.readBinary(file);
+
+        context.assertAccess();
+
+        if (file.path !== path || file.stat.mtime !== mtime || file.stat.size !== size || this.getFile(path) !== file) {
+          throw new FilePreviewStaleError(`File changed before writing: ${path}`);
+        }
+
+        context.writing = true;
+        await this.app.vault.modifyBinary(file, bytes, { mtime: edits.modified });
+        context.changed.add(path);
+        if (file.stat.mtime !== edits.modified) throw new Error(`Could not set modified time: ${path}`);
         context.writing = false;
       }
 
@@ -270,7 +318,7 @@ export class ObsidianEditApplier {
 
     for (const intent of intents) {
       if (intent.type === 'replaceNoteBody') {
-        content = content.slice(0, getFrontMatterInfo(content).contentStart) + intent.content;
+        content = replaceNoteBody(content, intent.content);
       }
       else if (intent.type === 'replaceNoteContent') {
         content = this.applyContentPatch(content, intent.baselineContent, intent.content);
@@ -299,7 +347,8 @@ export class ObsidianEditApplier {
       appendAll(tableCells, intent.tableCells);
     }
 
-    const tablePlan = this.tablePlanner.planTableEdits(ctx, tableCells);
+    const sections = tableCells.length ? this.app.metadataCache.getFileCache(this.getFile(path))?.sections : undefined;
+    const tablePlan = this.tablePlanner.planTableEdits(ctx, tableCells, sections);
     const headingPlan = this.headingPlanner.planHeadingEdits(ctx, headingsAfter, headingsToDelete);
     const taskPlan = this.taskPlanner.planTaskEdits(ctx, tasksAfter, tasksToDelete);
     const listItemPlan = await this.listItemPlanner.planListItemEdits(ctx, listItemsAfter, listItemsToDelete, this.queryListItemsByListIndex);
@@ -325,17 +374,6 @@ export class ObsidianEditApplier {
     }
 
     return { after, toDelete };
-  }
-
-  private applyPropertyMutations(frontmatter: Record<string, unknown>, intents: PathIntentGroup['properties']): void {
-    for (const intent of intents) {
-      if (intent.type === 'setProperty') {
-        frontmatter[intent.key] = Array.isArray(intent.value) ? intent.value : toFrontmatterValue(intent.value, intent.valueType, frontmatter[intent.key]);
-      }
-      else {
-        delete frontmatter[intent.key];
-      }
-    }
   }
 
   private sortAndValidateEdits(edits: ReplaceRangeEdit[], warnings: string[]): ReplaceRangeEdit[] {

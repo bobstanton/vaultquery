@@ -1,10 +1,12 @@
+import { hasWrapper, storageName, tabularViews } from './JsonViews';
+import type { TabularSchema } from './JsonViews';
 import type { Database } from 'sql.js';
 import type { TabularColumn, TabularDocument, TabularFormat, TabularValue } from './TabularTypes';
 import { DataFileError } from './TabularTypes';
 import { validateCsvHeaders } from './CsvCodec';
 import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
 
-function columnSql(column: TabularColumn, csv: boolean): string {
+function columnSql(column: TabularColumn, csv: boolean, binary: boolean): string {
   const name = quoteIdentifier(column.name);
   const noNul = `instr(${name}, CAST(x'00' AS TEXT)) = 0`;
 
@@ -12,22 +14,46 @@ function columnSql(column: TabularColumn, csv: boolean): string {
     return `${name} TEXT NOT NULL DEFAULT '' CHECK (typeof(${name}) = 'text') CONSTRAINT "_vq_csv_no_nul" CHECK (${noNul})`;
   }
 
-  const storage = column.type === 'BOOLEAN' ? 'INTEGER' : column.type === 'JSON' ? 'TEXT' : column.type;
+  const storage = column.type === 'BOOLEAN' ? 'INTEGER' : column.type === 'JSON' ? (binary ? 'BLOB' : 'TEXT') : column.type;
   const value = `typeof(${name})`;
 
   const check = column.type === 'TEXT' ? `${value} = 'text' AND ${noNul}`
     : column.type === 'BOOLEAN' ? `${name} IN (0, 1)`
-    : column.type === 'JSON' ? `json_valid(${name})`
+    : column.type === 'JSON' ? `json_valid(${name}${binary ? ', 8' : ''})`
     : column.type === 'REAL' ? `${value} IN ('real', 'integer')`
     : `${value} = 'integer'`;
 
   return `${name} ${storage} CHECK (${name} IS NULL OR (${check}))`;
 }
 
-export function tabularTableSql(document: Pick<TabularDocument, 'path' | 'columns' | 'format'>): string {
-  const definitions = document.columns.map(column => columnSql(column, document.format.kind === 'csv'));
+export function tabularTableSql(document: TabularSchema, table = storageName(document), constraints: string[] = []): string {
+  const definitions = document.columns.map(column => columnSql(column, document.format.kind === 'csv', table !== document.path));
 
-  return `CREATE TABLE main.${quoteIdentifier(document.path)} ("_vq_row_id" INTEGER PRIMARY KEY AUTOINCREMENT, ${definitions.join(', ')})`;
+  if (table !== document.path && hasWrapper(document)) definitions.push('"_vq_wrapper" BLOB');
+
+  definitions.push(...constraints);
+
+  return `CREATE TABLE main.${quoteIdentifier(table)} ("_vq_row_id" INTEGER PRIMARY KEY AUTOINCREMENT, ${definitions.join(', ')})`;
+}
+
+export function wrapperSql(table: string): string {
+  return `UPDATE main.${quoteIdentifier(table)} SET "_vq_wrapper" = jsonb(?) WHERE "_vq_row_id" = 1`;
+}
+
+export function tabularPlaceholder(schema: TabularSchema): string {
+  const binary = storageName(schema) !== schema.path;
+
+  return '(' + schema.columns.map(column => binary && column.type === 'JSON' ? 'jsonb(?)' : '?').join(', ') + ')';
+}
+
+export function viewStatements(schema: TabularSchema): string[] {
+  return Array.from(tabularViews(schema), ([name, select]) => `CREATE VIEW ${quoteIdentifier(name)} AS ${select}`);
+}
+
+export function dropStatements(schema: TabularSchema): string[] {
+  const views = Array.from(tabularViews(schema).keys(), name => `DROP VIEW IF EXISTS main.${quoteIdentifier(name)}`);
+
+  return [...views.reverse(), `DROP TABLE IF EXISTS main.${quoteIdentifier(storageName(schema))}`];
 }
 
 export const nullableColumn = (column: TabularColumn, format: Pick<TabularFormat, 'kind'>): boolean => column.type !== 'TEXT' || format.kind !== 'csv';
@@ -65,10 +91,15 @@ function validateDocument(document: TabularDocument): void {
 
 /** Caller owns the lock, transaction, relation ownership and write guards. */
 export function loadTabularTable(database: Database, document: TabularDocument): void {
-  validateDocument(document);
   database.run(tabularTableSql(document));
+  insertTabularRows(database, document);
+}
+
+export function insertTabularRows(database: Database, document: TabularDocument): void {
+  validateDocument(document);
+  const table = storageName(document);
   const names = document.columns.map(column => quoteIdentifier(column.name));
-  const insert = database.prepare(`INSERT INTO main.${quoteIdentifier(document.path)} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`);
+  const insert = database.prepare(`INSERT INTO main.${quoteIdentifier(table)} (${names.join(', ')}) VALUES ${tabularPlaceholder(document)}`);
 
   try {
     for (const row of document.rows) {
@@ -78,4 +109,7 @@ export function loadTabularTable(database: Database, document: TabularDocument):
   finally {
     insert.free();
   }
+
+  if (document.wrapper) database.run(wrapperSql(table), [document.wrapper]);
+  for (const sql of viewStatements(document)) database.run(sql);
 }

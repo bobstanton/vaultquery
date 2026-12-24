@@ -16,12 +16,14 @@ export function subscribeAutocompleteSchemaChanges(api: Pick<IVaultQueryAPI, 'on
 }
 
 export interface AutocompleteSchemaRelationInfo {
+  database?: string;
   name: string;
   type: 'table' | 'view';
   description?: string;
 }
 
 export interface AutocompleteSchemaColumnInfo {
+  database?: string;
   relation: string;
   name: string;
   type: string;

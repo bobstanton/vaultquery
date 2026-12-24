@@ -1,6 +1,6 @@
 import { INFO_MESSAGES } from '../utils/ErrorMessages';
 import { formatDisplayValue } from '../utils/ResultFormatUtils';
-import { parseColumnList, parseEnumOption } from '../utils/ConfigParsingUtils';
+import { parseColumnList, parseColumnAlignments } from '../utils/ConfigParsingUtils';
 import { Component, MarkdownRenderer } from 'obsidian';
 import { csvVisibleColumns } from '../Tabular/TabularPresentation';
 import { BaseRenderer } from './BaseRenderer';
@@ -11,10 +11,8 @@ import type { RenderContext } from './BaseRenderer';
 
 interface MarkdownTableConfig {
   options?: Record<string, unknown>;
-  alignment?: Array<'left' | 'center' | 'right'>;
+  alignment?: ReturnType<typeof parseColumnAlignments>;
 }
-
-const ALIGNMENTS = ['left', 'center', 'right'] as const;
 
 const renderComponents = new WeakMap<HTMLElement, Component>();
 
@@ -25,15 +23,7 @@ export class MarkdownTableRenderer extends BaseRenderer {
   }
 
   static parseConfig(options?: Record<string, unknown>): MarkdownTableConfig {
-    const config: MarkdownTableConfig = { options };
-
-    const alignmentValue = typeof options?.alignment === 'string' ? options.alignment : '';
-
-    if (alignmentValue) {
-      config.alignment = alignmentValue.split(',').map(value => parseEnumOption(value, ALIGNMENTS) ?? 'left');
-    }
-
-    return config;
+    return { options, alignment: parseColumnAlignments(options?.alignment) };
   }
 
   static async render(context: RenderContext, config: MarkdownTableConfig = {}): Promise<void> {
@@ -75,7 +65,7 @@ export class MarkdownTableRenderer extends BaseRenderer {
       const th = headerRow.createEl('th');
       const alignment = config.alignment?.[i];
 
-      if (alignment === 'center' || alignment === 'right') {
+      if (alignment) {
         th.addClass(`vaultquery-align-${alignment}`);
       }
 
@@ -92,7 +82,7 @@ export class MarkdownTableRenderer extends BaseRenderer {
         const td = tr.createEl('td');
         const alignment = config.alignment?.[i];
 
-        if (alignment === 'center' || alignment === 'right') {
+        if (alignment) {
           td.addClass(`vaultquery-align-${alignment}`);
         }
 

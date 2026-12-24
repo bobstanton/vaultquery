@@ -4,6 +4,7 @@ import { Component, MarkdownRenderer } from 'obsidian';
 import { csvGridColumnId, csvVisibleColumns } from '../Tabular/TabularPresentation';
 import { ColAutosizeMode, Column, GridAutosizeColsMode, SlickAutoTooltips, SlickDataView, SlickGrid, SlickGroup, SlickGroupItemMetadataProvider, GridOption, WidthEvalMode } from 'slickgrid';
 import type { ColumnSort, Formatter, GroupingComparerItem, GroupingFormatterItem, MultiColumnSort, SingleColumnSort } from 'slickgrid';
+import { GridEditor } from './GridEditing';
 import { BaseRenderer } from './BaseRenderer';
 import { readGridConfig, needsDataView } from './GridConfig';
 import type { GridConfig } from './GridConfig';
@@ -20,7 +21,8 @@ import { releaseFloatingButtons } from './OutputChrome';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { generateUniqueId, escapeHTML, hashString } from '../utils/StringUtils';
 import { parseCssDimension } from '../utils/ConfigParsingUtils';
-import { DATE_COLUMN_FORMATTERS, formatDisplayValue, formatUnknownValue } from '../utils/ResultFormatUtils';
+import { getColumnWidth } from './GridColumnWidths';
+import { formatDisplayValue, formatUnknownValue } from '../utils/ResultFormatUtils';
 import type { RenderContext } from './BaseRenderer';
 import '../slickgrid-alpine-theme.css';
 import { logger as rootLogger } from '../utils/logger';
@@ -29,114 +31,26 @@ declare const activeWindow: Window;
 
 const logger = rootLogger.scope('SlickGrid');
 
-interface TrackedBodyResizeListener {
-  target: EventTarget;
-  type: string;
-  listener: EventListenerOrEventListenerObject;
-  options?: boolean | EventListenerOptions;
+function gridTarget(container: HTMLElement, event: Event): Element | null {
+  const win = container.ownerDocument.defaultView;
+
+  return win && event.target instanceof win.Element ? event.target : null;
 }
 
-const slickGridBodyResizeEventTypes = new Set(['mousemove', 'mouseup', 'touchmove', 'touchend']);
-const slickGridBodyResizeListenerNames = new Set(['resizingHandler', 'resizeEndHandler']);
-const trackedSlickGridBodyResizeListeners: TrackedBodyResizeListener[] = [];
-
-// Patch addEventListener to use passive listeners for scroll-blocking events
-// registered inside VaultQuery grids. This eliminates "[Violation] Added
-// non-passive event listener" warnings from SlickGrid without changing the
-// behavior of listeners registered by Obsidian core or other plugins.
-// The patch is reverted in SlickGridRenderer.cleanup() (plugin unload).
-let originalAddEventListener: EventTarget['addEventListener'] | null = null;
-let originalRemoveEventListener: EventTarget['removeEventListener'] | null = null;
-
-function isInsideVaultQueryGrid(target: EventTarget): boolean {
-  return target instanceof Element && target.closest('.vaultquery-data-grid') !== null;
-}
-
-function isInsidePinnedGrid(target: EventTarget): boolean {
-  return target instanceof Element && target.closest('.vaultquery-grid-pinned') !== null;
-}
-
-function patchPassiveEventListeners(): void {
-  if (originalAddEventListener) return;
-
-  originalAddEventListener = Reflect.get(EventTarget.prototype, 'addEventListener');
-  originalRemoveEventListener = Reflect.get(EventTarget.prototype, 'removeEventListener');
-  const addEventListener = originalAddEventListener;
-  const removeEventListener = originalRemoveEventListener;
-  const passiveEvents = new Set(['touchstart', 'touchmove', 'wheel', 'mousewheel']);
-  const wheelEvents = new Set(['wheel', 'mousewheel']);
-
-  EventTarget.prototype.addEventListener = function(type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
-    if (passiveEvents.has(type) && isInsideVaultQueryGrid(this) && !(wheelEvents.has(type) && isInsidePinnedGrid(this))) {
-      if (typeof options === 'boolean') {
-        options = { capture: options, passive: true };
-      }
-      else if (typeof options === 'undefined') {
-        options = { passive: true };
-      }
-      else if (typeof options === 'object' && options.passive === undefined) {
-        options = { ...options, passive: true };
-      }
-    }
-
-    if (listener && isSlickGridBodyResizeListener(this, type, listener)) {
-      trackedSlickGridBodyResizeListeners.push({
-        target: this,
-        type,
-        listener,
-        options,
-      });
-    }
-
-    return addEventListener.call(this, type, listener, options);
-  };
-
-  EventTarget.prototype.removeEventListener = function(type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions) {
-    if (listener) {
-      removeTrackedSlickGridBodyResizeListener(this, type, listener);
-    }
-
-    return removeEventListener.call(this, type, listener, options);
-  };
-}
-
-function unpatchPassiveEventListeners(): void {
-  if (!originalAddEventListener || !originalRemoveEventListener) return;
-
-  EventTarget.prototype.addEventListener = originalAddEventListener;
-  EventTarget.prototype.removeEventListener = originalRemoveEventListener;
-  originalAddEventListener = null;
-  originalRemoveEventListener = null;
-  trackedSlickGridBodyResizeListeners.length = 0;
-}
-
-function isSlickGridBodyResizeListener(target: EventTarget, type: string, listener: EventListenerOrEventListenerObject): boolean {
-  if (!slickGridBodyResizeEventTypes.has(type)) {
-    return false;
-  }
-
-  if (!(target instanceof HTMLElement) || target.tagName !== 'BODY') {
-    return false;
-  }
-
-  const listenerName = typeof listener === 'function'
-    ? listener.name
-    : listener.handleEvent.name;
-
-  return slickGridBodyResizeListenerNames.has(listenerName);
-}
-
-function removeTrackedSlickGridBodyResizeListener(target: EventTarget, type: string, listener: EventListenerOrEventListenerObject): void {
-  for (let index = trackedSlickGridBodyResizeListeners.length - 1; index >= 0; index--) {
-    const tracked = trackedSlickGridBodyResizeListeners[index];
-
-    if (tracked.target === target && tracked.type === type && tracked.listener === listener) {
-      trackedSlickGridBodyResizeListeners.splice(index, 1);
-    }
-  }
+export interface PagedRows {
+  getLength(): number;
+  getItem(index: number): GridRow;
+  getItemMetadata(): null;
+  mount(grid: SlickGrid): void;
+  sort(columns: [string, boolean][]): void;
+  filter(filters: Map<string, string>): void;
+  dispose(): void;
 }
 
 interface GridRecord {
+  pages?: PagedRows;
+  editor?: GridEditor;
+  resizePending?: boolean;
   id: string;
   container: HTMLElement;
   grid?: SlickGrid;
@@ -215,12 +129,18 @@ export class SlickGridRenderer extends BaseRenderer {
     return widths?.get(columnId);
   }
 
-  static render(context: RenderContext): void {
-    patchPassiveEventListeners();
+  static editorFor(container: HTMLElement): GridEditor | undefined {
+    for (const record of this.records.values()) {
+      if (record.container.parentElement === container) return record.editor;
+    }
 
+    return undefined;
+  }
+
+  static render(context: RenderContext, pages?: PagedRows): void {
     const { results, container } = context;
 
-    if (results.length === 0) {
+    if (!pages && results.length === 0 && !context.editing?.insert) {
       this.cleanupContainer(container);
       registerQueryRefresh(context);
       container.createDiv({ cls: 'vaultquery-empty', text: INFO_MESSAGES.NO_RESULTS });
@@ -229,7 +149,7 @@ export class SlickGridRenderer extends BaseRenderer {
     }
 
     const queryHash = context.parsed?.query ? hashString(context.parsed.query) : undefined;
-    const fields = csvVisibleColumns(results[0], context.dataFileColumns);
+    const fields = pages ? [...context.dataFileColumns ?? []] : results.length ? csvVisibleColumns(results[0], context.dataFileColumns) : context.editing?.columns ?? [];
     const markdownColumns = parseMarkdownColumns(context.parsed.output?.options, fields);
     const markdownColumnsKey = markdownColumnsSignature(markdownColumns);
     let config: GridConfig;
@@ -248,15 +168,18 @@ export class SlickGridRenderer extends BaseRenderer {
       return;
     }
 
-    const configKey = JSON.stringify(config);
+    const configKey = JSON.stringify([config, context.comparisons && [...context.comparisons], context.editingUnavailable, context.editing?.mode, context.editing?.fields, Boolean(context.editing?.insert)]);
     const columnIds = config.shown.map(field => context.dataFileColumns ? csvGridColumnId(field) : field);
-    const existingRecord = this.findCompatibleRecord(container, columnIds, queryHash);
+    const existingRecord = pages ? undefined : this.findCompatibleRecord(container, columnIds, queryHash);
 
     if (existingRecord?.grid && existingRecord.markdownColumns === markdownColumnsKey && existingRecord.configKey === configKey) {
       registerQueryRefresh(context);
       const prepareStartedAt = performance.now();
 
-      existingRecord.data = this.prepareData(results);
+      const restoreSelection = existingRecord.editor?.rememberSelection();
+
+      if (context.editing && existingRecord.editor) existingRecord.editor.editing = context.editing;
+      existingRecord.data = context.editing ? results.map(row => ({ ...row })) : this.prepareData(results);
       existingRecord.fields = fields;
       existingRecord.tree = tree;
       existingRecord.groupPositions = this.groupPositions(existingRecord.data, config.hierarchy);
@@ -269,6 +192,7 @@ export class SlickGridRenderer extends BaseRenderer {
 
       if (activeSort.length && this.sortRows(existingRecord.data, activeSort)) existingRecord.tree = undefined;
       this.showRows(existingRecord);
+      restoreSelection?.();
 
       logger.debug(`SlickGrid updated in place ${existingRecord.id}: rows=${existingRecord.data.length}, columns=${existingRecord.columns.length}, prepareMs=${Math.round(prepareMs)}, updateMs=${Math.round(performance.now() - updateStartedAt)}`);
 
@@ -294,8 +218,8 @@ export class SlickGridRenderer extends BaseRenderer {
     const markdownComponent = new Component();
 
     markdownComponent.load();
-    const columns = this.createColumns(results[0], context, markdownColumns, markdownComponent, config.widths, queryHash).filter(column => config.shown.includes(String(column.field)));
-    const data = this.prepareData(results);
+    const columns = this.createColumns(config, context, markdownColumns, markdownComponent, queryHash);
+    const data = context.editing && !context.editing.direct ? results.map(row => ({ ...row })) : this.prepareData(results);
     const preferredTotalWidth = columns.reduce((sum, col) => sum + (col.width || col.minWidth || 120), 0);
     const currentContainerWidth = gridContainer.offsetWidth || 800;
     const shouldAllowScroll = preferredTotalWidth > currentContainerWidth;
@@ -303,6 +227,7 @@ export class SlickGridRenderer extends BaseRenderer {
     const prepareMs = performance.now() - prepareStartedAt;
 
     const record: GridRecord = {
+      pages,
       id: gridId,
       container: gridContainer,
       data,
@@ -320,11 +245,22 @@ export class SlickGridRenderer extends BaseRenderer {
       collapsed: new Set(),
       filters: new Map(),
       footer: new Map(),
-      autosized: false,
+      autosized: Boolean(pages),
       nextRowId: 0,
     };
 
-    this.createView(record);
+    if (context.editing) record.editor = new GridEditor(context.app, context.editing, container, columns, options, context.onRefresh);
+    if (context.editingUnavailable) BaseRenderer.renderError(container, { title: 'Editing unavailable', message: context.editingUnavailable });
+    const listeners = new AbortController();
+
+    markdownComponent.register(() => listeners.abort());
+    this.setupHorizontalScroll(gridContainer, listeners.signal);
+    gridContainer.addEventListener('mouseover', event => {
+      const link = gridTarget(gridContainer, event)?.closest<HTMLElement>('.slick-path-link');
+
+      if (link?.dataset.path) record.openFile.hover?.(link.dataset.path, event, link);
+    }, { signal: listeners.signal });
+    if (!pages) this.createView(record);
     this.records.set(gridId, record);
     context.readResults = () => record.data;
     context.readColumns = () => record.fields;
@@ -335,7 +271,7 @@ export class SlickGridRenderer extends BaseRenderer {
 
   private static findCompatibleRecord(container: HTMLElement, expectedColumnIds: readonly string[], queryHash: string | undefined): GridRecord | undefined {
     for (const record of this.records.values()) {
-      if (record.disposed || record.queryHash !== queryHash || record.container.parentElement !== container) continue;
+      if (record.pages || record.disposed || record.queryHash !== queryHash || record.container.parentElement !== container) continue;
       const existingColumns = record.columns.map(column => String(column.id));
 
       if (existingColumns.length === expectedColumnIds.length && existingColumns.every((column, index) => column === expectedColumnIds[index])) {
@@ -346,13 +282,22 @@ export class SlickGridRenderer extends BaseRenderer {
     return undefined;
   }
 
-  private static refreshGrid(record: GridRecord): void {
+  private static refreshGrid(record: GridRecord, resetColumns = false): void {
     if (this.records.get(record.id) !== record || !record.grid || !record.container.isConnected) {
       return;
     }
 
+    if (record.editor?.deferResize()) {
+      record.resizePending = true;
+
+      return;
+    }
+
+    record.resizePending = false;
+
     try {
       if (!record.autosized) this.autosizeColumns(record, record.grid);
+      if (resetColumns) record.grid.setColumns(record.columns);
       record.grid.resizeCanvas();
       record.grid.invalidateAllRows();
       record.grid.render();
@@ -360,7 +305,7 @@ export class SlickGridRenderer extends BaseRenderer {
     catch (error) {
       if (this.records.get(record.id) === record && record.container.isConnected) {
         logger.debug(`SlickGrid refresh failed; recreating grid ${record.id}: ${getErrorMessage(error)}`);
-        this.mountGrid(record, 'refresh failure', true);
+        this.mountGrid(record, 'refresh failure');
       }
     }
   }
@@ -419,13 +364,13 @@ export class SlickGridRenderer extends BaseRenderer {
     record.detachedAt = undefined;
 
     if (!record.grid) {
-      this.mountGrid(record, reason, false);
+      this.mountGrid(record, reason);
 
       return;
     }
 
     if (this.hasUsableGridDimensions(record) && !this.hasUsableGridDom(record)) {
-      this.mountGrid(record, reason, true);
+      this.mountGrid(record, reason);
 
       return;
     }
@@ -433,14 +378,8 @@ export class SlickGridRenderer extends BaseRenderer {
     this.refreshGrid(record);
   }
 
-  private static mountGrid(record: GridRecord, reason: string, forceRecreate: boolean): void {
+  private static mountGrid(record: GridRecord, reason: string): void {
     if (this.records.get(record.id) !== record || record.disposed || !record.container.isConnected) {
-      return;
-    }
-
-    if (record.grid && !forceRecreate && this.hasUsableGridDom(record)) {
-      this.refreshGrid(record);
-
       return;
     }
 
@@ -459,7 +398,7 @@ export class SlickGridRenderer extends BaseRenderer {
         record.container.removeChild(record.container.firstChild);
       }
 
-      const grid = new SlickGrid(record.container, record.view ?? record.data, record.columns, record.options);
+      const grid = new SlickGrid(record.container, record.pages ?? record.view ?? record.data, record.columns, record.options);
 
       record.grid = grid;
       grid.onHeaderRowCellRendered.subscribe((_e, args) => this.fillFilterCell(record, args.node, args.column));
@@ -467,6 +406,14 @@ export class SlickGridRenderer extends BaseRenderer {
       if (record.groupProvider) grid.registerPlugin(record.groupProvider);
       grid.registerPlugin(new SlickAutoTooltips({ enableForCells: true, enableForHeaderCells: true, maxToolTipLength: 1000 }));
       grid.init();
+      record.pages?.mount(grid);
+
+      if (record.editor) {
+        record.editor.mount(grid);
+        grid.onBeforeCellEditorDestroy.subscribe(() => {
+          if (record.resizePending) this.scheduleGridRefresh(record);
+        });
+      }
 
       const { queryHash } = record;
 
@@ -479,7 +426,6 @@ export class SlickGridRenderer extends BaseRenderer {
       }
 
       this.attachContainerObservers(record);
-      this.scrollSidewaysOnWheel(record.container);
       this.setupEventHandlers(grid, record);
       logger.debug(`SlickGrid initialized ${record.id}: rows=${record.data.length}, columns=${record.columns.length}, mountMs=${Math.round(performance.now() - mountStartedAt)}`);
 
@@ -492,9 +438,7 @@ export class SlickGridRenderer extends BaseRenderer {
           return;
         }
 
-        if (!record.autosized) this.autosizeColumns(record, grid);
-        grid.setColumns(record.columns);
-        this.refreshGrid(record);
+        this.refreshGrid(record, true);
       }, 50);
     }
     catch (error: unknown) {
@@ -582,8 +526,7 @@ export class SlickGridRenderer extends BaseRenderer {
   private static hasUsableGridElementDom(container: HTMLElement): boolean {
     return container.querySelector('.slick-header-column') !== null
       && container.querySelector('.slick-viewport') !== null
-      && container.querySelector('.grid-canvas') !== null
-      && container.querySelector('.slick-row') !== null;
+      && container.querySelector('.grid-canvas') !== null;
   }
 
   private static clearTimers(gridId: string): void {
@@ -607,8 +550,6 @@ export class SlickGridRenderer extends BaseRenderer {
       return;
     }
 
-    this.cancelActiveColumnResize();
-
     const grid = record.grid;
 
     record.grid = undefined;
@@ -622,6 +563,7 @@ export class SlickGridRenderer extends BaseRenderer {
   }
 
   static cleanupContainer(container: HTMLElement): void {
+    BaseRenderer.releaseSql(container);
     QueryRefreshRegistry.unregister(container);
     releaseFloatingButtons(container);
 
@@ -639,7 +581,7 @@ export class SlickGridRenderer extends BaseRenderer {
     const now = Date.now();
 
     for (const record of Array.from(this.records.values())) {
-      if (record.container.isConnected) {
+      if (record.pages || record.container.isConnected) {
         record.detachedAt = undefined;
 
         continue;
@@ -649,7 +591,10 @@ export class SlickGridRenderer extends BaseRenderer {
 
       if (now - record.detachedAt >= this.DETACHED_GRID_TTL_MS) {
         logger.debug(`SlickGrid ${record.id} released after ${Math.round((now - record.detachedAt) / 1000)}s detached: rows=${record.data.length}`);
+        const owner = record.container.parentElement;
+
         this.cleanupRecord(record);
+        if (owner) QueryRefreshRegistry.restoreOnReattach(owner);
       }
     }
   }
@@ -666,6 +611,7 @@ export class SlickGridRenderer extends BaseRenderer {
     this.destroyMountedGrid(record);
     record.markdownComponent?.unload();
     this.records.delete(record.id);
+    record.pages?.dispose();
     record.view?.destroy();
     record.view = undefined;
     record.tree = undefined;
@@ -676,16 +622,22 @@ export class SlickGridRenderer extends BaseRenderer {
     record.container.removeAttribute('id');
   }
 
-  private static createColumns(firstResult: Record<string, unknown>, context: RenderContext, markdownColumns: MarkdownColumnSelection, markdownComponent: Component, widths: Readonly<Record<string, number>>, queryHash?: string): Column[] {
-    return csvVisibleColumns(firstResult, context.dataFileColumns)
+  private static createColumns(config: GridConfig, context: RenderContext, markdownColumns: MarkdownColumnSelection, markdownComponent: Component, queryHash?: string): Column[] {
+    const { shown, widths, pin, alignment } = config;
+    let pinnedIndex = 0;
+    let unpinnedIndex = pin.length;
+
+    return shown
       .map(key => {
+        const comparison = context.comparisons?.get(key);
         const column: Column = {
           id: context.dataFileColumns ? csvGridColumnId(key) : key,
           name: context.dataFileColumns ? escapeHTML(key) : key,
           field: key,
           sortable: true,
           resizable: true,
-          ...(context.dataFileColumns ? { minWidth: 50, width: 150 } : this.getColumnConfig(key))
+          minWidth: 50,
+          width: comparison ? 360 : context.dataFileColumns ? 150 : getColumnWidth(key)
         };
 
         if (widths[key] !== undefined) {
@@ -701,16 +653,23 @@ export class SlickGridRenderer extends BaseRenderer {
           }
         }
 
-        if (key.includes('(current)')) {
-          column.cssClass = 'vaultquery-current-column';
+        if (comparison) {
+          const variant = comparison.proposed ? 'proposed' : 'current';
+
+          column.cssClass = `vaultquery-${variant}-column`;
+          if (!context.dataFileColumns) column.formatter = (_row, _cell, value, _column, row: Record<string, unknown>) => this.formatComparisonCell(value, comparison.column, row, variant);
         }
-        else if (key.includes('(proposed)')) {
-          column.cssClass = 'vaultquery-proposed-column';
-        }
-        else if (shouldRenderMarkdownColumn(markdownColumns, key)
-          && !column.formatter) {
+        else if (shouldRenderMarkdownColumn(markdownColumns, key)) {
           if (key.toLowerCase() === 'content') column.cssClass = 'vaultquery-markdown-content-cell';
           column.asyncPostRender = this.createMarkdownCellPostRenderer(context, markdownComponent);
+        }
+        else if (!context.dataFileColumns && key === 'path') column.formatter = this.createPathFormatter();
+
+        const align = alignment?.[pin.includes(key) ? pinnedIndex++ : unpinnedIndex++];
+
+        if (align) {
+          column.headerCssClass = `vaultquery-align-${align}`;
+          column.cssClass = [column.cssClass, column.headerCssClass].filter(Boolean).join(' ');
         }
 
         return column;
@@ -775,86 +734,6 @@ export class SlickGridRenderer extends BaseRenderer {
     }
   }
 
-  private static getColumnConfig(key: string): Partial<Column> {
-    const config: Partial<Column> = {};
-
-    const width = this.getColumnWidth(key);
-
-    config.width = width;
-    config.minWidth = 50;
-    // No maxWidth - allow columns to be resized as large as needed
-
-    const formatter = this.getColumnFormatter(key);
-
-    if (formatter) {
-      config.formatter = formatter;
-    }
-
-    return config;
-  }
-
-  private static getColumnWidth(key: string): number {
-    if (DATE_COLUMN_FORMATTERS.has(key)) return 130;
-
-    if (key.includes('(current)') || key.includes('(proposed)')) {
-      return 360;
-    }
-
-    switch (key) {
-      case 'id':
-      case 'rowid':
-      case 'row_index':
-      case 'table_index':
-      case 'level':
-      case 'line_number':
-      case 'array_index':
-      case 'size':
-        return 60;
-      case 'completed':
-        return 80;
-      case 'priority':
-      case 'value_type':
-      case 'link_type':
-        return 90;
-      case 'key':
-      case 'tag_name':
-      case 'column_name':
-      case 'table_name':
-        return 120;
-      case 'title':
-      case 'link_text':
-      case 'link_target':
-        return 180;
-      case 'path':
-        return 220;
-      case 'value':
-      case 'task_text':
-      case 'heading_text':
-      case 'cell_value':
-        return 250;
-      case 'content':
-        return 300;
-      case 'tags':
-        return 150;
-      default:
-        return 120;
-    }
-  }
-
-  private static getColumnFormatter(key: string) {
-    if (key.includes('(current)')) {
-      return this.createCurrentFormatter();
-    }
-
-    if (key.includes('(proposed)')) {
-      return this.createProposedFormatter();
-    }
-
-    if (key === 'path') return this.createPathFormatter();
-
-    return null;
-  }
-
   private static createPathFormatter() {
     return (_row: number, _cell: number, value: unknown, _columnDef: Column, _dataContext: Record<string, unknown>) => {
       if (!value) return '';
@@ -867,6 +746,7 @@ export class SlickGridRenderer extends BaseRenderer {
 
   private static createMarkdownCellPostRenderer(context: RenderContext, component: Component) {
     return (domCellNode: HTMLElement, _row: number, dataContext: Record<string, unknown>, columnDef: Column) => {
+      if (domCellNode.classList.contains('editable')) return;
       const { app } = context;
       const sanitizedContent = markdownCellSource(dataContext[columnDef.field]);
 
@@ -886,22 +766,7 @@ export class SlickGridRenderer extends BaseRenderer {
     };
   }
 
-  private static createCurrentFormatter() {
-    return (_row: number, _cell: number, value: unknown, columnDef: Column, dataContext: Record<string, unknown>) => {
-      return this.formatComparisonCell(value, columnDef, dataContext, 'current');
-    };
-  }
-
-  private static createProposedFormatter() {
-    return (_row: number, _cell: number, value: unknown, columnDef: Column, dataContext: Record<string, unknown>) => {
-      return this.formatComparisonCell(value, columnDef, dataContext, 'proposed');
-    };
-  }
-
-  private static formatComparisonCell(value: unknown, columnDef: Column, dataContext: Record<string, unknown>, variant: 'current' | 'proposed'): string {
-    const suffix = variant === 'current' ? ' (current)' : ' (proposed)';
-    const columnName = typeof columnDef.name === 'string' ? columnDef.name : formatUnknownValue(columnDef.name);
-    const baseFieldName = columnName.replace(suffix, '');
+  private static formatComparisonCell(value: unknown, baseFieldName: string, dataContext: Record<string, unknown>, variant: 'current' | 'proposed'): string {
     const changedFieldName = `_${baseFieldName}_changed`;
     const formattedValue = formatDisplayValue(value, baseFieldName);
     const escapedValue = escapeHTML(formattedValue);
@@ -919,18 +784,47 @@ export class SlickGridRenderer extends BaseRenderer {
     return `<span title="${escapedTitle}" class="${changedClass}">${escapedValue}</span>`;
   }
 
-  private static scrollSidewaysOnWheel(container: HTMLElement): void {
+  private static setupHorizontalScroll(container: HTMLElement, signal: AbortSignal): void {
+    let drag: { id: number; x: number; y: number; left: number; scroller: HTMLElement } | undefined;
+
+    container.addEventListener('pointerdown', event => {
+      drag = undefined;
+      if (event.pointerType !== 'touch' || !event.isPrimary || !gridTarget(container, event)?.closest('.slick-viewport')) return;
+      const scroller = container.querySelector<HTMLElement>('.slick-docking-horizontal-scroller');
+
+      if (scroller) drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: scroller.scrollLeft, scroller };
+    }, { passive: true, signal });
+
+    container.addEventListener('pointermove', event => {
+      if (!drag || event.pointerId !== drag.id) return;
+      const dx = drag.x - event.clientX;
+
+      if (Math.abs(dx) > Math.max(5, Math.abs(drag.y - event.clientY))) drag.scroller.scrollLeft = drag.left + dx;
+    }, { passive: true, signal });
+
+    const stopDrag = () => { drag = undefined; };
+
+    container.addEventListener('pointerup', stopDrag, { signal });
+    container.addEventListener('pointercancel', stopDrag, { signal });
     container.addEventListener('wheel', event => {
       const scroller = container.querySelector<HTMLElement>('.slick-docking-horizontal-scroller');
 
       if (!scroller || !event.deltaX || scroller.contains(event.targetNode)) return;
       scroller.scrollLeft += event.deltaX * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? scroller.clientWidth : 1);
-    }, { passive: true });
+    }, { passive: true, signal });
   }
 
   private static setupEventHandlers(grid: SlickGrid, record: GridRecord): void {
     grid.onSort.subscribe((_e, args) => {
-      if (this.sortRows(record.data, this.getSortColumns(args))) {
+      const columns = this.getSortColumns(args);
+
+      if (record.pages) {
+        record.pages.sort(columns.map(column => [String(column.sortCol?.field), Boolean(column.sortAsc)]));
+
+        return;
+      }
+
+      if (this.sortRows(record.data, columns)) {
         record.tree = undefined;
         this.showRows(record);
       }
@@ -959,12 +853,10 @@ export class SlickGridRenderer extends BaseRenderer {
         const path = target.getAttribute('data-path');
 
         if (path) {
-          record.openFile(path);
+          record.openFile(path, e.getNativeEvent<MouseEvent>());
         }
       }
     });
-
-    this.setupMobileResizeHandlers(grid);
   }
 
   private static sortRows(rows: Record<string, unknown>[], sortColumns: readonly ColumnSort[]): boolean {
@@ -1022,6 +914,7 @@ export class SlickGridRenderer extends BaseRenderer {
 
     record.grid?.invalidateAllRows();
     record.grid?.render();
+    record.editor?.highlight();
   }
 
   private static groupPositions(rows: readonly GridRow[], hierarchy: GridHierarchy | undefined): Map<string, number> {
@@ -1040,6 +933,7 @@ export class SlickGridRenderer extends BaseRenderer {
     const view = new SlickDataView<GridRow>({ groupItemMetadataProvider: record.groupProvider ?? null });
 
     view.onRowCountChanged.subscribe(() => {
+      record.editor?.updateInsertVisibility();
       record.grid?.updateRowCount();
       record.grid?.render();
     });
@@ -1205,9 +1099,11 @@ export class SlickGridRenderer extends BaseRenderer {
   }
 
   private static applyFilters(record: GridRecord): void {
+    if (record.pages) return record.pages.filter(record.filters);
     if (!record.view) return;
     this.matchTree(record);
     record.view.refresh();
+    record.editor?.highlight();
     this.updateFooter(record);
     record.grid?.invalidateAllRows();
     record.grid?.render();
@@ -1281,30 +1177,6 @@ export class SlickGridRenderer extends BaseRenderer {
     return typeof field === 'string' || typeof field === 'number' ? String(field) : null;
   }
 
-  private static setupMobileResizeHandlers(grid: SlickGrid): void {
-    const container = grid.getContainerNode();
-
-    if (!container) return;
-
-    const resizeHandles = Array.from(container.querySelectorAll<HTMLElement>('.slick-resizable-handle'));
-
-    const touchHandler = (e: TouchEvent) => {
-      e.stopPropagation();
-    };
-
-    for (const handle of resizeHandles) {
-      handle.addEventListener('touchstart', touchHandler, { passive: false });
-      handle.addEventListener('touchmove', touchHandler, { passive: false });
-      handle.addEventListener('touchend', touchHandler, { passive: false });
-    }
-  }
-
-  private static cancelActiveColumnResize(): void {
-    for (const tracked of trackedSlickGridBodyResizeListeners.splice(0)) {
-      tracked.target.removeEventListener(tracked.type, tracked.listener, tracked.options);
-    }
-  }
-
   static cleanup(): void {
     for (const record of Array.from(this.records.values())) {
       this.cleanupRecord(record);
@@ -1312,6 +1184,5 @@ export class SlickGridRenderer extends BaseRenderer {
 
     this.resizeTimers.clear();
     this.restoreTimers.clear();
-    unpatchPassiveEventListeners();
   }
 }

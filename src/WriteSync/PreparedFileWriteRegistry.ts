@@ -15,6 +15,7 @@ export interface PreparedMarkdownWrite {
 }
 
 interface PlanData {
+  sqlite: import('../Database/AttachedWrites').AttachedWrite;
   markdown: PreparedMarkdownWrite;
   'data-file': PreparedCsvWrite;
   other_files: PreparedOtherFiles;
@@ -31,7 +32,7 @@ interface Entry<T> {
 type PlanMaps = { [K in Kind]: Map<string, Entry<PlanData[K]>> };
 
 export class PreparedFileWriteRegistry {
-  private readonly plans: PlanMaps = { markdown: new Map(), 'data-file': new Map(), other_files: new Map() };
+  private readonly plans: PlanMaps = { sqlite: new Map(), markdown: new Map(), 'data-file': new Map(), other_files: new Map() };
   private readonly kinds = new Map<string, Kind>();
   private readonly pendingPaths = new Map<string, Promise<unknown>>();
   private readonly active = new Set<Promise<unknown>>();
@@ -47,8 +48,8 @@ export class PreparedFileWriteRegistry {
     const settings = this.settings, database = this.database();
 
     const key = JSON.stringify([settings.allowWriteOperations, settings.indexingInterval,
-      settings.otherFileContentExtensions, settings.excludePatterns, settings.dataFileMaxSizeMiB,
-      settings.enableDataFileReads, settings.maxFileSizeKB, settings.enabledFeatures]);
+      settings.indexImageMetadata, settings.enableExifKit, settings.otherFileContentExtensions, settings.excludePatterns, settings.dataFileMaxSizeMiB,
+      settings.enableAttachedDatabases, settings.allowAttachedDatabaseWrites, settings.providerStorageLimitMiB, settings.externalRoots, settings.enableDataFileReads, settings.maxFileSizeKB, settings.enabledFeatures]);
 
     if (key === this.configuration && database === this.currentDatabase) return;
     this.configuration = key;
@@ -66,6 +67,10 @@ export class PreparedFileWriteRegistry {
 
       if (this.disposed || !this.currentDatabase || revision !== this.revision) {
         throw new FilePreviewStaleError('File preview was invalidated because settings or database changed. Generate a fresh preview.');
+      }
+
+      if (kind === 'sqlite' && (!this.settings.enableAttachedDatabases || !this.settings.allowAttachedDatabaseWrites)) {
+        throw new Error('Enable Other databases and allow writes to attached databases in VaultQuery settings.');
       }
 
       if (kind === 'data-file') assertDataFileReads(this.settings);

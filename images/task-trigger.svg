@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 280" width="780" height="280" role="img" aria-labelledby="t d">
+<title id="t">Move completed tasks to the bottom</title><desc id="d">In Obsidian, checking the reservation and host tasks moves them below the two remaining tasks.</desc>
+<style>
+.pending,.pointer{opacity:0}
+.reservation{transform:translateY(79.2px)}
+.trophies{transform:translateY(-26.4px)}
+.announcements{transform:translateY(-52.8px)}
+@media (prefers-reduced-motion:no-preference){
+  .tasks,.tasks g,.pointer{animation-duration:8s;animation-iteration-count:infinite;animation-timing-function:ease-in-out}
+  .tasks{animation-name:reset}
+  .reservation{animation-name:moveFirst}
+  .trophies{animation-name:upOne}
+  .host{animation-name:moveSecond}
+  .announcements{animation-name:upTwo}
+  .reservation .pending{animation-name:originalFirst}
+  .reservation .done{animation-name:checkedFirst}
+  .host .pending{animation-name:originalSecond}
+  .host .done{animation-name:checkedSecond}
+  .pointer{animation-name:point}
+}
+@keyframes reset{0%,94%{opacity:1}97%,98%{opacity:0}100%{opacity:1}}
+@keyframes originalFirst{0%,21%{opacity:1}22%,100%{opacity:0}}
+@keyframes checkedFirst{0%,21%{opacity:0}22%,100%{opacity:1}}
+@keyframes originalSecond{0%,52%{opacity:1}53%,100%{opacity:0}}
+@keyframes checkedSecond{0%,52%{opacity:0}53%,100%{opacity:1}}
+@keyframes moveFirst{
+  0%,27%{transform:translateY(0);opacity:1}
+  30%{transform:translateY(6px);opacity:0}
+  34%{transform:translateY(72px);opacity:0}
+  38%,100%{transform:translateY(79.2px);opacity:1}
+}
+@keyframes upOne{0%,30%{transform:translateY(0)}36%,100%{transform:translateY(-26.4px)}}
+@keyframes moveSecond{
+  0%,30%{transform:translateY(0)}
+  36%,58%{transform:translateY(-26.4px);opacity:1}
+  61%{transform:translateY(-21px);opacity:0}
+  65%{transform:translateY(-6px);opacity:0}
+  69%,100%{transform:translateY(0);opacity:1}
+}
+@keyframes upTwo{
+  0%,30%{transform:translateY(0)}
+  36%,61%{transform:translateY(-26.4px)}
+  67%,100%{transform:translateY(-52.8px)}
+}
+@keyframes point{
+  0%,6%{transform:translate(166px,255px);opacity:0}
+  10%{opacity:1}
+  19%,24%{transform:translate(88px,167px)}
+  21%{transform:translate(88px,167px) scale(.8)}
+  30%,40%{transform:translate(62px,176px)}
+  50%,55%{transform:translate(88px,193px)}
+  52%{transform:translate(88px,193px) scale(.8)}
+  62%{transform:translate(62px,207px);opacity:1}
+  70%,100%{transform:translate(62px,220px);opacity:0}
+}
+</style>
+<rect width="780" height="630" fill="#ffffff"/>
+<g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<rect x="0" y="40" width="44" height="590" fill="rgb(255, 255, 255)"/><line x1="43.7" y1="40" x2="43.7" y2="630" stroke="rgb(228, 228, 228)" stroke-width="0.666667"/><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="13.7" y="52"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"></path><path d="M14 2v5a1 1 0 0 0 1 1h5"></path><circle cx="11.5" cy="14.5" r="2.5"></circle><path d="M13.3 16.3 15 18"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="13.7" y="82"><circle cx="12" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><circle cx="18" cy="6" r="3"></circle><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"></path><path d="M12 12v3"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="13.7" y="112"><rect x="3" y="3" width="7" height="9" rx="1"></rect><rect x="14" y="3" width="7" height="5" rx="1"></rect><rect x="14" y="12" width="7" height="9" rx="1"></rect><rect x="3" y="16" width="7" height="5" rx="1"></rect></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="13.7" y="142"><path d="M8 2v4"></path><path d="M16 2v4"></path><rect x="3" y="4" width="18" height="18" rx="2"></rect><path d="M3 10h18"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="13.7" y="172"><path d="M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8"></path><path d="M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z"></path><path d="M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="13.7" y="202"><path d="M12 19h8"></path><path d="m4 17 6-6-6-6"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="13.7" y="232"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><path d="M14 4h7"></path><path d="M14 9h7"></path><path d="M14 15h7"></path><path d="M14 20h7"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="14" y="12"><rect x="1" y="2" width="22" height="20" rx="4" pathLength="100" class="sidebar-toggle-icon-outer"></rect><rect x="4" y="5" width="2" height="14" rx="2" fill="rgb(92, 92, 92)" class="sidebar-toggle-icon-inner"></rect></svg><rect x="44" y="0" width="736" height="630" fill="rgb(255, 255, 255)"/><rect x="44" y="0" width="736" height="40" fill="rgb(246, 246, 246)"/><line x1="44" y1="39.7" x2="780" y2="39.7" stroke="rgb(228, 228, 228)" stroke-width="0.666667"/><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="264" y="12.7"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="720" y="12.7"><path d="m6 9 6 6 6-6"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="748" y="12"><rect x="1" y="2" width="22" height="20" rx="4" pathLength="100" class="sidebar-toggle-icon-outer"></rect><rect x="4" y="5" width="2" height="14" rx="2" fill="rgb(92, 92, 92)" class="sidebar-toggle-icon-inner"></rect></svg><rect x="52" y="6" width="200" height="34.3" rx="10" fill="rgb(255, 255, 255)"/><text textLength="76" lengthAdjust="spacingAndGlyphs" x="62" y="21.6" dominant-baseline="central" font-size="13" fill="rgb(34, 34, 34)">12 - Triggers</text><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="227" y="13.7"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg><rect x="44" y="40" width="736" height="590" fill="rgb(255, 255, 255)"/><rect x="44" y="77.5" width="736" height="552.5" fill="rgb(255, 255, 255)"/><text textLength="422.6" lengthAdjust="spacingAndGlyphs" x="76" y="123.6" dominant-baseline="central" font-size="23.392" font-weight="600" letter-spacing="-0.257312px" fill="rgb(34, 34, 34)">Move completed tasks to the bottom</text><rect x="44" y="40" width="736" height="37.5" fill="rgb(255, 255, 255)"/><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="62" y="50.4"><path d="m12 19-7-7 7-7"></path><path d="M19 12H5"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="90" y="50.4"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="718" y="50.4"><path d="M13 21h8"></path><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path></svg><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="rgb(92, 92, 92)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x="746" y="50.4"><circle cx="12" cy="12" r="1"></circle><circle cx="12" cy="5" r="1"></circle><circle cx="12" cy="19" r="1"></circle></svg><text textLength="76" lengthAdjust="spacingAndGlyphs" x="120" y="58.3" dominant-baseline="central" font-size="13" fill="rgb(34, 34, 34)">12 - Triggers</text>
+</g>
+<g class="tasks" font-family="Arial, sans-serif">
+<g transform="translate(103.4 153.7)"><g class="reservation"><g class="pending"><rect x="-23.7" y="5.7" width="15.4" height="15.4" rx="4" fill="rgba(0, 0, 0, 0)" stroke="rgb(171, 171, 171)" stroke-width=".7"/><text textLength="215.6" lengthAdjust="spacingAndGlyphs" x="0" y="12.9" dominant-baseline="central" font-size="16" fill="rgb(34, 34, 34)">Confirm the reservation with</text><text textLength="43.2" lengthAdjust="spacingAndGlyphs" x="219.8" y="12.9" dominant-baseline="central" font-size="16" text-decoration="underline" fill="rgb(138, 92, 245)">Chili's</text></g><g class="done"><rect x="-23.7" y="5.7" width="15.4" height="15.4" rx="4" fill="rgb(152, 115, 247)" stroke="rgb(152, 115, 247)" stroke-width=".7"/><path d="M-20 13l3 3 5-6" stroke="white" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round"/><text textLength="215.6" lengthAdjust="spacingAndGlyphs" x="0" y="12.9" dominant-baseline="central" font-size="16" text-decoration="line-through" fill="rgb(92, 92, 92)">Confirm the reservation with</text><text textLength="43.2" lengthAdjust="spacingAndGlyphs" x="219.8" y="12.9" dominant-baseline="central" font-size="16" text-decoration="underline" fill="rgb(138, 92, 245)">Chili's</text></g></g></g>
+<g transform="translate(103.4 180.1)"><g class="trophies"><rect x="-23.7" y="5.7" width="15.4" height="15.4" rx="4" fill="rgba(0, 0, 0, 0)" stroke="rgb(171, 171, 171)" stroke-width=".7"/><text textLength="351.3" lengthAdjust="spacingAndGlyphs" x="0" y="12.9" dominant-baseline="central" font-size="16" fill="rgb(34, 34, 34)">Pick up the Dundies trophies &#9195; &#128197; 2005-09-16</text></g></g>
+<g transform="translate(103.4 206.5)"><g class="host"><g class="pending"><rect x="-23.7" y="5.7" width="15.4" height="15.4" rx="4" fill="rgba(0, 0, 0, 0)" stroke="rgb(171, 171, 171)" stroke-width=".7"/><text textLength="122.1" lengthAdjust="spacingAndGlyphs" x="0" y="12.9" dominant-baseline="central" font-size="16" fill="rgb(34, 34, 34)">Choose the host</text></g><g class="done"><rect x="-23.7" y="5.7" width="15.4" height="15.4" rx="4" fill="rgb(152, 115, 247)" stroke="rgb(152, 115, 247)" stroke-width=".7"/><path d="M-20 13l3 3 5-6" stroke="white" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round"/><text textLength="122.1" lengthAdjust="spacingAndGlyphs" x="0" y="12.9" dominant-baseline="central" font-size="16" text-decoration="line-through" fill="rgb(92, 92, 92)">Choose the host</text></g></g></g>
+<g transform="translate(103.4 232.9)"><g class="announcements"><rect x="-23.7" y="5.7" width="15.4" height="15.4" rx="4" fill="rgba(0, 0, 0, 0)" stroke="rgb(171, 171, 171)" stroke-width=".7"/><text textLength="265.2" lengthAdjust="spacingAndGlyphs" x="0" y="12.9" dominant-baseline="central" font-size="16" fill="rgb(34, 34, 34)">Prepare the award announcements</text></g></g>
+</g>
+<path class="pointer" d="M0 0v20l5-5 4 9 4-2-4-9h7z" fill="#222" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/>
+</svg>

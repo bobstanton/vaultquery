@@ -15,8 +15,9 @@ import { quoteIdentifier, sqliteIdentifierKey } from '../utils/SqlIdentifierUtil
 import { findQuerySections, querySectionNames } from '../utils/QueryParsingUtils';
 import type { QuerySection } from '../utils/QueryParsingUtils';
 import { isDataFilePath } from '../Tabular/TabularTableOwnership';
+import { isAbsoluteRootPath } from '../External/ExternalRootSettings';
 import { skipWhitespace } from '../utils/StringUtils';
-import { closesFence, parseFenceLine } from '../utils/MarkdownFenceUtils';
+import { markdownFences } from '../utils/MarkdownFenceUtils';
 import type { ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem } from '../Providers/TableProviderTypes';
 import type { AutocompleteSchemaColumnInfo } from '../utils/AutocompleteSchemaUtils';
 import type { SqlCompletionItem, SqlCompletionProvider, SqlCompletionRequest, SqlCompletionResult } from './SqlCompletionTypes';
@@ -101,6 +102,8 @@ const PLACEHOLDER_DETAILS: Partial<Record<string, string>> = {
   vault: 'Vault name',
   today: 'Current UTC date (YYYY-MM-DD)',
   now: 'Current UTC date and time (ISO 8601)',
+  localToday: 'Local date (YYYY-MM-DD)',
+  localNow: 'Local date and time (YYYY-MM-DDTHH:mm:ss)',
   year: 'Current year in local time',
   month: 'Current month in local time (1-12)',
   day: 'Current day of month in local time (1-31)',
@@ -110,7 +113,15 @@ const PLACEHOLDER_DETAILS: Partial<Record<string, string>> = {
   headings: 'Heading text as a SQL list',
 };
 
-const PLACEHOLDER_VALUES: SuggestionItem[] = ObsidianContextProvider.builtInProperties.map(name => ({ label: `{this.${name}}`, apply: `{this.${name}}`, detail: PLACEHOLDER_DETAILS[name], type: 'variable', boost: 1 }));
+const PLACEHOLDER_VALUES: SuggestionItem[] = ObsidianContextProvider.builtInProperties.map(name => {
+  if (name === 'frontmatter') return {
+    label: '{this.frontmatter.<key>}', apply: '{this.frontmatter.}', cursorOffset: '{this.frontmatter.'.length,
+    detail: 'Frontmatter property by original name', type: 'variable', boost: 1,
+  };
+  const label = `{this.${name}}`;
+
+  return { label, apply: label, detail: PLACEHOLDER_DETAILS[name], type: 'variable', boost: 1 };
+});
 
 PLACEHOLDER_VALUES.push({
   label: '{this.<key>}',
@@ -152,7 +163,6 @@ function getVaultQueryFunctionItems(language: string): SuggestionItem[] {
 }
 
 const SCHEMA_CACHE_TTL_MS = 30_000;
-const MAX_PROPERTY_KEY_SUGGESTIONS = 300;
 
 function emptySchemaCache(): SchemaCache {
   return {
@@ -183,17 +193,29 @@ export class VaultQueryCompletionSource {
       return null;
     }
 
-    const options = await this.getCompletionItems(context.state, completionContext);
+    const items = await this.getCompletionItems(context.state, completionContext);
+    const { from, to, query, mode } = completionContext;
+    const options = this.filterItems(items, query).map(toCompletion);
 
-    if (options.length === 0) {
-      return null;
+    if (!options.length) return null;
+
+    if (mode === 'sql') {
+      const term = query.toLowerCase();
+
+      return {
+        from, to, options, filter: false,
+        getMatch(option) {
+          if (!term) return [];
+          const start = option.label.toLowerCase().indexOf(term);
+
+          return getDisplayLabelMatch(option, [start, start + term.length]);
+        },
+      };
     }
 
     return {
-      from: completionContext.from,
-      to: completionContext.to,
-      options: this.filterItems(options, completionContext.query).map(toCompletion),
-      validFor: completionContext.mode === 'sql' ? /^\w*$/u : /^[\w.{}[\]'"`/ -]*$/u,
+      from, to, options,
+      validFor: /^[\w.{}[\]'"`/ -]*$/u,
       getMatch: getDisplayLabelMatch,
     };
   }
@@ -313,7 +335,7 @@ export class VaultQueryCompletionSource {
       case 'section':
         return QUERY_SECTION_SUGGESTIONS.filter((item) => querySectionNames(context.fence.language).some(name => name === item.label));
       case 'placeholder':
-        return this.getPlaceholderSuggestions();
+        return this.getPlaceholderSuggestions(context.query);
       case 'sql':
         return this.getSqlSuggestions(state, context);
       default:
@@ -348,13 +370,12 @@ export class VaultQueryCompletionSource {
 
     return [
       ...(info?.choices ?? []).map(value => ({ label: value, apply: value, detail: info?.choiceDetails?.[value], type: 'enum' })),
-      ...(info?.examples ?? []).map(value => ({ label: value, apply: value, detail: info?.description, type: 'text' })),
+      ...(info?.examples ?? []).map(value => ({ label: value, apply: value, detail: info?.choiceDetails?.[value] ?? info?.description, type: 'text' })),
     ];
   }
 
   private getYamlValues(language: string, key: string): SuggestionItem[] {
-    const normalizedKey = key.toLowerCase();
-    const providerValues = this.getProviderDefinitionCompletions(language)?.values?.[normalizedKey];
+    const providerValues = this.getProviderValues(language, key);
 
     if (providerValues) {
       return providerValues.map(item => toSuggestionItem(item, 'value'));
@@ -363,8 +384,16 @@ export class VaultQueryCompletionSource {
     return getConfigValues(language, key).map(item => toSuggestionItem(item, 'value'));
   }
 
-  private async getPlaceholderSuggestions(): Promise<SuggestionItem[]> {
+  private async getPlaceholderSuggestions(query: string): Promise<SuggestionItem[]> {
     const schema = await this.getSchemaCache();
+
+    if (query.startsWith('{this.frontmatter.')) {
+      return schema.propertyPlaceholders.map(item => {
+        const label = item.label.replace('{this.', '{this.frontmatter.');
+
+        return { ...item, label, apply: label };
+      });
+    }
 
     return dedupeItems([...PLACEHOLDER_VALUES, ...schema.propertyPlaceholders]);
   }
@@ -379,7 +408,7 @@ export class VaultQueryCompletionSource {
     }
 
     const suggestions = context.mode === 'placeholder'
-      ? await this.getPlaceholderSuggestions()
+      ? await this.getPlaceholderSuggestions(context.query)
       : await this.getSqlSuggestionsForText(request.sql, request.sql.slice(0, cursor), request.scope === 'trigger' ? 'vaultquery-trigger' : 'vaultquery');
 
     const items = this.filterItems(suggestions, context.query).map(({ relation: _relation, ...item }): SqlCompletionItem => item);
@@ -405,12 +434,33 @@ export class VaultQueryCompletionSource {
       return keywordItems(...clauses);
     }
 
+    const identifier = sqlIdentifierAtCursor(beforeCursor);
+    const databases = this.plugin.api?.getDatabases?.() ?? [];
+    const aliasMap = extractSqlAliasMap(currentStatement(sqlSource, beforeCursor.length), true);
+
+    for (const database of databases) {
+      const alias = sqliteIdentifierKey(database.id);
+
+      if (database.state === 'pending' && (sqliteIdentifierKey(identifier?.qualifier ?? '') === alias
+        || [...aliasMap.values()].some(value => sqliteIdentifierKey(value).startsWith(alias + '.')))) {
+        await this.plugin.api?.getDatabaseSchema(database.id).catch(() => undefined);
+        this.invalidateSchemaCache();
+      }
+    }
+
     const schema = await this.getSchemaCache();
 
-    if (sqlContext === 'relation') return schema.relations;
+    if (sqlContext === 'relation') {
+      const quoted = identifier && ['"', '`', '['].includes(beforeCursor[identifier.start]);
 
-    const aliasMap = extractSqlAliasMap(currentStatement(sqlSource, beforeCursor.length));
-    const identifier = sqlIdentifierAtCursor(beforeCursor);
+      const items = quoted ? schema.relations : schema.relations.filter(item => !isAbsoluteRootPath(item.label));
+
+      if (!identifier?.qualifier && databases.length) return [...items, ...databases.map(database => ({
+        label: database.id + '.', apply: database.id + '.', detail: database.path, type: 'namespace',
+      }))];
+
+      return items;
+    }
 
     if (identifier?.qualifier) {
       const { qualifier, qualifierSql } = identifier;
@@ -419,7 +469,7 @@ export class VaultQueryCompletionSource {
 
       return fields.map(column => ({
         label: `${qualifier}.${column.name}`,
-        apply: `${qualifierSql}.${isDataFilePath(column.relation) ? quoteIdentifier(column.name) : column.name}`,
+        apply: `${qualifierSql}.${column.database || isDataFilePath(column.relation) ? quoteIdentifier(column.name) : column.name}`,
         detail: columnDetail(column, true),
         type: 'field',
       }));
@@ -464,7 +514,8 @@ export class VaultQueryCompletionSource {
 
       const relations = schema.relations.map((row) => ({
         label: row.name,
-        apply: isDataFilePath(row.name) ? quoteIdentifier(row.name) : row.name,
+        apply: row.database ? quoteIdentifier(row.database) + '.' + quoteIdentifier(row.name.slice(row.database.length + 1))
+          : isDataFilePath(row.name) ? quoteIdentifier(row.name) : row.name,
         detail: row.description,
         type: row.type,
         boost: isDataFilePath(row.name) ? -1 : 1,
@@ -509,7 +560,7 @@ export class VaultQueryCompletionSource {
 
     try {
       const rows = await this.plugin.api.query(
-        `SELECT DISTINCT key FROM properties ORDER BY key LIMIT ${MAX_PROPERTY_KEY_SUGGESTIONS}`
+        `SELECT DISTINCT key FROM properties ORDER BY key`
       );
 
       return rows
@@ -547,10 +598,19 @@ export class VaultQueryCompletionSource {
   }
 
   public hasYamlValueSuggestions(language: string, key: string): boolean {
-    const normalizedKey = key.toLowerCase();
+    return Boolean(this.getProviderValues(language, key)?.length) || getConfigValues(language, key).length > 0;
+  }
 
-    return Boolean(this.getProviderDefinitionCompletions(language)?.values?.[normalizedKey]?.length)
-      || getConfigValues(language, key).length > 0;
+  private getProviderValues(language: string, key: string) {
+    const values = this.getProviderDefinitionCompletions(language)?.values;
+
+    if (!values) return undefined;
+    const normalized = key.toLowerCase();
+
+    if (Object.prototype.hasOwnProperty.call(values, normalized)) return values[normalized];
+    const match = Object.keys(values).find(candidate => candidate.toLowerCase() === normalized);
+
+    return match === undefined ? undefined : values[match];
   }
 
   private getProviderDefinitionCompletions(language: string): ProviderDefinitionCompletionConfig | null {
@@ -564,33 +624,29 @@ export class VaultQueryCompletionSource {
       return items;
     }
 
-    return items.filter((item) => item.label.toLowerCase().includes(normalizedQuery));
+    const prefixes: SuggestionItem[] = [];
+    const substrings: SuggestionItem[] = [];
+
+    for (const item of items) {
+      const index = item.label.toLowerCase().indexOf(normalizedQuery);
+
+      if (index === 0) prefixes.push(item);
+      else if (index > 0) substrings.push(item);
+    }
+
+    return prefixes.concat(substrings);
   }
 }
 
 export function getActiveFence(state: EditorState, pos: number): ActiveFence | null {
-  const line = state.doc.lineAt(pos);
+  const { doc } = state;
 
-  for (let lineNumber = line.number; lineNumber >= 1; lineNumber--) {
-    const opening = parseFenceLine(state.doc.line(lineNumber).text);
+  for (const { language, start, bodyStart, bodyEnd, end } of markdownFences(doc.toString(), true)) {
+    if (bodyStart >= pos) break;
+    if (bodyEnd < pos) continue;
+    if (!language) return null;
 
-    if (!opening?.language) {
-      continue;
-    }
-
-    if (lineNumber === line.number) {
-      return null;
-    }
-
-    const language = opening.language;
-
-    for (let endLine = lineNumber + 1; endLine <= state.doc.lines; endLine++) {
-      if (closesFence(opening, state.doc.line(endLine).text)) {
-        return endLine >= line.number ? { language, startLine: lineNumber, endLine } : null;
-      }
-    }
-
-    return { language, startLine: lineNumber, endLine: state.doc.lines };
+    return { language, startLine: doc.lineAt(start).number, endLine: end === undefined ? doc.lines + 1 : doc.lineAt(bodyEnd).number };
   }
 
   return null;
@@ -942,7 +998,7 @@ function collectFenceSql(state: EditorState, fence: ActiveFence, cursor?: { line
 function columnItem(column: AutocompleteSchemaColumnInfo): SuggestionItem {
   return {
     label: column.name,
-    apply: isDataFilePath(column.relation) ? quoteIdentifier(column.name) : column.name,
+    apply: column.database || isDataFilePath(column.relation) ? quoteIdentifier(column.name) : column.name,
     detail: columnDetail(column, true),
     relation: column.relation,
     type: 'field',
@@ -958,7 +1014,7 @@ function getPrimaryColumnsForContext(aliasMap: Map<string, string>, schema: Sche
 
     for (const column of fields) {
       items.push(columnItem(column));
-      if (isDataFilePath(column.relation)) continue;
+      if (column.database || isDataFilePath(column.relation)) continue;
       const label = `${column.relation}.${column.name}`;
 
       items.push({ label, apply: label, detail: columnDetail(column), type: 'field' });

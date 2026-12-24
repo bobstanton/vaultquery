@@ -16,6 +16,12 @@ export interface ProviderIndexDefinition {
   name: string;
   columns: string[];
   unique?: boolean;
+  noCase?: boolean;
+}
+
+export interface ProviderForeignKeyDefinition {
+  columns: string[];
+  references: { table: string; columns: string[] };
 }
 
 export interface ProviderTableDefinition {
@@ -24,6 +30,8 @@ export interface ProviderTableDefinition {
   columns: ProviderColumnDefinition[];
   primaryKey: string[];
   indexes?: ProviderIndexDefinition[];
+  foreignKeys?: ProviderForeignKeyDefinition[];
+  retiredIndexes?: ProviderIndexDefinition[];
   defaultStaleAfterMs?: number;
 }
 
@@ -72,6 +80,7 @@ export interface ProviderRefreshContext<Request = Record<string, unknown>> {
   request: Request;
   existingStatus: TableProviderStatus[];
   existingSnapshots?: ProviderExistingSnapshot[];
+  forceRefresh?: boolean;
   signal?: AbortSignal;
 }
 
@@ -90,6 +99,9 @@ export interface ProviderExistingSnapshot extends ProviderSnapshotMetadata {
 }
 
 export interface ProviderTableSnapshot extends ProviderSnapshotMetadata {
+  indexes?: ProviderIndexDefinition[];
+  foreignKeys?: ProviderForeignKeyDefinition[];
+  maxSnapshotBytes?: number | null;
   kind: 'table';
   document: TabularDocument;
 }
@@ -134,6 +146,9 @@ export interface TableProviderRegistration {
 }
 
 export interface TableProviderStatus {
+  storage?: 'disk' | 'memory';
+  storageName?: string;
+  storageBytes?: number;
   providerId: string;
   displayName: string;
   tableName: string;

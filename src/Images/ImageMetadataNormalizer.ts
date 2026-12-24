@@ -6,12 +6,12 @@ type TagValue = unknown;
 type Section = Record<string, TagValue>;
 
 const SKIPPED_TAGS: ReadonlySet<string> = new Set(['MakerNote', 'PrintIM', 'PhotoshopSettings', 'ApplicationNotes', 'IPTC-NAA',
+  'HdrPlusMakernote', 'hdrp_makernote', 'AuxiliaryCamerasHdrPlusMakernote', 'RelitInputImageData',
+  'ProfileHueSatMapData1', 'ProfileHueSatMapData2', 'ProfileHueSatMapData3', 'ProfileLookTableData', 'ProfileToneCurve',
   'UserComment', 'image', 'base64', '_raw', 'Global Color Map', 'ToneCurve', 'NativeDigest', 'History']);
 
-const MAX_VALUE_LENGTH = 2000;
-
 const MIME_TYPES: Readonly<Record<string, string>> = { jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
-  avif: 'image/avif', heic: 'image/heic', tiff: 'image/tiff', jxl: 'image/jxl', xml: 'image/svg+xml' };
+  avif: 'image/avif', heic: 'image/heic', tiff: 'image/tiff', orf: 'image/x-olympus-orf', cr3: 'image/x-canon-cr3', jxl: 'image/jxl', xml: 'image/svg+xml' };
 
 export interface NormalizedImage {
   facts: ImageFacts;
@@ -67,11 +67,15 @@ export function normalizeHeaderDimensions(header: HeaderDimensions): NormalizedI
   return { facts, metadata: null, tagCount: 0 };
 }
 
-export function normalizeImageTags(tags: ExpandedTags): NormalizedImage {
+export function normalizeImageTags(tags: ExpandedTags, extension?: string): NormalizedImage {
   const sections: Record<string, Section | undefined> = Object.fromEntries(Object.entries(tags).map(([name, section]: [string, unknown]) => [name, isSection(section) ? section : undefined]));
   const facts = emptyImageFacts();
   const exif = sections.exif, xmp = sections.xmp, iptc = sections.iptc, icc = sections.icc;
   const gps = sections.gps;
+
+  if (extension === 'orf' || extension === 'cr3') {
+    sections.file = { ...sections.file, FileType: { value: extension, description: extension.toUpperCase() } };
+  }
 
   const fileType = text(sections.file?.FileType);
 
@@ -162,6 +166,7 @@ function collectTags(sections: Record<string, Section | undefined>): { json: str
 
     for (const [tag, value] of Object.entries(section)) {
       if (SKIPPED_TAGS.has(tag)) continue;
+      if (name === 'xmp' && tag === 'Data' && /^(?:(?:image|audio|video)\/|application\/octet-stream\b)/i.test(text(section.Mime) ?? '')) continue;
       const scalar = scalarOf(value);
 
       if (scalar === null) continue;
@@ -175,15 +180,15 @@ function collectTags(sections: Record<string, Section | undefined>): { json: str
 }
 
 function scalarOf(tag: TagValue): string | number | null {
-  if (typeof tag === 'number' || typeof tag === 'string') return clamp(tag);
+  if (typeof tag === 'number' || typeof tag === 'string') return tag;
   if (!tag || typeof tag !== 'object') return null;
   const record = tag as { value?: unknown; description?: unknown };
   const description = record.description;
 
-  if (typeof description === 'string' || typeof description === 'number') return clamp(description);
+  if (typeof description === 'string' || typeof description === 'number') return description;
   const value = record.value;
 
-  if (typeof value === 'string' || typeof value === 'number') return clamp(value);
+  if (typeof value === 'string' || typeof value === 'number') return value;
 
   if (Array.isArray(value) && value.length === 2) {
     const numerator: unknown = value[0];
@@ -192,13 +197,10 @@ function scalarOf(tag: TagValue): string | number | null {
     if (typeof numerator === 'number' && typeof denominator === 'number') return `${numerator}/${denominator}`;
   }
 
-  if (Array.isArray(value) && value.length && value.every(part => typeof part === 'string')) return clamp(value.join(', '));
+  if (Array.isArray(value) && value.length && value.every(part => typeof part === 'string')) return value.join(', ');
 
   return null;
 }
-
-const clamp = (value: string | number): string | number => typeof value === 'string' && value.length > MAX_VALUE_LENGTH
-  ? value.slice(0, MAX_VALUE_LENGTH) : value;
 
 function readKeywords(xmp: Section | undefined, iptc: Section | undefined): string | null {
   const collected: string[] = [];

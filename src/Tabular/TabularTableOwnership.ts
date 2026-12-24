@@ -1,5 +1,7 @@
 import { readRows } from '../Database/SqlScopes';
-import { DataFileError, dataFileFormat } from './TabularTypes';
+import { dropStatements } from './TabularTableLoader';
+import { storageName } from './JsonViews';
+import { DataFileError, dataFileFormat, isTabularColumn, isTabularFormat } from './TabularTypes';
 import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import type { Database } from 'sql.js';
 
@@ -26,18 +28,27 @@ export function validateDataFilePath(path: string): void {
 export const CSV_TABLE_OWNERSHIP_SQL = `SELECT
   (SELECT relation_name FROM main._vq_data_files WHERE path = ?1) AS relation_name,
   (SELECT path FROM main._vq_data_files WHERE relation_name = ?1 COLLATE NOCASE) AS owner,
-  (SELECT type FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE) AS type`;
+  (SELECT type FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE) AS type,
+  (SELECT format_json FROM main._vq_data_files WHERE path = ?1) AS format_json,
+  (SELECT columns_json FROM main._vq_data_files WHERE path = ?1) AS columns_json`;
 
-export function csvDropOwnedTableSql(path: string, [relation, owner, type]: readonly unknown[], replacing = false): string | undefined {
-  if (relation == null && !replacing) return;
+export function csvDropOwnedTableSql(path: string, [relation, owner, type, metadata, fields]: readonly unknown[], replacing = false): string[] {
+  if (relation == null && !replacing) return [];
   validateDataFilePath(path);
   if (relation != null && relation !== path) throw new DataFileError(path, 'ownership', 'The registry relation does not match its source path.');
 
-  if ((owner != null && owner !== path) || (type != null && (owner == null || type !== 'table'))) {
+  const format: unknown = typeof metadata === 'string' ? JSON.parse(metadata) : null;
+  const columns: unknown = typeof fields === 'string' ? JSON.parse(fields) : null;
+  const schema = isTabularFormat(format) && Array.isArray(columns) && columns.every(isTabularColumn) ? { path, format, columns } : undefined;
+  const expected = schema && storageName(schema) !== path ? 'view' : 'table';
+
+  if ((owner != null && owner !== path) || (type != null && (owner == null || type !== expected))) {
     throw new DataFileError(path, 'ownership', 'The SQLite relation name is already owned by another source or object.');
   }
 
-  return relation == null ? undefined : `DROP TABLE IF EXISTS main.${quoteIdentifier(path)}`;
+  if (relation == null) return [];
+
+  return schema ? dropStatements(schema) : [`DROP TABLE IF EXISTS main.${quoteIdentifier(path)}`];
 }
 
 const REGISTRY_SCHEMA_SQL = 'SELECT sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE';

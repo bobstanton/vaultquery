@@ -31,12 +31,21 @@ interface ErrorRenderOptions {
   className?: string;
 }
 
+export type OpenFile = ((path: string, event?: MouseEvent) => void) & {
+  hover?: (path: string, event: MouseEvent, target: HTMLElement) => void;
+};
+
+const sqlComponents = new WeakMap<HTMLElement, Component>();
+
 export interface RenderContext {
+  comparisons?: import('./PreviewPresentation').PreviewPresentation['comparisons'];
+  editing?: import('./GridEditing').GridEditing;
+  editingUnavailable?: string;
   results: Record<string, unknown>[];
   parsed: ParsedQuery;
   container: HTMLElement;
   app: App;
-  openFile: (path: string) => void;
+  openFile: OpenFile;
   settings: VaultQuerySettings;
   /** `force: true` is passed by the manual refresh button to bypass skip-if-unchanged. */
   onRefresh?: (force?: boolean) => Promise<void>;
@@ -70,20 +79,32 @@ export abstract class BaseRenderer {
     const codeBlockMarkdown = '```sql\n' + code.trim() + '\n```';
     const component = new Component();
 
+    container.dataset.vaultquerySql = '';
+    sqlComponents.set(container, component);
     component.load();
     void MarkdownRenderer.render(app, codeBlockMarkdown, container, '', component);
   }
 
-  static setupInternalLinks(container: HTMLElement, openFile: (path: string) => void): void {
+  static releaseSql(container: HTMLElement): void {
+    for (const element of container.querySelectorAll<HTMLElement>('[data-vaultquery-sql]')) {
+      sqlComponents.get(element)?.unload();
+      sqlComponents.delete(element);
+    }
+  }
+
+  static setupInternalLinks(container: HTMLElement, openFile: OpenFile): void {
     const links = container.querySelectorAll<HTMLElement>('a.internal-link[data-path]');
 
     links.forEach(link => {
+      link.addEventListener('mouseenter', event => {
+        if (link.dataset.path) openFile.hover?.(link.dataset.path, event, link);
+      });
       link.addEventListener('click', (e) => {
         e.preventDefault();
         const path = link.dataset.path;
 
         if (path) {
-          openFile(path);
+          openFile(path, e);
         }
       });
     });
@@ -178,6 +199,7 @@ export abstract class BaseRenderer {
   }
 
   static renderQueryError(app: App, container: HTMLElement, error: unknown, querySource: string, language: string): void {
+    this.releaseSql(container);
     container.empty();
     const errorContainer = container.createDiv({ cls: 'vaultquery-error-container' });
 

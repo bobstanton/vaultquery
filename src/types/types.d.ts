@@ -62,7 +62,7 @@ export interface IndexNoteData {
   }>;
   tags?: Array<{
     tag_name: string;
-    line_number: number;
+    line_number: number | null;
   }>;
   listItems?: ListItemData[];
   blocks?: Array<{

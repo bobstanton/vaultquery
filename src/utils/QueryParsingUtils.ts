@@ -93,15 +93,39 @@ export function splitQuerySections(source: string, language: string): ParsedQuer
   return {
     sqlQuery: stripTrailingSemicolon(lines.slice(0, sections[0].end).join('\n').trim()).trim(),
     templateConfigText: template ? body(template).trim() : null,
-    configSection: config ? body(config).trim() : null,
+    configSection: config ? body(config).replace(/^[ \t]+/, '').trimEnd().replace(/^\n+/, '') : null,
     parametersSection: parameters ? `queryParameters:${body(parameters)}` : null,
   };
 }
 
-function parseConfigSection(configText: string): Record<string, string> {
-  const { output: _output, ...rest } = parseKeyValueLines(configText);
+function parseConfigSection(configText: string): Record<string, unknown> {
+  const lines = configText.split('\n');
+  const mappings: Record<string, unknown> = {};
 
-  return rest;
+  for (let start = 0; start < lines.length;) {
+    const match = lines[start].match(/^(\s*)(fields|defaults):\s*(.*)$/i);
+
+    if (!match) {
+      start++;
+      continue;
+    }
+
+    const key = match[2].toLowerCase();
+    const indent = match[1].length;
+    let end = start + 1;
+
+    while (end < lines.length && (!lines[end].trim() || lines[end].search(/\S/) > indent)) end++;
+    const body = lines.splice(start, end - start);
+    const values: unknown = parseYaml(match[3] || body.slice(1).join('\n'));
+
+    if (!isRecord(values)) throw new Error(`Expected a mapping under ${key}.`);
+    if (key in mappings) throw new Error(`Duplicate ${key} setting.`);
+    mappings[key] = values;
+  }
+
+  const { output: _output, ...rest } = parseKeyValueLines(lines.join('\n'));
+
+  return { ...rest, ...mappings };
 }
 
 export function parseQueryBlock(source: string, language: string, options: ParseQueryBlockOptions = {}): ParsedQuery {

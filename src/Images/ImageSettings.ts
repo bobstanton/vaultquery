@@ -17,6 +17,7 @@ export const TIFF_PREFIX_BYTES = 1024 * 1024;
 
 export interface ImageIndexSettings {
   indexImageMetadata: boolean;
+  enableExifKit: boolean;
   excludePatterns: string[];
 }
 

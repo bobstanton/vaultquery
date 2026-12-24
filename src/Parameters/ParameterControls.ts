@@ -1,3 +1,4 @@
+import { formattedDate } from '../utils/DateDisplay';
 import { AbstractInputSuggest, DropdownComponent, SliderComponent, TextComponent, setIcon, setTooltip } from 'obsidian';
 import type { App } from 'obsidian';
 import { BUILTIN_CONTROL_RULES, isParameterRange, splitLabel } from './ParameterBuiltins';
@@ -72,7 +73,7 @@ export function renderParameterControls(scope: VaultQueryParameterScope, host: H
   };
 
   const sync = (): void => {
-    const definitions = scope.localDefinitions;
+    const definitions = options.includeNote ? scope.definitions : scope.localDefinitions;
     const sameNames = definitions.length === items.size && definitions.every(definition => items.has(definition.name));
 
     if (!sameNames) {
@@ -369,41 +370,69 @@ const renderToggle: Renderer = (item, context) => {
   return display;
 };
 
-function temporalSegment(holder: HTMLElement, type: 'date' | 'time', value: string, label: string): HTMLInputElement {
+function temporalLabel(input: HTMLInputElement): string {
+  if (!input.value) return '';
+  if (input.type === 'date') return formattedDate(input.value, input);
+  if (input.value.length > 5) return '';
+
+  const reference = '2000-01-15';
+  const date = formattedDate(reference, input);
+  const datetime = formattedDate(reference + 'T' + input.value, input);
+
+  return date && datetime.startsWith(date) ? datetime.slice(date.length).replace(/^[\s,\u060c]+/, '') : '';
+}
+
+function temporalSegment(holder: HTMLElement, type: 'date' | 'time', label: string, context: ParameterControlContext) {
   const segment = holder.createDiv({ cls: `vaultquery-param-temporal-segment vaultquery-param-temporal-${type}` });
   const icon = segment.createEl('button', { cls: 'vaultquery-param-temporal-icon', attr: { type: 'button', 'aria-label': `Open ${label.toLowerCase()} picker` } });
   const input = segment.createEl('input', { type, cls: 'vaultquery-param-input vaultquery-param-temporal-input', attr: { 'aria-label': label } });
+  const display = segment.createSpan({ cls: 'vaultquery-param-temporal-display', attr: { 'aria-hidden': 'true', dir: 'auto' } });
+  const refresh = () => {
+    const text = temporalLabel(input);
+
+    display.setText(text);
+    input.classList.toggle('has-formatted-value', Boolean(text));
+  };
+  const win = holder.ownerDocument.defaultView;
 
   setIcon(icon, type === 'date' ? 'calendar-days' : 'clock-3');
-  input.value = value;
-
   icon.addEventListener('click', () => input.showPicker());
+  input.addEventListener('change', refresh);
+  win?.addEventListener('focus', refresh);
+  context.register(() => win?.removeEventListener('focus', refresh));
 
-  return input;
+  return { input, set(value: string) { input.value = value; refresh(); } };
 }
 
 const temporal = (type: 'date' | 'time'): Renderer => (item, context) => {
   const holder = item.createDiv({ cls: 'vaultquery-param-temporal' });
-  const input = temporalSegment(holder, type, formatUnknownValue(context.getValue()), context.definition.label);
+  const field = temporalSegment(holder, type, context.definition.label, context);
 
-  input.addEventListener('change', () => context.report(input.value));
+  field.set(formatUnknownValue(context.getValue()));
+  field.input.addEventListener('change', () => context.report(field.input.value));
 
-  return value => { input.value = formatUnknownValue(value); };
+  return value => field.set(formatUnknownValue(value));
 };
 
 const renderDateTime: Renderer = (item, context) => {
   const holder = item.createDiv({ cls: 'vaultquery-param-temporal vaultquery-param-temporal-datetime' });
-  const [initialDate = '', initialTime = ''] = formatUnknownValue(context.getValue()).split('T');
-  const date = temporalSegment(holder, 'date', initialDate, `${context.definition.label} date`);
-  const time = temporalSegment(holder, 'time', initialTime, `${context.definition.label} time`);
-  const report = (): void => { if (date.value && time.value) context.report(`${date.value}T${time.value}`); };
-
-  date.addEventListener('change', report);
-  time.addEventListener('change', report);
-
-  return value => {
-    [date.value = '', time.value = ''] = formatUnknownValue(value).split('T');
+  const date = temporalSegment(holder, 'date', `${context.definition.label} date`, context);
+  const time = temporalSegment(holder, 'time', `${context.definition.label} time`, context);
+  const report = (): void => {
+    if (date.input.value && time.input.value) context.report(`${date.input.value}T${time.input.value}`);
   };
+  const display: ParameterDisplay = value => {
+    const [day = '', clock = ''] = formatUnknownValue(value).split('T');
+
+    date.set(day);
+    time.set(clock);
+  };
+
+  display(context.getValue());
+  date.input.addEventListener('change', report);
+  time.input.addEventListener('change', report);
+
+  return display;
 };
 
 const RENDERERS: Record<BuiltinControl, Renderer> = {

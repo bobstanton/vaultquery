@@ -19,7 +19,7 @@ const QUERY_FLAGS: CliFlags = {
   },
   format: {
     value: '<json|csv|tsv|md|scalar>',
-    description: 'Output format for SELECT/WITH queries. Default: json'
+    description: 'Output format for read queries'
   }
 };
 

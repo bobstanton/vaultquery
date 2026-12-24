@@ -2,14 +2,11 @@ import { MarkdownPostProcessorContext } from 'obsidian';
 import { BaseUserDefinedProcessor } from './BaseUserDefinedProcessor';
 import { parseSQLObjectName } from '../utils/SQLParsingUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
-import { quoteIdentifier, escapeSqlString } from '../utils/SqlIdentifierUtils';
+import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import { SlickGridRenderer } from '../Renderers/SlickGridRenderer';
 import { BaseRenderer } from '../Renderers/BaseRenderer';
 import { createOpenFileHandler } from './ProcessorUtils';
 import type { RenderContext } from '../Renderers/BaseRenderer';
-import { logger as rootLogger } from '../utils/logger';
-
-const logger = rootLogger.scope('ViewBlocks');
 
 export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
   protected getContainerClass(): string {
@@ -28,49 +25,10 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
     }
 
     try {
-      const duplicatePath = await this.findDuplicateViewPath(viewName, ctx.sourcePath);
+      await this.requireApi().registerNoteView(ctx.sourcePath, viewName, sql);
+      if (!this.isCurrentRender(container, renderVersion)) return;
 
-      if (!this.isCurrentRender(container, renderVersion)) {
-        return;
-      }
-
-      if (duplicatePath) {
-        this.renderError(container, `Another vaultquery-view block already defines "${viewName}" in ${duplicatePath}`);
-
-        return;
-      }
-
-      const needsRecreation = await this.shouldCreateOrRecreateView(viewName, sql);
-
-      logger.debug(`view="${viewName}" needsRecreation=${needsRecreation} source="${ctx.sourcePath}"`);
-
-      if (needsRecreation) {
-        logger.debug(`dropping and recreating view "${viewName}"`);
-        const api = this.requireApi();
-
-        await api.execute(`DROP VIEW IF EXISTS ${quoteIdentifier(viewName)}`);
-
-        if (!this.isCurrentRender(container, renderVersion)) {
-          return;
-        }
-
-        await api.execute(sql);
-
-        if (!this.isCurrentRender(container, renderVersion)) {
-          return;
-        }
-
-        logger.debug(`calling reindexNote for "${ctx.sourcePath}"`);
-        await api.reindexNote(ctx.sourcePath);
-
-        if (!this.isCurrentRender(container, renderVersion)) {
-          return;
-        }
-
-        logger.debug(`reindexNote complete for "${ctx.sourcePath}"`);
-      }
-
-      await this.renderViewPreview(container, viewName, renderVersion);
+      await this.renderViewPreview(container, viewName, renderVersion, ctx.sourcePath);
     }
     catch (error) {
       if (!this.isCurrentRender(container, renderVersion)) {
@@ -81,7 +39,7 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
     }
   }
 
-  private async renderViewPreview(container: HTMLElement, viewName: string, renderVersion: number): Promise<void> {
+  private async renderViewPreview(container: HTMLElement, viewName: string, renderVersion: number, sourcePath: string): Promise<void> {
     try {
       const limit = this.plugin.settings.viewPreviewLimit;
 
@@ -113,7 +71,7 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
         parsed: { query },
         container,
         app: this.app,
-        openFile: createOpenFileHandler(this.app),
+        openFile: createOpenFileHandler(this.app, sourcePath),
         settings: this.plugin.settings
       };
 
@@ -129,29 +87,5 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
         message: getErrorMessage(error)
       });
     }
-  }
-
-  private async findDuplicateViewPath(viewName: string, sourcePath: string): Promise<string | null> {
-    const views = await this.requireApi().getAllUserViews();
-
-    const duplicate = views.find(view => view.view_name === viewName &&
-      view.path !== sourcePath
-    );
-
-    return duplicate?.path ?? null;
-  }
-
-  private async shouldCreateOrRecreateView(viewName: string, sql: string): Promise<boolean> {
-    const api = this.requireApi();
-
-    if (api.viewNeedsRecreation(viewName, sql)) {
-      return true;
-    }
-
-    const existing = await api.query(
-      `SELECT name FROM sqlite_master WHERE type = 'view' AND name = '${escapeSqlString(viewName)}' LIMIT 1`
-    );
-
-    return existing.length === 0;
   }
 }

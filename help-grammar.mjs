@@ -43,6 +43,7 @@ const GRAMMARS = {
   'vaultquery-view': Prism.languages.sql,
   'vaultquery-trigger': Prism.languages.sql,
   'vaultquery-function': Prism.languages.javascript,
+  'vaultquery-sqlite': Prism.languages.yaml,
   'vaultquery-remote-csv': Prism.languages.yaml,
   'vaultquery-remote-json': Prism.languages.yaml,
   'vaultquery-web-json': Prism.languages.yaml,

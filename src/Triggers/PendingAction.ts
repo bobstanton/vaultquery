@@ -28,6 +28,7 @@ export type PendingAction =
   | { type: 'set_content'; params: SetContentParams }
   | { type: 'replace_content'; params: ReplaceContentParams }
   | { type: 'update_task'; params: UpdateTaskParams }
+  | { type: 'move_completed_tasks'; params: { path: string; lineNumber: number } }
   | { type: 'complete_task'; params: CompleteTaskParams }
   | { type: 'add_task'; params: AddTaskParams }
   | { type: 'delete_task'; params: DeleteTaskParams }

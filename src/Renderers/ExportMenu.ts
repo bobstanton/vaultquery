@@ -1,6 +1,6 @@
 import { Menu, Notice } from 'obsidian';
 import type { App } from 'obsidian';
-import { EXPORT_FORMATS, exportChunks } from '../utils/ResultExport';
+import { EXPORT_FORMATS, exportChunks, type ResultFormatOptions } from '../utils/ResultExport';
 import { buildCapped, copyToClipboard, exportCapabilities, exportFileName, saveExport } from '../Export/ExportTargets';
 import type { ExportTargetKind } from '../Export/ExportTargets';
 import { logger as rootLogger } from '../utils/logger';
@@ -60,18 +60,19 @@ export function showExportMenu(event: MouseEvent, source: ExportSource): void {
   menu.showAtMouseEvent(event);
 }
 
+export async function copyResults(rows: Record<string, unknown>[], format: 'md' | 'csv' | 'json', options: ResultFormatOptions, limitBytes = exportCapabilities().clipboardLimitBytes): Promise<void> {
+  const body = buildCapped(exportChunks(rows, format, options), limitBytes);
+
+  if (body === undefined) throw new Error(`Too large to copy (over ${Math.round(limitBytes / 1024).toLocaleString()} KB). Save it to a file instead.`);
+
+  await copyToClipboard(body);
+}
+
 async function copy(source: ExportSource, format: 'md' | 'csv' | 'json', limitBytes: number): Promise<void> {
   try {
     const rows = source.readRows();
-    const body = buildCapped(chunks(source, rows, format)(), limitBytes);
 
-    if (body === undefined) {
-      new Notice(`Too large to copy (over ${Math.round(limitBytes / 1024).toLocaleString()} KB). Save it to a file instead.`);
-
-      return;
-    }
-
-    await copyToClipboard(body);
+    await copyResults(rows, format, { columns: source.readColumns?.(), dataFileColumns: source.dataFileColumns }, limitBytes);
     new Notice(`Copied ${describe(rows.length, format)}`);
   } catch (error) {
     logger.error('Copy failed', error);

@@ -13,7 +13,15 @@ interface CsvFormat {
     readonly newline: '\n' | '\r\n';
     readonly terminalNewline: boolean;
 }
+interface JsonArrayView {
+    readonly steps: string[][];
+    readonly wrapper?: boolean;
+    readonly suffix?: number;
+    readonly fields: string[];
+}
 interface JsonFormat {
+    readonly arrays?: JsonArrayView[];
+    readonly single?: boolean;
     readonly kind: 'json';
     readonly bom: boolean;
     readonly indent: string;
@@ -39,6 +47,7 @@ interface TabularDocument<Format extends TabularFormat = TabularFormat> {
     readonly format: Format;
     readonly source: string;
     readonly sourceBytes: number;
+    readonly wrapper?: string;
 }
 
 interface ParameterRange {
@@ -78,6 +87,14 @@ interface ProviderIndexDefinition {
     name: string;
     columns: string[];
     unique?: boolean;
+    noCase?: boolean;
+}
+interface ProviderForeignKeyDefinition {
+    columns: string[];
+    references: {
+        table: string;
+        columns: string[];
+    };
 }
 interface ProviderTableDefinition {
     name: string;
@@ -85,6 +102,8 @@ interface ProviderTableDefinition {
     columns: ProviderColumnDefinition[];
     primaryKey: string[];
     indexes?: ProviderIndexDefinition[];
+    foreignKeys?: ProviderForeignKeyDefinition[];
+    retiredIndexes?: ProviderIndexDefinition[];
     defaultStaleAfterMs?: number;
 }
 type ProviderLoadMode = 'eager' | 'lazy';
@@ -126,6 +145,7 @@ interface ProviderRefreshContext<Request = Record<string, unknown>> {
     request: Request;
     existingStatus: TableProviderStatus[];
     existingSnapshots?: ProviderExistingSnapshot[];
+    forceRefresh?: boolean;
     signal?: AbortSignal;
 }
 interface ProviderSnapshotMetadata {
@@ -141,6 +161,9 @@ interface ProviderExistingSnapshot extends ProviderSnapshotMetadata {
     columns?: readonly TabularColumn[];
 }
 interface ProviderTableSnapshot extends ProviderSnapshotMetadata {
+    indexes?: ProviderIndexDefinition[];
+    foreignKeys?: ProviderForeignKeyDefinition[];
+    maxSnapshotBytes?: number | null;
     kind: 'table';
     document: TabularDocument;
 }
@@ -180,6 +203,9 @@ interface TableProviderRegistration {
     }>;
 }
 interface TableProviderStatus {
+    storage?: 'disk' | 'memory';
+    storageName?: string;
+    storageBytes?: number;
     providerId: string;
     displayName: string;
     tableName: string;
@@ -203,4 +229,4 @@ interface IndexedProviderDefinitionBlock {
     blockHash: string;
 }
 
-export type { IndexedProviderDefinitionBlock, ParameterDefinition, ParameterRange, ParameterScale, ParameterValue, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderExistingSnapshot, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, TableProviderRegistration, TableProviderStatus, VaultQueryTableProvider };
+export type { IndexedProviderDefinitionBlock, ParameterDefinition, ParameterRange, ParameterScale, ParameterValue, ProviderColumnDefinition, ProviderColumnType, ProviderDefinitionBlock, ProviderDefinitionBlockContext, ProviderDefinitionCompletionConfig, ProviderDefinitionCompletionItem, ProviderExistingSnapshot, ProviderForeignKeyDefinition, ProviderIndexDefinition, ProviderLoadMode, ProviderRefreshContext, ProviderRefreshDefinition, ProviderRefreshResult, ProviderRowValue, ProviderSnapshotMetadata, ProviderTableDefinition, ProviderTableRows, ProviderTableSnapshot, ProviderTablesChangedEvent, TableProviderRegistration, TableProviderStatus, VaultQueryTableProvider };

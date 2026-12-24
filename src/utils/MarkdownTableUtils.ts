@@ -1,3 +1,6 @@
+import { parseFenceLine } from './MarkdownFenceUtils';
+import type { SectionCache } from 'obsidian';
+
 interface MarkdownTable {
   table_index: number;
   table_name?: string;
@@ -15,25 +18,56 @@ export interface ParsedMarkdownTable {
 }
 
 export class MarkdownTableUtils {
-  private static readonly TABLE_ROW_PATTERN = /^\s*\|.*\|\s*$/;
-  private static readonly TABLE_ALIGN_ROW_PATTERN = /^\s*\|\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|\s*$/;
+  private static *iterateTables(lines: string[], sections?: readonly SectionCache[]): Generator<{ startLine: number; endLineExclusive: number }> {
+    if (sections) {
+      for (const section of sections) {
+        if (section.type !== 'table') continue;
+        const startLine = section.position.start.line;
+        const endLineExclusive = section.position.end.line + 1;
 
-  private static *iterateTables(lines: string[]): Generator<{ startLine: number; endLineExclusive: number }> {
-    let i = 0;
+        if (this.isHeader(lines, startLine)) yield { startLine, endLineExclusive };
+      }
 
-    while (i < lines.length - 1) {
-      if (this.isTableRow(lines[i]) && this.isAlignRow(lines[i + 1])) {
-        let j = i + 2;
+      return;
+    }
 
-        while (j < lines.length && this.isTableRow(lines[j])) j++;
+    let fence: string | undefined;
+    let yaml = lines[0]?.trim() === '---' && lines.slice(1).some(line => line.trim() === '---');
 
-        yield { startLine: i, endLineExclusive: j };
-        i = j;
+    for (let i = 0; i < lines.length - 1; i++) {
+      if (yaml) {
+        if (i && lines[i].trim() === '---') yaml = false;
         continue;
       }
 
-      i++;
+      const marker = parseFenceLine(lines[i]);
+
+      if (fence) {
+        if (marker && marker.marker.startsWith(fence) && !marker.language) fence = undefined;
+        continue;
+      }
+
+      if (marker) {
+        fence = marker.marker;
+        continue;
+      }
+
+      if (!this.isHeader(lines, i)) continue;
+      let endLineExclusive = i + 2;
+
+      while (endLineExclusive < lines.length && this.isTableRow(lines[endLineExclusive])) endLineExclusive++;
+      yield { startLine: i, endLineExclusive };
+      i = endLineExclusive - 1;
     }
+  }
+
+  private static isHeader(lines: string[], index: number): boolean {
+    const separator = lines[index + 1];
+
+    if (!separator?.includes('|') || !this.isTableRow(lines[index])) return false;
+    const cells = this.splitTableRow(separator);
+
+    return cells.length === this.splitTableRow(lines[index]).length && this.isSeparatorCells(cells);
   }
 
   static escapeTableCell(value: string): string {
@@ -76,7 +110,7 @@ export class MarkdownTableUtils {
     return cells;
   }
 
-  static detectAllTables(content: string, contentOffset: number = 0, noteTitle?: string): MarkdownTable[] {
+  static detectAllTables(content: string, contentOffset: number = 0, noteTitle?: string, sections?: readonly SectionCache[]): MarkdownTable[] {
     const lines = content.split('\n');
     const lineOffsets = this.buildLineStartOffsets(lines);
     const tables: MarkdownTable[] = [];
@@ -84,7 +118,7 @@ export class MarkdownTableUtils {
     let currentHeading: string | undefined;
     let headingScanFrom = 0;
 
-    for (const { startLine, endLineExclusive } of this.iterateTables(lines)) {
+    for (const { startLine, endLineExclusive } of this.iterateTables(lines, sections)) {
       for (let i = headingScanFrom; i <= startLine; i++) {
         const headingMatch = lines[i].match(/^(#{1,6})\s+(.+)$/);
 
@@ -124,12 +158,24 @@ export class MarkdownTableUtils {
     return tables;
   }
 
-  static findTableByIndex(content: string, tableIndex: number): { start: number; end: number } | null {
+  static findTableByIndex(content: string, tableIndex: number, sections?: readonly SectionCache[]): { start: number; end: number } | null {
     const lines = content.split('\n');
     const lineOffsets = this.buildLineStartOffsets(lines);
     let found = 0;
 
-    for (const { startLine, endLineExclusive } of this.iterateTables(lines)) {
+    if (sections) {
+      for (const section of sections) {
+        if (section.type !== 'table') continue;
+        const { start, end } = section.position;
+
+        if (!this.isHeader(lines, start.line) || start.offset !== lineOffsets[start.line] + start.col
+          || end.offset !== lineOffsets[end.line] + end.col || end.col !== lines[end.line]?.replace(/\r$/, '').length) {
+          throw new Error('Table positions changed. Wait for indexing and retry.');
+        }
+      }
+    }
+
+    for (const { startLine, endLineExclusive } of this.iterateTables(lines, sections)) {
       if (found === tableIndex) {
         return { start: lineOffsets[startLine], end: Math.min(lineOffsets[endLineExclusive], content.length) };
       }
@@ -138,16 +184,6 @@ export class MarkdownTableUtils {
     }
 
     return null;
-  }
-
-  static isMarkdownTable(s: string): boolean {
-    const lines = s.trim().split('\n');
-
-    if (lines.length < 2) return false;
-    if (!this.isTableRow(lines[0])) return false;
-    if (!this.isAlignRow(lines[1])) return false;
-
-    return true;
   }
 
   static parseMarkdownTable(tableMd: string): { header: string[]; rows: string[][] } | null {
@@ -163,11 +199,11 @@ export class MarkdownTableUtils {
     };
   }
 
-  static parseMarkdownTableAt(lines: string[], startIndex: number): ParsedMarkdownTable {
+  static parseMarkdownTableAt(lines: string[], startIndex: number, endLineExclusive = lines.length): ParsedMarkdownTable {
     const tableLines: string[] = [];
     let currentIndex = startIndex;
 
-    while (currentIndex < lines.length && this.isTableRow(lines[currentIndex])) {
+    while (currentIndex < endLineExclusive && this.isTableRow(lines[currentIndex])) {
       tableLines.push(lines[currentIndex]);
       currentIndex++;
     }
@@ -179,7 +215,7 @@ export class MarkdownTableUtils {
     let headerLineIndex = -1;
     let separatorLineIndex = -1;
 
-    for (let i = 0; i < Math.min(3, tableLines.length); i++) {
+    for (let i = 0; i < Math.min(2, tableLines.length); i++) {
       const cells = this.splitTableRow(tableLines[i]);
       const isSeparator = this.isSeparatorCells(cells);
 
@@ -201,7 +237,7 @@ export class MarkdownTableUtils {
     for (let i = separatorLineIndex + 1; i < tableLines.length; i++) {
       const cells = this.splitTableRow(tableLines[i]);
 
-      if (this.isSeparatorCells(cells) || cells.length === 0) {
+      if (cells.length === 0) {
         continue;
       }
 
@@ -225,15 +261,11 @@ export class MarkdownTableUtils {
   }
 
   private static isTableRow(line: string): boolean {
-    return MarkdownTableUtils.TABLE_ROW_PATTERN.test(line);
-  }
-
-  private static isAlignRow(line: string): boolean {
-    return MarkdownTableUtils.TABLE_ALIGN_ROW_PATTERN.test(line);
+    return Boolean(line?.includes('|')) && !parseFenceLine(line);
   }
 
   private static isSeparatorCells(cells: string[]): boolean {
-    return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
+    return cells.length > 0 && cells.every(cell => /^:?-+:?$/.test(cell));
   }
 
   private static buildLineStartOffsets(lines: string[]): number[] {

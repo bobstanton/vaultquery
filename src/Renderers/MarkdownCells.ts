@@ -1,22 +1,5 @@
 import { parseColumnList } from '../utils/ConfigParsingUtils';
 
-const MARKDOWN_RULES: ReadonlyMap<string, RegExp> = new Map([
-  ['wikilink', /\[\[/],
-  ['image', /!\[/],
-  ['link', /\[[^\]]*\]\(/],
-  ['code', /`/],
-  ['bullet-list', /^\s{0,3}[-*+]\s/m],
-  ['ordered-list', /^\s{0,3}\d+\.\s/m],
-  ['heading', /^\s{0,3}#{1,6}\s/m],
-  ['quote', /^\s{0,3}>/m],
-  ['strikethrough', /~~/],
-  ['strong-asterisk', /\*\*/],
-  ['strong-underscore', /(^|[^A-Za-z0-9_])__/],
-  ['emphasis-asterisk', /(^|[^A-Za-z0-9_])\*\S[^*\n]*\*/],
-  ['emphasis-underscore', /(^|[^A-Za-z0-9_])_\S[^_\n]*_([^A-Za-z0-9_]|$)/],
-  ['url', /https?:\/\//],
-]);
-
 export interface MarkdownColumnSelection {
   all: boolean;
   columns: ReadonlySet<string>;
@@ -39,15 +22,7 @@ export function shouldRenderMarkdownColumn(selection: MarkdownColumnSelection, c
 }
 
 export function markdownCellSource(value: unknown): string | undefined {
-  if (typeof value !== 'string' || !looksLikeMarkdown(value)) return;
+  if (typeof value !== 'string' || !value) return;
 
-  return value.replace(/```vaultquery[^\n]*/g, '```sql');
-}
-
-function looksLikeMarkdown(value: string): boolean {
-  for (const rule of MARKDOWN_RULES.values()) {
-    if (rule.test(value)) return true;
-  }
-
-  return false;
+  return value.replace(/(`{3,}|~{3,})[ \t]*vaultquery[^\n]*/gi, '$1sql');
 }

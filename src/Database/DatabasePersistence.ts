@@ -2,7 +2,6 @@ import type { VaultFileAdapter } from './DatabaseInterface';
 import { getDatabaseDir } from '../Settings/Settings';
 
 interface PersistenceOptions {
-  useMemoryStorage: boolean;
   fileAdapter: VaultFileAdapter | null;
   configDir: string;
   databasePath: string;
@@ -11,10 +10,10 @@ interface PersistenceOptions {
 }
 
 export async function persistDatabase(options: PersistenceOptions): Promise<void> {
-  const { fileAdapter, useMemoryStorage } = options;
+  const { fileAdapter } = options;
 
-  if (useMemoryStorage || !fileAdapter) {
-    options.debug('Database persistence skipped', { reason: useMemoryStorage ? 'memory-storage-enabled' : 'file-adapter-unavailable' });
+  if (!fileAdapter) {
+    options.debug('Database persistence skipped', { reason: 'memory-storage-enabled' });
 
     return;
   }

@@ -15,6 +15,16 @@ interface NodeFileSystemAccess {
 type NodeFilePromises = Pick<ExternalFileSystem, 'readdir' | 'stat' | 'realpath' | 'open'>;
 type NodeWatch = (path: string, options: { recursive: boolean }, listener: ExternalWatchListener) => WatchHandle;
 
+interface NodeDatabaseWriter {
+  writeFile(path: string, data: Uint8Array, options: { flag: string; mode: number }): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  unlink(path: string): Promise<void>;
+}
+
+function supportsDatabaseWrites(value: NodeFilePromises): value is NodeFilePromises & NodeDatabaseWriter {
+  return ['writeFile', 'rename', 'unlink'].every(name => typeof Reflect.get(value, name) === 'function');
+}
+
 interface WatchHandle {
   close(): void;
   on?(event: 'error', listener: (error: unknown) => void): unknown;
@@ -63,6 +73,11 @@ function nodeFileSystem(app: App): ExternalFileSystem | undefined {
   if (!isNodeFilePromises(promises)) return undefined;
 
   return {
+    writer: supportsDatabaseWrites(promises) ? {
+      write: (path, data) => promises.writeFile(path, new Uint8Array(data), { flag: 'wx', mode: 0o600 }),
+      rename: (from, to) => promises.rename(from, to),
+      remove: path => promises.unlink(path),
+    } : undefined,
     readdir: (path, options) => promises.readdir(path, options),
     stat: path => promises.stat(path),
     realpath: path => promises.realpath(path),

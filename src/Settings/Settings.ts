@@ -9,7 +9,8 @@ import { normalizeExternalRoots } from '../External/ExternalRootSettings';
 import type { ExternalRoot } from '../External/ExternalRootSettings';
 import { isRecord } from '../utils/TypeGuards';
 
-export const getDatabaseDir = (configDir: string): string => `${configDir}/plugins/vaultquery`;
+export const getPluginDir = (configDir: string): string => `${configDir}/plugins/vaultquery`;
+export const getDatabaseDir = (configDir: string): string => `${getPluginDir(configDir)}/storage`;
 export const getDatabasePath = (configDir: string): string => `${getDatabaseDir(configDir)}/database.db`;
 
 export type { EnabledFeatures };
@@ -29,14 +30,21 @@ export interface VaultQuerySettings {
   indexingInterval: typeof INDEXING_INTERVALS[number];
   excludePatterns: string[];
   maxFileSizeKB: number;
+  providerStorageLimitMiB: number;
+  csvViewer: boolean;
+  jsonViewer: boolean;
+  sqliteViewer: boolean;
   enableDataFileReads: boolean;
+  enableAttachedDatabases: boolean;
   enableRemoteDataReads: boolean;
   dataFileMaxSizeMiB: number;
   otherFileContentExtensions: string[];
   indexImageMetadata: boolean;
+  enableExifKit: boolean;
   externalRoots: ExternalRoot[];
   databaseStorage: typeof DATABASE_STORAGES[number];
   enabledFeatures: EnabledFeatures;
+  allowAttachedDatabaseWrites: boolean;
   allowWriteOperations: boolean;
   allowDeleteNotes: boolean;
   enableJavaScriptFunctions: boolean;
@@ -118,11 +126,17 @@ export const DEFAULT_SETTINGS: VaultQuerySettings = {
   indexingInterval: 'realtime',
   excludePatterns: [],
   maxFileSizeKB: 1000,
+  providerStorageLimitMiB: 256,
+  csvViewer: true,
+  jsonViewer: true,
+  sqliteViewer: true,
   enableDataFileReads: false,
+  enableAttachedDatabases: false,
   enableRemoteDataReads: false,
   dataFileMaxSizeMiB: dataFileDefaultSizeMiB,
   otherFileContentExtensions: [],
   indexImageMetadata: false,
+  enableExifKit: true,
   externalRoots: [],
   databaseStorage: 'memory',
   enabledFeatures: {
@@ -138,6 +152,7 @@ export const DEFAULT_SETTINGS: VaultQuerySettings = {
     indexListItems: false,
     indexBlocks: false
   },
+  allowAttachedDatabaseWrites: false,
   allowWriteOperations: false,
   allowDeleteNotes: false,
   enableJavaScriptFunctions: false,
@@ -184,6 +199,8 @@ export function mergeSettings(saved: unknown): VaultQuerySettings {
 
   if (!isRecord(saved)) return settings;
   loadPrimitives(settings, saved);
+
+  if (!Number.isSafeInteger(settings.providerStorageLimitMiB) || settings.providerStorageLimitMiB < 1) settings.providerStorageLimitMiB = DEFAULT_SETTINGS.providerStorageLimitMiB;
   if (isRecord(saved.enabledFeatures)) loadPrimitives(settings.enabledFeatures, saved.enabledFeatures);
   if (isOneOf(INDEXING_INTERVALS, saved.indexingInterval)) settings.indexingInterval = saved.indexingInterval;
   if (isOneOf(DATABASE_STORAGES, saved.databaseStorage)) settings.databaseStorage = saved.databaseStorage;

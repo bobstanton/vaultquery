@@ -3,8 +3,10 @@ import type { HeadingRow, ListItemRow, TableCellRow, TaskRow } from '../Services
 export type ObsidianEditIntent =
   | CreateNoteIntent
   | DeleteNoteIntent
+  | { type: 'editNoteFile'; path: string; destination?: string; modified?: number }
   | ReplaceNoteBodyIntent
   | ReplaceNoteContentIntent
+  | { type: 'editFrontmatterTags'; path: string; add?: string[]; changes?: Map<string, string | null> }
   | SetPropertyIntent
   | DeletePropertyIntent
   | ReplaceTaskIntent
@@ -44,6 +46,8 @@ type ReplaceNoteContentIntent = {
 
 type SetPropertyIntent = {
   type: 'setProperty';
+  arrayIndex?: number;
+  previousKey?: string;
   path: string;
   key: string;
   value: string | string[];
@@ -52,6 +56,7 @@ type SetPropertyIntent = {
 
 type DeletePropertyIntent = {
   type: 'deleteProperty';
+  arrayIndex?: number;
   path: string;
   key: string;
 };

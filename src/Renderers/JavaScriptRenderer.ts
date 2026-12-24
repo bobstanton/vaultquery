@@ -1,4 +1,4 @@
-import { debounce, sanitizeHTMLToDom } from 'obsidian';
+import { sanitizeHTMLToDom } from 'obsidian';
 import { compileUserFunction, mergeHelpers } from 'placeholder-resolver/core';
 import { obsidianHelpers } from 'placeholder-resolver/obsidian';
 import { BaseRenderer } from './BaseRenderer';
@@ -13,11 +13,6 @@ interface TemplateRenderContext {
   query: string;
   count: number;
 }
-
-// Cache debounced render functions per container (WeakMap for automatic cleanup)
-type RenderFn = (template: string, context: TemplateRenderContext, openFile: (path: string) => void) => void;
-const debouncedRenderers = new WeakMap<HTMLElement, RenderFn>();
-const DEBOUNCE_MS = 50;
 
 function renderWikilinks(text: string): string {
   if (!text) return '';
@@ -54,24 +49,6 @@ function buildTemplateHelpers() {
 
 export class JavaScriptRenderer extends BaseRenderer {
   static render(template: string, context: TemplateRenderContext, container: HTMLElement, openFile: (path: string) => void): void {
-    let debouncedRender = debouncedRenderers.get(container);
-
-    if (!debouncedRender) {
-      debouncedRender = debounce(
-        (t: string, ctx: TemplateRenderContext, open: (path: string) => void) => {
-          this.renderImmediate(t, ctx, container, open);
-        },
-        DEBOUNCE_MS,
-        true
-      );
-
-      debouncedRenderers.set(container, debouncedRender);
-    }
-
-    debouncedRender(template, context, openFile);
-  }
-
-  private static renderImmediate(template: string, context: TemplateRenderContext, container: HTMLElement, openFile: (path: string) => void): void {
     try {
       let parent = container.parentElement;
 

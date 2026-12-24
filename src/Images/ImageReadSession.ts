@@ -9,6 +9,7 @@ export class ImageReadSession {
   public readCalls = 0;
   private reader?: ForwardReader;
   private opened = false;
+  private fromUrl = false;
   private buffer = new ArrayBuffer(0);
   private whole?: ArrayBuffer;
 
@@ -20,12 +21,20 @@ export class ImageReadSession {
       this.reader = await this.source.open?.();
     }
 
-    if (this.reader) return this.extend(length, this.reader);
+    if (this.reader) {
+      const bytes = await this.extend(length, this.reader);
+
+      if (!this.fromUrl || bytes.byteLength === length || this.canceled()) return bytes;
+      await this.close();
+      this.buffer = new ArrayBuffer(0);
+    }
+
     if (this.whole) return this.whole;
 
     const url = this.source.resourceUrl();
 
-    if (url && length > 0) {
+    if (url && length > 0 && !this.fromUrl) {
+      this.fromUrl = true;
       this.reader = responseReader(url, this.source.path, this.source.size);
 
       try {

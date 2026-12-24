@@ -1,0 +1,34 @@
+import type { Vault } from 'obsidian';
+import type { ObsidianEditIntent } from './ObsidianEditIntent';
+import { FilePreviewStaleError } from './FileWriteTypes';
+
+export function renamedNotePath(path: string, title: unknown): string {
+  if (typeof title !== 'string' || !title || title !== title.trim() || title.startsWith('.') || title.endsWith('.')
+    || /[\\/:*?"<>|]/.test(title) || Array.from(title).some(char => char.charCodeAt(0) < 32)) {
+    throw new Error('Invalid note title.');
+  }
+
+  const extension = path.slice(path.lastIndexOf('.'));
+
+  return path.slice(0, path.lastIndexOf('/') + 1) + title + extension;
+}
+
+export function checkNoteDestinations(vault: Vault, intents: ObsidianEditIntent[]): void {
+  const targets = new Set<string>();
+  const sources = new Set<string>();
+  const created = new Set(intents.filter(intent => intent.type === 'createNote').map(intent => intent.path.toLowerCase()));
+
+  for (const intent of intents) {
+    if (intent.type !== 'editNoteFile' || !intent.destination) continue;
+    const target = intent.destination.toLowerCase();
+
+    if (sources.has(intent.path)) throw new Error('A note can only be renamed once per batch.');
+
+    if (targets.has(target) || created.has(target) || vault.getAbstractFileByPath(intent.destination)) {
+      throw new FilePreviewStaleError(`File already exists: ${intent.destination}`);
+    }
+
+    targets.add(target);
+    sources.add(intent.path);
+  }
+}

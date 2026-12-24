@@ -36,10 +36,8 @@ export const INDEXING_SQL = {
   DELETE_PROPERTIES: 'DELETE FROM properties WHERE path = ?',
   DELETE_STALE_PROPERTIES: 'DELETE FROM properties WHERE path = ? AND (key, COALESCE(array_index, -1)) NOT IN ',
 
-  INSERT_USER_VIEW: 'INSERT OR REPLACE INTO _user_views (view_name, path, sql, sql_hash) VALUES (?, ?, ?, ?)',
-  DELETE_USER_VIEWS: 'DELETE FROM _user_views WHERE path = ?',
+  INSERT_USER_VIEW: 'INSERT INTO _user_views (view_name, path, sql, sql_hash) VALUES (?, ?, ?, ?)',
   SELECT_USER_VIEWS_FOR_PATH: 'SELECT view_name FROM _user_views WHERE path = ?',
-  SELECT_VIEW_HASH: 'SELECT sql_hash FROM _user_views WHERE view_name = ?',
 
   INSERT_USER_FUNCTION: 'INSERT OR REPLACE INTO _user_functions (function_name, path, source, source_hash) VALUES (?, ?, ?, ?)',
   DELETE_USER_FUNCTIONS: 'DELETE FROM _user_functions WHERE path = ?',

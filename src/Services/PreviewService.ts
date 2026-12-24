@@ -1,6 +1,6 @@
 import { Database } from 'sql.js';
 import type { Statement } from 'sql.js';
-import { ERROR_MESSAGES, friendlySqliteError, getErrorMessage } from '../utils/ErrorMessages';
+import { ERROR_MESSAGES, friendlySqliteError, getErrorMessage, isSqlSyntaxError } from '../utils/ErrorMessages';
 import { collectStatementRows } from '../Database/StatementRows';
 import { logger as rootLogger } from '../utils/logger';
 import { appendOrReplaceReturning, detectDmlOperation, extractDmlTargetTable, splitSqlStatements, stripReturningClause, stripTrailingSemicolon } from '../utils/SQLParsingUtils';
@@ -305,8 +305,9 @@ export class PreviewService {
 
   private getViewKeyColumns(table: string, sampleRow: Row): string[] {
     const viewKeyPatterns: Record<string, string[]> = {
-      'headings_view': ['path', 'level', 'line_number'],
+      'headings_view': ['path', 'line_number'],
       'table_rows': ['path', 'table_index', 'row_index'],
+      'notes_with_properties': ['path'],
       'note_properties': ['path', 'key'],
     };
 
@@ -460,6 +461,7 @@ function extractTargetTableViaExplain(db: Database, sql: string): string | null 
     }
   }
   catch (error) {
+    if (isSqlSyntaxError(error)) throw error;
     logger.warn('Could not map target table with EXPLAIN; trying SQL text parsing', error);
   }
 

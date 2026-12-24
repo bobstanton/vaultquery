@@ -5,44 +5,38 @@ title: VaultQuery Trigger Reference
 
 # Triggers
 
-Use `vaultquery-trigger` to define actions on indexed data changes. Use a unique name for each trigger.
+Use a uniquely named `vaultquery-trigger` block to run actions when indexed data changes. Triggers can edit files without a preview.
 
 > [!important] Requirements
-> **Setting:** **Settings > VaultQuery > Changes and automation > Scripts and triggers > Enable triggers**.
->
-> **Also requires:** **Enable write operations** (Changes and automation > Write permissions) and **Indexing mode > Real-time** (Indexing > Schedule and storage). Indexing must be enabled for the tables used by the trigger.
->
-> **Plugin default:** Off. 
+> Set **Indexing mode** to **Real-time (as notes change)** and turn on **Enable write operations**.
+> Turn on **Settings > VaultQuery > Changes and automation > Scripts and triggers > Enable triggers**.
 
-Triggers support `notes`, `properties`, `tasks`, `headings`, `links`, `tags`, `list_items`, and `table_cells`.
-
-# Set an icon by folder
+Triggers support `notes`, `properties`, `tasks`, `headings`, `links`, `tags`, `list_items` and `table_cells`. Use `AFTER INSERT ON table_rows` for SQL inserts through that view.
 
 ~~~vaultquery-trigger
-CREATE TRIGGER auto_project_icon
-AFTER INSERT ON notes
-WHEN NEW.path LIKE 'Projects/%'
+CREATE TRIGGER set_high_priority_icon
+AFTER INSERT ON properties
+WHEN NEW.key = 'priority' AND NEW.value = 'high'
 BEGIN
-  SELECT vq_set_property(NEW.path, 'icon', '📁');
+  SELECT vq_set_property(NEW.path, 'icon', 'alert-triangle');
 END;
 ~~~
 
-# Set a property by tag
+`{this.path}` identifies the note containing the trigger. Use `NEW.path = '{this.path}'` to limit the trigger to that note or `NEW.path != '{this.path}'` to exclude it.
+
+## Set a property by tag
 
 ~~~vaultquery-trigger
 CREATE TRIGGER ensure_project_status
 AFTER INSERT ON tags
 WHEN NEW.tag_name = '#project'
-  AND NOT EXISTS (
-    SELECT 1 FROM properties
-    WHERE path = NEW.path AND key = 'status'
-  )
+  AND NOT EXISTS (SELECT 1 FROM properties WHERE path = NEW.path AND key = 'status')
 BEGIN
   SELECT vq_set_property(NEW.path, 'status', 'active');
 END;
 ~~~
 
-# Rename untitled notes
+## Rename untitled notes
 
 ~~~vaultquery-trigger
 CREATE TRIGGER auto_rename_untitled
@@ -50,68 +44,44 @@ AFTER INSERT ON notes
 WHEN NEW.path LIKE 'Daily Notes/%'
   AND NEW.title = 'Untitled'
 BEGIN
-  SELECT vq_rename_note(
-    NEW.path,
-    strftime('%Y-%m-%d', 'now')
-  );
+  SELECT vq_rename_note(NEW.path, date('now', 'localtime'));
 END;
 ~~~
 
-# Replace date placeholders
+## Replace date placeholders
 
-Exclude `{this.path}` when replacing text that also appears in the trigger definition.
-
-Use `AFTER INSERT` for new notes or `AFTER UPDATE` for edits:
+Enable **Index note content**. Use `AFTER UPDATE OF content ON notes` for edits to existing notes.
 
 ~~~vaultquery-trigger
 CREATE TRIGGER replace_today_on_create
 AFTER INSERT ON notes
-WHEN NEW.content LIKE '%{{today}}%'
+WHEN instr(NEW.content, '{{today}}') > 0
   AND NEW.path != '{this.path}'
 BEGIN
-  SELECT vq_replace_content(
-    NEW.path,
-    '{{today}}',
-    strftime('%Y-%m-%d', 'now')
-  );
+  SELECT vq_replace_content(NEW.path, '{{today}}', date('now', 'localtime'));
 END;
 ~~~
 
-# Notify on task completion
+## Notify on task completion
 
-## Using `vq_notify`
+### Show a notice
 
 ~~~vaultquery-trigger
 CREATE TRIGGER task_completed_notify
-AFTER UPDATE ON tasks
+AFTER UPDATE OF status ON tasks
 WHEN OLD.status != 'DONE' AND NEW.status = 'DONE'
 BEGIN
   SELECT vq_notify('Task completed: ' || substr(NEW.task_text, 1, 50));
 END;
 ~~~
 
-## Using `vq_log` (debug log)
+<!-- site: ![A task is checked off, and an Obsidian notice reads Task completed: Order the Dundie trophies.](/images/screenshots/trigger-notice.svg) -->
 
-~~~vaultquery-trigger
-CREATE TRIGGER task_completed_log
-AFTER UPDATE ON tasks
-WHEN OLD.status != 'DONE' AND NEW.status = 'DONE'
-BEGIN
-  SELECT vq_log('Task completed: ' || NEW.task_text);
-END;
-~~~
+For debug output, replace `vq_notify` with `vq_log`.
 
-# Move completed tasks to the bottom
+## Move completed tasks to the bottom
 
-Add a unique block ID to each task. Put the trigger in the same note as the list. This example uses consecutive, unindented `- [ ]` tasks.
-
-Completing several tasks before the list refreshes can leave some completed tasks in place.
-
-~~~markdown
-- [ ] Confirm the reservation ^reservation
-- [ ] Pick up the trophies ^trophies
-- [ ] Choose the host ^host
-~~~
+Place this trigger in the same note as a list of consecutive, unindented `- [ ]` tasks. The list must end at a blank line, a heading or the end of the file.
 
 ~~~vaultquery-trigger
 CREATE TRIGGER completed_task_to_bottom
@@ -120,132 +90,109 @@ WHEN NEW.path = '{this.path}'
   AND OLD.status IN ('TODO', 'IN_PROGRESS')
   AND NEW.status = 'DONE'
 BEGIN
-  SELECT vq_set_content(
-    NEW.path,
-    regexp_replace(
-      content,
-      '(^|\r?\n)' ||
-      '(- \[[xX]\] [^\r\n]* \^' || NEW.block_id || '[ \t]*)' ||
-      '(\r?\n)' ||
-      '((?:- \[[^\r\n]\] [^\r\n]*\r?\n)*- \[[^\r\n]\] [^\r\n]*)',
-      '$1$4$3$2'
-    )
-  )
-  FROM notes
-  WHERE path = NEW.path;
+  SELECT vq_move_completed_tasks(NEW.path, NEW.line_number);
 END;
 ~~~
 
-# Debounce triggers
+<!-- site: ![Two tasks move to the bottom of an Obsidian checklist as each is checked](/images/screenshots/task-trigger.svg) -->
 
-Use `vq_debounce(key, ms)` in `WHEN` to limit repeated actions while typing.
+## Debounce triggers
 
-## Global debounce (per-trigger)
+### Per-path debounce
 
-Run at most once every 500 ms:
+Show at most one notice per note every five seconds when the `title` property changes. For a vault-wide limit, use a fixed key such as `'report_title_edit'`.
 
 ~~~vaultquery-trigger
-CREATE TRIGGER format_heading_debounced
-AFTER INSERT ON headings
-WHEN vq_debounce('format_heading', 500)
+CREATE TRIGGER report_title_edit
+AFTER UPDATE OF value ON properties
+WHEN NEW.key = 'title' AND OLD.value IS NOT NEW.value
+  AND vq_debounce('report_title_edit:' || NEW.path, 5000)
 BEGIN
-  SELECT vq_log('Heading inserted: ' || NEW.heading_text);
+  SELECT vq_notify('Title edited in ' || NEW.path);
 END;
 ~~~
 
-## Per-path debounce
+### Wait until edits stop
 
-Include `NEW.path` in the key to debounce each file separately:
+Call `vq_defer` first. Each call with the same key replaces the pending actions and restarts the timer. `vq_log` always runs immediately.
 
 ~~~vaultquery-trigger
-CREATE TRIGGER format_heading_per_file
-AFTER INSERT ON headings
-WHEN vq_debounce('format_heading:' || NEW.path, 500)
+CREATE TRIGGER report_property_edit
+AFTER UPDATE OF value ON properties
+WHEN OLD.value IS NOT NEW.value
 BEGIN
-  SELECT vq_log('Heading inserted in ' || NEW.path || ': ' || NEW.heading_text);
+  SELECT vq_defer('report_property_edit:' || NEW.path, 2000);
+  SELECT vq_notify('Properties edited in ' || NEW.path);
 END;
 ~~~
 
-## Trailing-edge debounce with `vq_defer`
+## Trigger functions
 
-Call `vq_defer(key, ms)` first in the trigger body to delay subsequent `vq_*` actions until activity stops for the specified duration.
-
-~~~vaultquery-trigger
-CREATE TRIGGER format_heading_after_idle
-AFTER INSERT ON headings
-BEGIN
-  -- Defer all actions until 3 seconds of idle time
-  SELECT vq_defer('heading:' || NEW.path, 3000);
-
-  -- These actions will only execute after 3 seconds with no new headings
-  SELECT vq_log('Heading finalized: ' || NEW.heading_text);
-  SELECT vq_set_property(NEW.path, 'last_heading', NEW.heading_text);
-END;
-~~~
-
-# File changes
-
-## File functions (`vq_*`)
-
-`vq_set_property` preserves an existing property's type. A new property is typed like a `notes_with_properties` write.
+Line numbers start at 1. Set `after_line` to 0 to insert at the start of the file.
 
 ### General functions
 
-| Function                                        | Description                                                                                                                                                |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vq_set_property(path, key, value)`             | Set a frontmatter property                                                                                                                                 |
-| `vq_remove_property(path, key)`                 | Remove a frontmatter property                                                                                                                              |
-| `vq_rename_note(path, new_name)`                | Rename a note (keeps same folder)                                                                                                                          |
-| `vq_set_content(path, content)`                 | Replace entire file content (preserves frontmatter)                                                                                                        |
-| `vq_replace_content(path, search, replacement)` | Replace text in file content                                                                                                                               |
-| `vq_notify(message)`                            | Show an Obsidian notification                                                                                                                              |
-| `vq_log(message)`                               | Write to the debug log                                                                                                                                     |
-| `vq_debounce(key, ms)`                          | Returns 1 if `ms` milliseconds have passed since last call with this `key`, 0 otherwise. Use in WHEN clause to debounce triggers (leading edge).           |
-| `vq_defer(key, ms)`                             | Trailing-edge debounce: defers all subsequent `vq_*` calls in the trigger body until `ms` milliseconds of idle time passes. Call at START of trigger body. |
+| Function               | Description                                                                         |
+| ---------------------- | ----------------------------------------------------------------------------------- |
+| `vq_notify(message)`   | Show an Obsidian notice                                                             |
+| `vq_log(message)`      | Write to the debug log immediately                                                  |
+| `vq_debounce(key, ms)` | In `WHEN`, return 1 on the first call and 0 for the next `ms` milliseconds per key  |
+| `vq_defer(key, ms)`    | Delay subsequent notices and file edits until the key is idle for `ms` milliseconds |
+
+### Note functions
+
+| Function                                        | Description                                                                 |
+| ----------------------------------------------- | --------------------------------------------------------------------------- |
+| `vq_create_note(path, content)`                 | Create a note and missing folders. Skip existing files                      |
+| `vq_rename_note(path, new_name)`                | Rename in the same folder. Omit the extension                               |
+| `vq_set_property(path, key, value)`             | Set a frontmatter property, preserving its type                             |
+| `vq_remove_property(path, key)`                 | Remove a frontmatter property                                               |
+| `vq_set_content(path, content)`                 | Replace the note body, preserving frontmatter                               |
+| `vq_replace_content(path, search, replacement)` | Replace all literal matches, including in frontmatter                       |
+| `vq_sync_content(path)`                         | Write the indexed note body to disk. Check `content_status = 'ready'` first |
+
+New properties follow the same type rules as `notes_with_properties` writes.
 
 ### Task functions
 
-| Function                                        | Description                                             |
-| ----------------------------------------------- | ------------------------------------------------------- |
-| `vq_complete_task(path, line_number)`           | Mark a task as done (`[x]`)                             |
-| `vq_uncomplete_task(path, line_number)`         | Mark a task as todo (`[ ]`)                             |
-| `vq_set_task_status(path, line_number, status)` | Set task status (DONE, TODO, IN_PROGRESS, etc.)         |
-| `vq_set_task_text(path, line_number, text)`     | Update task text (preserves checkbox status)            |
-| `vq_add_task(path, text, after_line)`           | Add a new task after specified line (0 = start of file) |
-| `vq_delete_task(path, line_number)`             | Delete a task at the specified line                     |
+| Function                                        | Description                                                    |
+| ----------------------------------------------- | -------------------------------------------------------------- |
+| `vq_move_completed_tasks(path, line_number)`    | Move checked tasks below all other tasks in the same flat list |
+| `vq_complete_task(path, line_number)`           | Set status to `DONE`                                           |
+| `vq_uncomplete_task(path, line_number)`         | Set status to `TODO`                                           |
+| `vq_set_task_status(path, line_number, status)` | Set `TODO`, `IN_PROGRESS`, `DONE` or `CANCELLED`               |
+| `vq_set_task_text(path, line_number, text)`     | Replace task text, preserving the checkbox                     |
+| `vq_add_task(path, text, after_line)`           | Insert an unchecked task                                       |
+| `vq_delete_task(path, line_number)`             | Delete the task line                                           |
 
-Task status changes preserve existing text and metadata, including completion dates. Supported statuses are `TODO`, `IN_PROGRESS`, `DONE`, and `CANCELLED`.
+Status changes affect only the checkbox. Completion dates stay unchanged.
 
 ### Heading functions
 
-| Function                                         | Description                            |
-| ------------------------------------------------ | -------------------------------------- |
-| `vq_set_heading_text(path, line_number, text)`   | Update heading text (preserves level)  |
-| `vq_set_heading_level(path, line_number, level)` | Change heading level (1-6)             |
-| `vq_add_heading(path, level, text, after_line)`  | Add a new heading after specified line |
-| `vq_delete_heading(path, line_number)`           | Delete a heading at the specified line |
+| Function                                         | Description                                     |
+| ------------------------------------------------ | ----------------------------------------------- |
+| `vq_set_heading_text(path, line_number, text)`   | Replace heading text, preserving its level      |
+| `vq_set_heading_level(path, line_number, level)` | Set the heading level (1-6)                     |
+| `vq_add_heading(path, level, text, after_line)`  | Insert a heading (level 1-6)                    |
+| `vq_delete_heading(path, line_number)`           | Delete the heading, keeping the section content |
 
 ### List item functions
 
 | Function                                         | Description                              |
 | ------------------------------------------------ | ---------------------------------------- |
-| `vq_set_list_item_text(path, line_number, text)` | Update list item text (preserves marker) |
-| `vq_add_list_item(path, text, after_line)`       | Add a new list item after specified line |
-| `vq_delete_list_item(path, line_number)`         | Delete a list item at the specified line |
+| `vq_set_list_item_text(path, line_number, text)` | Replace item text, preserving the marker |
+| `vq_add_list_item(path, text, after_line)`       | Insert a bullet item                     |
+| `vq_delete_list_item(path, line_number)`         | Delete the item, keeping nested items    |
 
 ### Table functions
 
-| Function                                                              | Description                                                                                                                           |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `vq_add_table_row(path, table_index, values_json)`                    | Add a row to a Markdown table. `values_json` is a JSON object mapping column names to values, e.g., `'{"Name": "John", "Age": "30"}'` |
-| `vq_set_table_cell(path, table_index, row_index, column_name, value)` | Update a specific cell in a table. `row_index` is 0-based from data rows (excludes header/separator).                                 |
-| `vq_delete_table_row(path, table_index, row_index)`                   | Delete a row from a table. `row_index` is 0-based from data rows.                                                                     |
+`table_index` and `row_index` start at 0. Row 0 is the first data row.
 
-### Note functions
-
-| Function                        | Description                                                                                                         |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `vq_create_note(path, content)` | Create a new note at the specified path. Does nothing if the file already exists. Creates parent folders if needed. |
+| Function                                                              | Description                                                                        |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `vq_add_table_row(path, table_index, values_json)`                    | Append a row using a JSON object such as `'{"Name":"Jim Halpert","Role":"Sales"}'` |
+| `vq_set_table_cell(path, table_index, row_index, column_name, value)` | Update a cell                                                                      |
+| `vq_delete_table_row(path, table_index, row_index)`                   | Delete a data row                                                                  |
 
 ## Direct SQL
 
@@ -259,7 +206,7 @@ Direct SQL updates to these columns are written back to files:
 | `list_items`  | `content`               |
 | `table_cells` | `cell_value`            |
 
-For note bodies, use `vq_set_content()` or `vq_replace_content()`; direct `notes.content` updates are blocked. Other table changes are database-only and are replaced on reindex.
+Triggers cannot update `notes.content` directly. Use `vq_set_content` or `vq_replace_content`. Reindexing discards changes made only to the database.
 
 # Registered triggers
 

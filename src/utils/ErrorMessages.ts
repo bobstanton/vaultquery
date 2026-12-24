@@ -1,6 +1,7 @@
 export const ERROR_MESSAGES = {
-  QUERY_UNSAFE_OPERATIONS: 'This query includes operations VaultQuery will not run.',
-  PREVIEW_UNSAFE_OPERATIONS: 'This preview includes operations VaultQuery will not run.',
+  QUERY_SELECT_ONLY: 'Read queries require a single SELECT statement.',
+  QUERY_TRIGGER_ACTIONS: 'Trigger actions are not available in read queries.',
+  UNSUPPORTED_STATEMENT: (keyword: string) => `Unsupported SQL statement: ${keyword}.`,
   WRITE_OPERATIONS_DISABLED: 'Write operations are off. Enable them in VaultQuery settings to preview changes.',
   WRITE_OPERATIONS_DISABLED_APPLY: 'Write operations are off. Enable them in VaultQuery settings to apply changes.',
 
@@ -20,14 +21,12 @@ export const ERROR_MESSAGES = {
   DML_INVALID_STATEMENT: (stmt: string) => `Unsupported statement: "${stmt}". Use INSERT, UPDATE, or DELETE.`,
   DML_TABLE_NOT_DETERMINED: (stmt: string) => `Could not identify the table in statement: "${stmt}"`,
 
-  WRITE_SYNC_FAILED: (message: string) => `Could not sync changes back to the vault: ${message}`,
 } as const;
 
 export const INFO_MESSAGES = {
   NO_RESULTS: 'No results',
   FILES_UPDATED: (count: number) => `Updated ${count} file(s)`,
   CHANGES_SKIPPED: (count: number) => `${count} change(s) skipped - see developer console`,
-  SYNC_FAILED: (message: string) => `VaultQuery could not sync changes: ${message}`,
 } as const;
 
 export function getErrorMessage(error: unknown): string {
@@ -40,6 +39,10 @@ export function getErrorMessage(error: unknown): string {
   }
 
   return JSON.stringify(error);
+}
+
+export function isSqlSyntaxError(error: unknown): boolean {
+  return /syntax error$|^incomplete input$|^unrecognized token:/i.test(getErrorMessage(error));
 }
 
 export function friendlySqliteError(error: unknown, context: { table?: string }): string {

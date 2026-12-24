@@ -1,3 +1,4 @@
+import { ProviderSnapshotUnavailableError } from '../Providers/ProviderSnapshotUnavailableError';
 import { referencedProperties } from 'placeholder-resolver/core';
 import type { QueryResult } from '../VaultQueryAPI';
 import { coerceWith, sameValue } from './ParameterDefinitions';
@@ -8,8 +9,6 @@ import type { ParameterDefinition, ParameterValue } from './ParameterTypes';
 
 export type ParameterBindings = Record<string, Record<string, unknown>>;
 export type RunParameterQuery = (sql: string, bindings: ParameterBindings) => Promise<QueryResult[]>;
-
-const OPTION_LIMIT = 500;
 
 export function referencedNames(template: string | undefined, root: string): ReadonlySet<string> | null {
   if (!template) return new Set();
@@ -65,8 +64,12 @@ export async function resolveParameterOptions(definitions: readonly ParameterDef
 
         definition = withRows(declared, rows);
       } catch (error) {
-        errors.push(`Parameter "${declared.name}": optionsQuery failed: ${error instanceof Error ? error.message : formatUnknownValue(error)}`);
-        definition = { ...declared, options: declared.options ?? [] };
+        if (error instanceof ProviderSnapshotUnavailableError && error.providerWait) {
+          definition = previous ?? declared;
+        } else {
+          errors.push(`Parameter "${declared.name}": optionsQuery failed: ${error instanceof Error ? error.message : formatUnknownValue(error)}`);
+          definition = { ...declared, options: declared.options ?? [] };
+        }
       }
     }
 
@@ -90,17 +93,15 @@ function withRows(definition: ParameterDefinition, rows: QueryResult[]): Paramet
 
     if (!value) continue;
     seen.add(value);
-    if (seen.size >= OPTION_LIMIT) break;
   }
 
   const options = [...seen];
-  const records = rows.slice(0, OPTION_LIMIT);
   let defaultValue: ParameterValue = definition.defaultValue;
 
   if (definition.defaultAll) defaultValue = [...options];
   else if (definition.type === 'enum' && definition.defaultFromOptions && options.length && !options.includes(formatUnknownValue(defaultValue))) defaultValue = options[0];
 
-  return { ...definition, options, rows: records, defaultValue };
+  return { ...definition, options, rows, defaultValue };
 }
 
 function withLimits(definition: ParameterDefinition, rows: QueryResult[]): ParameterDefinition {

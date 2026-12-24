@@ -1,352 +1,191 @@
 # VaultQuery
 
-Query and update notes using SQL. Display results as a table, chart, calendar, or using JavaScript.
+Query and edit notes, properties, tasks, tables, CSV and JSON files, and SQLite databases using SQL. Display results as tables, charts, calendars, or Markdown.
 
-Documentation site: https://vaultquery.stanton.dev/
+- [Online sandbox vault](https://sandbox.vaultquery.md)
+- [Detailed documentation](https://docs.vaultquery.md)
 
-Web sandbox: https://sandbox.obsidian.stanton.dev/
+## Query notes
 
-## Code Blocks
-
-| Code Block                 | Description                                                               |
-| -------------------------- | ------------------------------------------------------------------------- |
-| `vaultquery`               | Execute SQL queries, display results in SlickGrid or JavaScript rendering |
-| `vaultquery-nl`            | Turn a natural-language request into a query or visualization             |
-| `vaultquery-write`         | Execute INSERT, UPDATE, DELETE with before/after preview                  |
-| `vaultquery-chart`         | Render query results as Chart.js visualizations                           |
-| `vaultquery-chart-help`    | Display chart output reference and examples                               |
-| `vaultquery-calendar`      | Render query results as a FullCalendar calendar                           |
-| `vaultquery-markdown`      | Render query results as a markdown table                                  |
-| `vaultquery-markdown-help` | Display markdown output reference and examples                            |
-| `vaultquery-calendar-help` | Display calendar output reference and examples                            |
-| `vaultquery-schema`        | Display database schema documentation                                     |
-| `vaultquery-view`          | Define reusable SQL views                                                 |
-| `vaultquery-function`      | Define custom SQL functions in JavaScript                                 |
-| `vaultquery-help`          | Display built-in help documentation                                       |
-| `vaultquery-function-help` | Display function reference                                                |
-| `vaultquery-examples`      | Display example collections                                               |
-| `vaultquery-api-help`      | API guide for third-party plugin developers                               |
-
-## Getting started
-
-Add a `vaultquery` code block with a SQL query:
-
-~~~markdown
+````sql
 ```vaultquery
-SELECT title, path, modified FROM notes
-WHERE content LIKE '%important%'
-ORDER BY modified DESC
+SELECT path, title, date, event_type, party_type, michael_invited
+FROM notes_with_properties
+WHERE path LIKE 'Events/%'
+ORDER BY date
 LIMIT 10
 ```
-~~~
+````
 
-Results render in a sortable SlickGrid table.
+![Query results in an interactive grid](images/grid.svg)
 
-### Reference
+Modify data with [`INSERT`, `UPDATE` or `DELETE`](https://docs.vaultquery.md/data-modification/write-operations/) statements, or enable [inline editing](https://docs.vaultquery.md/data-modification/edit-results/) to make changes directly in the grid.
 
-Use `vaultquery-help` for in-app help and `vaultquery-schema` for available tables and columns.
 
-- [Queries, placeholders, and output](help-md/vaultquery-help.md)
-- [CSV and JSON files](help-md/vaultquery-help.md#csv-and-json-files)
-- [Remote CSV and JSON](help-md/vaultquery-help.md#remote-csv-and-json)
-- [Other file contents](help-md/vaultquery-help.md#file-contents)
-- [Image metadata](help-md/vaultquery-help.md#image-metadata)
-- [Charts](help-md/vaultquery-chart-help.md) and [calendars](help-md/vaultquery-calendar-help.md)
-- [SQL functions](help-md/vaultquery-function-help.md) and [triggers](help-md/vaultquery-trigger-help.md)
+## Display results
 
-### Write Operations (INSERT, UPDATE, DELETE)
+Render results as interactive grids with [SlickGrid](https://github.com/6pac/SlickGrid), charts with [Chart.js](https://github.com/chartjs/Chart.js) or [Pele](https://github.com/obsidianmd/pele), and calendars with [FullCalendar](https://github.com/fullcalendar/fullcalendar). Results can also appear as Markdown tables or in custom JavaScript templates.
 
-See [write limits and failure handling](https://vaultquery.stanton.dev/concepts/writing/).
 
-Use `vaultquery-write` to preview and apply changes:
-
-~~~markdown
-```vaultquery-write
--- Add a new note
-INSERT INTO notes (path, content)
-VALUES ('Condo Notes.md', '# Shopping List for new Condo');
-
--- Add a new task
-INSERT INTO tasks (path, task_text, status)
-VALUES ('Condo Notes.md', 'Buy plasma TV', 'TODO');
-
--- Add a new tag
-INSERT INTO tags (path, tag_name)
-VALUES ('Condo Notes.md', 'party-pad');
-
--- Add a new link
-INSERT INTO links (path, link_target)
-VALUES ('Condo Notes.md', 'Office/Dinner Party Plan.md');
-
--- Add a heading at a specific line
-INSERT INTO headings (path, level, heading_text, line_number)
-VALUES ('Condo Notes.md', 2, 'Sliding glass door repair quotes:', 4);
-
--- Add a tag at the start of a line
-INSERT INTO tags (path, tag_name, line_number, insert_position)
-VALUES ('Condo Notes.md', 'fake-overtime-assignment', 3, 'line_end');
-
--- Create a new table at a specific line using table_rows view
-INSERT INTO table_rows (path, table_index, row_json, table_line_number)
-VALUES ('Condo Notes.md', 1, json('{"Vendor": "", "Price": ""}'), 5);
-```
-~~~
-
-~~~markdown
-```vaultquery-write
-WITH
-    -- Select all notes in the Projects folder
-    project_notes AS (
-      SELECT path, title FROM notes
-      WHERE path LIKE 'Projects/%'
-      ORDER BY title
-    ),
-    -- Create a flattened list of links to those notes
-    flattenedLinks AS (
-      SELECT GROUP_CONCAT('- ' || link(path, title), '\n') as list
-      FROM project_notes
-    )
--- Create an index linking to each note in the Projects folder
-INSERT INTO notes (path, content)
-SELECT
-'Projects/Index.md',
-'# Project Index
-
-' || COALESCE(list, '_No projects found_')
-FROM flattenedLinks;
-```
-~~~
-
-#### UPDATE Operations
-
-~~~markdown
-```vaultquery-write
-UPDATE notes
-SET content = content || '\n\nList condo on eBay at 80% of purchase price.'
-WHERE path = 'Condo Notes.md'
-```
-~~~
-
-#### DELETE Operations
-
-~~~markdown
-```vaultquery-write
-DELETE FROM notes
-WHERE path = 'Condo Notes.md'
-```
-~~~
-
-### Markdown Table Export
-
-Use `vaultquery-markdown` to render query results as a Markdown table.
-
-~~~markdown
-```vaultquery-markdown
-SELECT title, path, modified FROM notes
-WHERE content LIKE '%important%'
-ORDER BY modified DESC
-LIMIT 10
-```
-~~~
-
-#### Markdown Configuration Options
-
-Configure the markdown output with a `config:` section:
-
-~~~markdown
-```vaultquery-markdown
-SELECT title, path, size
-FROM notes
-ORDER BY size DESC
-LIMIT 10;
+````sql
+```vaultquery-chart
+SELECT TRIM(Speaker, '[]') AS label, COUNT(*) AS value
+FROM transcripts_table
+GROUP BY label
+ORDER BY value DESC
+LIMIT 20;
 
 config:
-alignment: left, left, right
+type: bar
+title: Lines Per Character
+datasetLabel: Lines
 ```
-~~~
+````
 
-Available config options:
-- `alignment`: Column alignments (left, center, right)
+![Bar chart of lines per character](images/chart.svg)
 
-### JavaScript Rendering
+````sql
+```vaultquery-calendar
+SELECT date, title, path,
+       iif(path LIKE 'Pranks/%', '#f59e0b', '#2563eb') AS backgroundColor,
+       iif(path LIKE 'Pranks/%', '#222222', '#ffffff') AS color
+FROM notes_with_properties
+WHERE path LIKE 'Events/%' OR path LIKE 'Pranks/%'
+ORDER BY date
 
-~~~markdown
+config:
+visibleWeeks: 2
+initialDate: first
+```
+````
+
+![Events and pranks from March 20 to April 2, 2005](images/calendar.svg)
+
+## Hierarchical grids
+
+Display nested lists and parent-child relationships as collapsible trees.
+
+````sql
 ```vaultquery
-SELECT title, path, modified FROM notes
-WHERE content LIKE '%important%'
-ORDER BY modified DESC
-LIMIT 10;
+SELECT item_index, parent_index, content AS item
+FROM list_items
+WHERE path = 'Events/Robert California Lunch.md'
+ORDER BY item_index
 
-template:
-return `
-  <div>
-    <h3>Important Notes (${count} results)</h3>
-    <ul>
-      ${results.map(note => `
-        <li>
-          ${h.link(note.path, note.title)} -
-          <em>${h.formatDate(note.modified)}</em>
-        </li>
-      `).join('')}
-    </ul>
-  </div>
-`;
+config:
+tree: item_index, parent_index
+markdown: item
 ```
-~~~
+````
 
-JavaScript rendering code receives these variables:
-- `results` - Array of query result rows
-- `query` - The SQL query that was executed
-- `count` - Number of results
-- `h` - Helper functions object
+![Lunch orders nested under each person in a collapsible grid](images/grid-tree.svg)
 
-### Inline Query Values
+## Preview changes
 
-Use inline code in the form `vq{SQL}` to render the first column of the first row directly in surrounding text:
+`vaultquery-write` previews changes to notes, data files and image metadata before applying them.
 
-```markdown
-The hike was `vq{SELECT value FROM properties WHERE key = 'distance' AND path = '{this.path}' LIMIT 1}` miles.
+````sql
+```vaultquery-write
+UPDATE headings
+SET heading_text = 'Updated heading for Write Operations'
+WHERE path = '{this.path}'
+  AND heading_text = 'Write Operations'
 ```
+````
 
-Inline query values are read-only and only allow `SELECT` or `WITH` statements.
+![Write preview with current and proposed values](images/write.svg)
 
-### Obsidian CLI
+## Add rows with forms
 
-`vaultquery:query` runs SQL from the Obsidian CLI and waits for indexing to finish before executing:
+Inline buttons can generate a form based on VaultQuery table, then create and execute an INSERT or UPDATE statements on submission.
 
-```shell
-obsidian vaultquery:query sql="SELECT title, path FROM notes LIMIT 5" format=json
+````markdown
+`vq[Add costume]{insert: halloween_costumes_table, fields: {Character*: note Personnel, Costume*: text}}`
+````
+
+![The Halloween 2005 note shows its costume table as plain Markdown in source mode, then in reading view with an Add costume button. The button opens an Insert row form, where choosing Toby Flenderson as Character and clicking Insert shows Required under the empty Costume field. With Costume set to Ghost, Insert adds the row to the table, and source mode shows it as a new Markdown table row.](images/insert-form.svg)
+
+## Automate changes with triggers
+
+SQL triggers respond to changes in the vault. This trigger moves checked tasks below unfinished tasks in the same list.
+
+````sql
+```vaultquery-trigger
+CREATE TRIGGER completed_task_to_bottom
+AFTER UPDATE OF status ON tasks
+WHEN NEW.path = '{this.path}'
+  AND OLD.status IN ('TODO', 'IN_PROGRESS')
+  AND NEW.status = 'DONE'
+BEGIN
+  SELECT vq_move_completed_tasks(NEW.path, NEW.line_number);
+END;
 ```
+````
 
-Available formats are `json`, `csv`, `tsv`, `md`, and `scalar`. Use `path` to provide note context for `{this.*}` placeholders:
+![Two tasks move to the bottom of an Obsidian checklist as each is checked](images/task-trigger.svg)
 
-```shell
-obsidian vaultquery:query path="Hikes/Trip.md" sql="SELECT value FROM properties WHERE path = '{this.path}' AND key = 'distance' LIMIT 1" format=scalar
-```
+## Built-in file viewers
 
-### JavaScript helpers
+### CSV
 
-See the [helper reference](https://vaultquery.stanton.dev/output/javascript-templates/#helpers).
+Filter rows and edit cells directly in the grid. 
 
-#### Write operations reference
+![Paper orders in the CSV grid with filters for each column](images/csv-viewer.svg)
 
-| Table/View                | INSERT                   | UPDATE         | DELETE            |
-| ------------------------- | ------------------------ | -------------- | ----------------- |
-| **notes**                 | Creates files            | Modifies files | Deletes files     |
-| **notes_with_properties** | Creates with frontmatter | Modifies all   | Deletes files     |
-| **tasks**                 | Adds tasks               | Modifies tasks | Removes tasks     |
-| **headings**              | Adds headings            | Modifies text  | Removes headings  |
-| **list_items**            | Adds items               | Modifies items | Removes items     |
-| **properties**            | Adds to YAML             | Modifies YAML  | Removes from YAML |
-| **table_cells**           | Adds cells(2)            | Modifies cells | Removes cells     |
-| **table_rows**            | Adds rows(2)             | Modifies rows  | Removes rows      |
-| **tags**                  | Frontmatter or inline(1) | Renames tags   | Removes tags      |
-| **links**                 | Appends or at line(1)    | Updates links  | Removes links     |
+### JSON
 
-(1)With `line_number` and optional `insert_position` (new_line, line_start, line_end)
+Explore nested objects and arrays in a collapsible tree. 
 
-(2)With `line_number` (table_cells) or `table_line_number` (table_rows) to position new tables
+![JSON tree with one location expanded and summaries for two others](images/json-viewer.svg)
 
-**Write behavior:**
-- `tasks`, `headings`, `list_items` INSERT at specified `line_number` or end of file (line-based elements)
-- `tags` INSERT adds to frontmatter when no `line_number` specified, or inserts inline with `insert_position`
-- `links` INSERT appends to end of file when no `line_number` specified, or inserts at position with `insert_position`
-- `table_cells` and `table_rows` INSERT can use `line_number`/`table_line_number` to create tables at specific positions
-- `notes_with_properties` creates files with frontmatter in one operation
-- `note_properties` is for properties-only queries; use `notes_with_properties` or `properties` to write frontmatter
-- `table_rows` handles table row manipulation with JSON
+### SQLite
 
-## Chart output
+Inspect columns, keys, and indexes without attaching the database. 
 
-Use `vaultquery-chart` to render query results as a chart. Query must use `label` and `value` columns (or `x`/`y` for scatter). Add a `series` column for multiple datasets.
+![SQLite schema for warehouse pickups, including column types, constraints, and indexes](images/sqlite-viewer.svg)
 
-#### Configuration Options
+## Features
 
-| Option                   | Description                                                 |
-| ------------------------ | ----------------------------------------------------------- |
-| `type`                   | Chart type: bar, line, pie, doughnut, or scatter (required) |
-| `title`                  | Chart title displayed above the chart                       |
-| `datasetLabel`           | Legend label for the dataset                                |
-| `xLabel`                 | X-axis label (bar, line, scatter only)                      |
-| `yLabel`                 | Y-axis label (bar, line, scatter only)                      |
-| `datasetBackgroundColor` | Fill color for bars/points                                  |
-| `datasetBorderColor`     | Border color for bars/points                                |
+- **Indexed content:** [notes and properties](https://docs.vaultquery.md/querying/notes-properties/), [tags](https://docs.vaultquery.md/querying/notes-properties/#find-notes-by-tag), [tasks and lists](https://docs.vaultquery.md/querying/tasks-lists/), [links and headings](https://docs.vaultquery.md/querying/links-headings/), [Markdown tables](https://docs.vaultquery.md/querying/markdown-tables/), [image metadata](https://docs.vaultquery.md/querying/image-metadata/), and [other file contents](https://docs.vaultquery.md/querying/other-files/).
+- **Data files:** [CSV and JSON files](https://docs.vaultquery.md/querying/csv-files/), [attached SQLite databases](https://docs.vaultquery.md/querying/attached-databases/), [external folders](https://docs.vaultquery.md/querying/external-folders/), and [remote CSV and JSON](https://docs.vaultquery.md/querying/remote-csv/).
+- **Output:** [interactive grids](https://docs.vaultquery.md/output/grid/), [Markdown](https://docs.vaultquery.md/output/markdown/), [charts](https://docs.vaultquery.md/output/charts/), [calendars](https://docs.vaultquery.md/output/calendar/), [JavaScript templates](https://docs.vaultquery.md/output/javascript-templates/), and [inline values](https://docs.vaultquery.md/output/inline-values/).
+- **Changes:** [write operations](https://docs.vaultquery.md/data-modification/write-operations/), [inline edits](https://docs.vaultquery.md/data-modification/edit-results/), [inline buttons](https://docs.vaultquery.md/output/inline-buttons/), and [triggers](https://docs.vaultquery.md/data-modification/triggers/).
+- **Extensions:** [views](https://docs.vaultquery.md/querying/views/), [custom functions](https://docs.vaultquery.md/data-modification/custom-functions/), [query parameters](https://docs.vaultquery.md/querying/query-parameters/), and [natural language queries](https://docs.vaultquery.md/querying/natural-language/).
+- **Integrations:** the [Obsidian CLI](https://docs.vaultquery.md/reference/cli/) and a [plugin API](https://docs.vaultquery.md/reference/api/).
 
-#### SQL Columns for Customization
+## Network use
 
-| Column            | Description                                            |
-| ----------------- | ------------------------------------------------------ |
-| `backgroundColor` | Per-point fill color                                   |
-| `borderColor`     | Per-point border color                                 |
-| `chartType`       | Per-series chart type for mixed charts (`bar`, `line`) |
+| Service                                                                | When                                                                                                | Purpose and data sent                                                                                                             |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| jsDelivr (`cdn.jsdelivr.net`)                                          | Database startup when a download is needed                                                          | Downloads the sql.js WebAssembly runtime. **Local only** prevents downloads.                                                      |
+| GitHub Releases (`github.com`, `release-assets.githubusercontent.com`) | First CR3 read or image edit with exifkit enabled                                                   | Downloads and verifies exifkit WASM. **Local only** prevents downloads.                                                           |
+| GitHub (`api.github.com`)                                              | Startup                                                                                             | Checks for a newer release. **Check for new releases** turns this request off.                                                    |
+| The configured model server, such as Kilo or a local Ollama            | Natural language requests, off by default                                                           | Sends the request, database schema, property names, and any configured API key. Retries include the failed SQL and error message. |
+| The URL in a `vaultquery-remote-csv` or `vaultquery-remote-json` block | Remote CSV and JSON, off by default                                                                 | Downloads the data as a read-only table. Sends the URL, headers, and body defined in the block.                                   |
 
-See [chart examples](help-md/vaultquery-chart-help.md) for colors, multiple series, and mixed charts.
+## Files outside the vault
 
-## Usage for Developers
+- **External folders** index selected file types in folders outside the vault without copying the files into it. Indexed external files are read-only. Disabled by default.
+- **Attached databases** open SQLite files by vault-relative or absolute path, including databases that other applications maintain. Writes to attached databases need a separate setting, and applying a preview replaces the entire file. Disabled by default.
 
-See the [API guide](help-md/api-guide.md) for queries, writes, functions, and provider tables.
+See [external folders](https://docs.vaultquery.md/querying/external-folders/) and [attached SQLite databases](https://docs.vaultquery.md/querying/attached-databases/) for more details.
 
-```typescript
-// Get the VaultQuery API
-const vaultQuery = this.app.plugins.getPlugin('vaultquery');
-if (vaultQuery?.api) {
-  // Wait for indexing to complete
-  await vaultQuery.api.waitForIndexing();
+## Dependencies
 
-  // Execute queries
-  const results = await vaultQuery.api.query('SELECT * FROM notes LIMIT 10');
-
-  // Register custom functions
-  vaultQuery.api.registerCustomFunction('myFunc', 'function(x) { return x * 2; }');
-}
-```
-
-The `vaultquery-api-help` code block provides complete API documentation in any note.
-
-## Settings and Configuration
-
-### Indexing Features (Configurable)
-- **Content Indexing**: Index note content for full-text search
-- **Frontmatter Indexing**: Index YAML frontmatter properties
-- **Table Indexing**: Parse and index markdown tables
-- **Task Indexing**: Index task lists with priorities and due dates
-- **Heading Indexing**: Index note headings and structure
-- **Link Indexing**: Index internal and external links
-- **Unresolved Link Indexing**: Index links Obsidian cannot resolve to a note
-- **Embed Indexing**: Index embedded links such as images, PDFs, and embedded notes
-- **Block Indexing**: Index Obsidian block IDs
-- **Tag Indexing**: Index hashtags throughout notes
-- **List Item Indexing**: Index bulleted and numbered list items
-
-### Performance Settings
-- **Maximum file size (KB)**: Maximum Markdown and other-file size (default: 1000 KB)
-- **Exclude Patterns**: Regex patterns for files to skip
-
-The database is stored in Obsidian's [Configuration Folder](https://help.obsidian.md/configuration-folder) in `/plugins/vaultquery/database.db` when using disk storage.
-
-### Troubleshooting
-
-If a grid disappears after scrolling, use its refresh button. Use the `Copy debug log to clipboard` command or the `Console log level` setting with developer console to see more details. 
-
-## External folders
-
-See [external folders](help-md/vaultquery-help.md#external-folders) for supported platforms and file types.
-
-## Network Requests
-
-Network requests depend on enabled features:
-
-| Package    | URL                                                                          | Purpose                                                                                                                                                                                                                                                  |
-| ---------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| VaultQuery | `https://cdn.jsdelivr.net/npm/sql.js@<version>/dist/sql-wasm.wasm`           | Downloads the WASM for the sql.js version installed when this plugin was built.                                                                                                                                                                          |
-| VaultQuery | `https://api.github.com/repos/bobstanton/vaultquery/releases/latest` | Checks for a newer release at startup. You can turn off update checks in settings. |
-| VaultQuery | The provider URL configured in settings                                      | Translates a natural language request into SQL and selects a VaultQuery output. Sends the database schema description, known property names, and the natural language request, plus failed SQL and error messages when a generated statement is retried. |
-| VaultQuery | The HTTPS URL in a `vaultquery-remote-csv` or `vaultquery-remote-json` block | Downloads a read-only CSV or JSON snapshot on discovery in eager mode, on demand in lazy mode, or on manual refresh. Requests include the source URL, headers and JSON body specified in the block, and available GET cache validators.                  |
-
-SQL.js loading modes:
-
-| Mode         | Behavior                                                                           | Network activity                                       |
-| ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `Auto`       | Loads the versioned cache or custom path, then downloads that build's sql.js WASM. | Only if the local file is missing.                     |
-| `Local only` | Loads `sql-wasm.wasm` from the plugin folder or custom path.                       | None. Initialization fails if the file is unavailable. |
-| `CDN only`   | Downloads that build's exact sql.js version from jsDelivr.                         | One request during database initialization.            |
+| Library                                                                        | Purpose                                               |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| [Chart.js](https://github.com/chartjs/Chart.js)                                | Charts for query results                              |
+| [@codemirror/lang-json](https://github.com/codemirror/lang-json)               | Syntax highlighting and folding in the JSON viewer    |
+| [exifkit](https://github.com/martsokha/exifkit)                                | Image metadata editing                                |
+| [exifkit-wasm](https://github.com/bobstanton/exifkit-wasm)                     | WebAssembly bindings for exifkit                      |
+| [ExifReader](https://github.com/mattiasw/ExifReader)                           | Camera settings, capture dates, and GPS coordinates   |
+| [FullCalendar](https://github.com/fullcalendar/fullcalendar)                   | Month, week, and day views for calendar results       |
+| [markdown-table](https://github.com/wooorm/markdown-table)                     | Markdown table formatting when applying edits         |
+| [obsidian-debug-logger](https://github.com/bobstanton/obsidian-debug-logger)   | Debug logging                                         |
+| [obsidian-file-view](https://github.com/bobstanton/obsidian-file-view)         | Shared controls for the CSV, JSON, and SQLite viewers |
+| [obsidian-update-notice](https://github.com/bobstanton/obsidian-update-notice) | Release checks and update notices                     |
+| [Papa Parse](https://github.com/mholt/PapaParse)                               | CSV parsing and export                                |
+| [placeholder-resolver](https://github.com/bobstanton/placeholder-resolver)     | Placeholder substitution in queries and templates     |
+| [SlickGrid](https://github.com/6pac/SlickGrid)                                 | Interactive grids for query results and file previews |
+| [sql.js](https://github.com/sql-js/sql.js)                                     | SQLite query engine compiled to WebAssembly           |
+| [@xmldom/xmldom](https://github.com/xmldom/xmldom)                             | XML parsing for image metadata                        |

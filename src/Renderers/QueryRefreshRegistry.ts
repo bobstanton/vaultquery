@@ -13,12 +13,15 @@ export interface RefreshEntry {
   onRefresh: () => Promise<void>;
   autoRefresh?: boolean;
   sql?: string;
+  smallResult?: boolean;
+  visibleOnly?: boolean;
   missedTables?: Set<string> | 'all';
 }
 
 export type RefreshScopeResolver = (sql: string, tables: ReadonlySet<string>) => Promise<boolean>;
 
 interface RefreshAllOptions {
+  automatic?: boolean;
   tables?: Iterable<string>;
 }
 
@@ -32,18 +35,26 @@ export function resolveAutoRefreshSetting(settings: VaultQuerySettings, parsed: 
   return parseBooleanOption(parsed?.output?.options?.autorefresh) ?? settings.autoRefreshOnIndexChange;
 }
 
-export function registerQueryRefresh(context: { container: HTMLElement; onRefresh?: () => Promise<void>; settings: VaultQuerySettings; parsed?: ParsedQuery }): void {
+export function registerQueryRefresh(context: { results?: readonly unknown[]; container: HTMLElement; onRefresh?: () => Promise<void>; settings: VaultQuerySettings; parsed?: ParsedQuery }): void {
   if (!context.onRefresh) return;
 
   QueryRefreshRegistry.register(context.container, {
     onRefresh: context.onRefresh,
     autoRefresh: resolveAutoRefreshSetting(context.settings, context.parsed),
     sql: context.parsed?.query,
+    smallResult: context.results !== undefined && context.results.length <= 1,
   });
+}
+
+interface IndexSweep {
+  tables: Set<string>;
+  next: WeakMap<RefreshEntry, number>;
+  deferred: Set<HTMLElement>;
 }
 
 export class QueryRefreshRegistry {
   private static entries = new Map<HTMLElement, RefreshEntry>();
+  private static sweeps = new Set<IndexSweep>();
   private static autoRefreshTimeout: number | null = null;
   private static pendingScope: PendingScope = null;
   private static autoRefreshRunning = false;
@@ -74,6 +85,7 @@ export class QueryRefreshRegistry {
       if (registered === container || container.contains(registered)) {
         this.stopReattachWatch(registered);
         this.entries.delete(registered);
+        for (const sweep of this.sweeps) sweep.deferred.delete(registered);
       }
     }
   }
@@ -90,7 +102,7 @@ export class QueryRefreshRegistry {
         continue;
       }
 
-      if (!container.isConnected) {
+      if (!container.isConnected || (entry.visibleOnly && !this.visible(container))) {
         entry.missedTables = scope === undefined || entry.missedTables === 'all' ? 'all'
           : new Set([...entry.missedTables ?? [], ...scope]);
 
@@ -109,7 +121,31 @@ export class QueryRefreshRegistry {
         continue;
       }
 
-      refreshes.push(entry.onRefresh);
+      const sweep = options.automatic && pending && !entry.smallResult && this.sweeps.size && [...this.sweeps].find(candidate =>
+        [...pending].every(table => candidate.tables.has(table)));
+
+      if (!sweep || !pending) {
+        refreshes.push(entry.onRefresh);
+        continue;
+      }
+
+      if (performance.now() < (sweep.next.get(entry) ?? 0)) {
+        sweep.deferred.add(container);
+        continue;
+      }
+
+      sweep.deferred.delete(container);
+      refreshes.push(async () => {
+        const start = performance.now();
+
+        await entry.onRefresh();
+        const current = this.entries.get(container);
+        const elapsed = performance.now() - start;
+
+        if (current && current.sql === entry.sql && elapsed > AUTO_REFRESH_DEBOUNCE_MS) {
+          sweep.next.set(current, performance.now() + Math.min(MAX_REFRESH_COOLDOWN_MS, elapsed * 9));
+        }
+      });
     }
 
     if (skipped.length) logger.debug('Query refresh skipped blocks', { tables: scope ? [...scope] : 'all', skipped });
@@ -134,6 +170,15 @@ export class QueryRefreshRegistry {
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
   }
 
+  static restoreOnReattach(container: HTMLElement): void {
+    while (!this.entries.has(container) && container.parentElement) container = container.parentElement;
+    const entry = this.entries.get(container);
+
+    if (!entry) return;
+    entry.missedTables = 'all';
+    this.watchForReattach(container);
+  }
+
   private static watchForReattach(container: HTMLElement): void {
     const Observer = container.ownerDocument?.defaultView?.IntersectionObserver;
 
@@ -152,6 +197,13 @@ export class QueryRefreshRegistry {
     this.reattachWatches.delete(container);
   }
 
+  private static visible(container: HTMLElement): boolean {
+    const rect = container.getBoundingClientRect();
+    const win = container.ownerDocument.defaultView;
+
+    return Boolean(win && rect.height && rect.bottom >= 0 && rect.top <= win.innerHeight);
+  }
+
   private static async catchUp(container: HTMLElement): Promise<void> {
     this.stopReattachWatch(container);
     const entry = this.entries.get(container);
@@ -168,6 +220,19 @@ export class QueryRefreshRegistry {
     }
     catch (error) {
       logger.error('Query refresh failed', error);
+    }
+  }
+
+  static async duringIndexSweep<T>(tables: string[], scan: Promise<T>): Promise<T> {
+    const sweep: IndexSweep = { tables: scopeKeys(tables), next: new WeakMap(), deferred: new Set() };
+
+    this.sweeps.add(sweep);
+
+    try {
+      return await scan;
+    } finally {
+      this.sweeps.delete(sweep);
+      if (sweep.deferred.size) this.scheduleAutoRefresh(sweep.tables);
     }
   }
 
@@ -232,7 +297,7 @@ export class QueryRefreshRegistry {
         this.pendingScope = null;
         const startedAt = performance.now();
 
-        await this.refreshAll(scope === 'all' ? {} : { tables: scope });
+        await this.refreshAll(scope === 'all' ? {} : { tables: scope, automatic: true });
         this.lastRefreshMs = performance.now() - startedAt;
 
         if (this.pendingScope !== null && this.lastRefreshMs > AUTO_REFRESH_DEBOUNCE_MS) {

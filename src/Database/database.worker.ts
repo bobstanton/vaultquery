@@ -1,7 +1,10 @@
+import { expandRadiusFilters } from './GeoRadius';
+import { DatabaseAttachments } from './DatabaseAttachments';
+import { dropUserTriggers } from './TriggerActivation';
 import initSqlJs from 'sql.js';
 import type { Database, QueryExecResult, SqlJsStatic, Statement } from 'sql.js';
 import { WorkerSQLFunctions } from './WorkerSQLFunctions';
-import { withReadOnlyQuery } from './ReadOnlyQuery';
+import { sqlSyntaxError, withReadOnlyQuery } from './ReadOnlyQuery';
 import { QueryBatchCursors, queryChangesDatabase } from './QueryIteration';
 import type { EnabledFeatures } from './DatabaseSchema';
 import { createSchema as createSchemaCore, createIndexes as createIndexesCore, runPragmaStatements as runPragmaStatementsCore, MatRefreshSqlCache } from './SchemaOperations';
@@ -9,8 +12,7 @@ import type { IndexCreationState } from './SchemaOperations';
 import { StatementCache } from './StatementCache';
 import { DatabaseSchemaManager } from './DatabaseSchemaManager';
 import { INDEXING_SQL, PREPARED_STATEMENT_CACHE_LIMIT, MAX_ROWS_PER_INSERT_BATCH } from './IndexingQueries';
-import type { WorkerRequest, WorkerResponse, WorkerResults } from './worker-types';
-import type { QueryRow } from './QueryValues';
+import type { WorkerRequest, WorkerEvent, WorkerQueryTimings, WorkerResults } from './worker-types';
 import type { IndexNoteData } from '../types';
 import { hashString } from '../utils/StringUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
@@ -22,7 +24,7 @@ import { batchDeleteRowsByIds } from './BatchDelete';
 import { runBatchIndexing, readUserViews, readUserFunctions, readUserTriggers } from './DatabaseCore';
 import type { UserViewRow, UserFunctionRow, UserTriggerRow } from './DatabaseCore';
 import { tryInsertRebuildBatch } from './RebuildBatch';
-import { insertNoteCore, replaceTasksCore, replaceHeadingsCore, replaceListItemsCore, replacePropertiesCore, replaceUserFunctionsCore, replaceUserTriggersCore, performIndexingOperationsCore } from './IndexingOperations';
+import { installUserView, insertNoteCore, replaceTasksCore, replaceHeadingsCore, replaceListItemsCore, replacePropertiesCore, replaceUserFunctionsCore, replaceUserTriggersCore, performIndexingOperationsCore } from './IndexingOperations';
 import type { IndexBatchMode, IndexingLogger, IndexingDbAdapter } from './IndexingOperations';
 
 let db: Database;
@@ -44,7 +46,7 @@ const statementCache = new StatementCache(PREPARED_STATEMENT_CACHE_LIMIT);
 const registeredCustomFunctionSources = new Map<string, string>();
 const matRefreshSqlCache = new MatRefreshSqlCache();
 
-function respond(response: WorkerResponse, transfer?: Transferable[]): void {
+function respond(response: WorkerEvent, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {
     self.postMessage(response, { transfer });
   } else {
@@ -52,20 +54,8 @@ function respond(response: WorkerResponse, transfer?: Transferable[]): void {
   }
 }
 
-function succeed<R extends WorkerRequest>(request: R, result: WorkerResults[R['type']], transfer?: Transferable[]): void {
-  respond({ type: 'success', id: request.id, result }, transfer);
-}
-
-function resultTransfers(rows: QueryRow[]): ArrayBuffer[] {
-  const buffers = new Set<ArrayBuffer>();
-
-  for (const row of rows) {
-    for (const value of Object.values(row)) {
-      if (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer) buffers.add(value.buffer);
-    }
-  }
-
-  return [...buffers];
+function succeed<R extends WorkerRequest>(request: R, result: WorkerResults[R['type']], transfer?: Transferable[], timings?: WorkerQueryTimings): void {
+  respond({ type: 'success', id: request.id, requestType: request.type, result, ...(timings && { timings }) }, transfer);
 }
 
 function handleError(id: number, error: unknown): void {
@@ -159,7 +149,7 @@ function replaceUserTriggers(path: string, userTriggers?: IndexNoteData['userTri
   replaceUserTriggersCore(createIndexingAdapter(), path, userTriggers, skipDeletes, null, logger);
 }
 
-function propertiesMatRefreshSql(): { deleteSql: string; insertSql: string } | null {
+function propertiesMatRefreshSql(): { statements: string[] } | null {
   return matRefreshSqlCache.get(db, getAllPropertyKeys);
 }
 
@@ -248,36 +238,63 @@ function registerTrigger(triggerName: string, triggerSql: string, sourcePath?: s
   // user triggers call vq_* functions, which are only registered there.
 }
 
-const READ_REQUESTS: ReadonlySet<WorkerRequest['type']> = new Set(['queryOpen', 'queryNext', 'queryClose', 'getAllPropertyKeys', 'getViewNames', 'getViewColumns',
+const READ_REQUESTS: ReadonlySet<WorkerRequest['type']> = new Set(['syntaxError', 'queryOpen', 'queryNext', 'queryClose', 'getAllPropertyKeys', 'getViewNames', 'getViewColumns',
   'getAllUserViews', 'getAllUserFunctions', 'getAllUserTriggers', 'health']);
 
+function providerImages(request: Extract<WorkerRequest, { type: 'query' | 'queryOpen' }>) {
+  return request.images?.map(image => ({
+    ...image,
+    file: {
+      arrayBuffer: () => new Promise<ArrayBuffer>((resolve, reject) => {
+        const { port1, port2 } = new MessageChannel();
+
+        port1.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
+          port1.close();
+          if (typeof event.data === 'string') reject(new Error(event.data));
+          else resolve(event.data);
+        };
+
+        respond({ type: 'readProviderImage', id: request.id, imageId: image.id, port: port2 }, [port2]);
+      }),
+    },
+  }));
+}
+
 const requests = new SerialQueue();
+const attachments = new DatabaseAttachments(() => !queryCursors.size, () => {
+  queryCursors.invalidate();
+  statementCache.freeAll();
+});
 
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const request = event.data;
+  const received = request.type === 'query' && request.measure ? performance.now() : undefined;
 
   if (request.type === 'queryNext' || request.type === 'queryClose') void handleRequest(request);
-  else void requests.enqueue(() => handleRequest(request));
+  else void requests.enqueue(() => handleRequest(request, received));
 };
 
-async function handleRequest(request: WorkerRequest): Promise<void> {
+async function handleRequest(request: WorkerRequest, received?: number): Promise<void> {
   try {
     const readRequest = READ_REQUESTS.has(request.type) || (request.type === 'query' && !queryChangesDatabase(request.sql));
 
     if (!readRequest) {
       await queryCursors.settle();
       queryCursors.invalidate();
+      attachments.beforeWrite(db);
     }
 
     switch (request.type) {
       case 'queryOpen': {
+        await attachments.prepare(db, sqlJsModule, providerImages(request));
         succeed(request, queryCursors.open(request.sql, request.params));
         break;
       }
       case 'queryNext': {
-        const batch = queryCursors.next(request.cursor);
+        const transfers = new Set<ArrayBuffer>();
+        const batch = queryCursors.next(request.cursor, transfers);
 
-        succeed(request, batch, resultTransfers(batch.rows));
+        succeed(request, batch, [...transfers]);
         break;
       }
       case 'queryClose': {
@@ -303,16 +320,27 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         break;
       }
 
+      case 'syntaxError': {
+        succeed(request, sqlSyntaxError(sqlJsModule, request.sql));
+        break;
+      }
+
       case 'query': {
-        const read = () => queryStatementRows(getPreparedStatement(request.sql), request.params);
+        if (request.readOnly) await attachments.prepare(db, sqlJsModule, providerImages(request));
+        const started = received === undefined ? 0 : performance.now();
+        const transfers = new Set<ArrayBuffer>();
+        const read = () => queryStatementRows(getPreparedStatement(expandRadiusFilters(request.sql, request.params ?? [])), request.params, transfers);
         const results = request.readOnly ? withReadOnlyQuery(db, request.sql, read) : read();
 
-        succeed(request, results, resultTransfers(results));
+        succeed(request, results, [...transfers], received === undefined ? undefined : {
+          workerQueueMs: started - received, workerSqlMs: performance.now() - started,
+        });
         break;
       }
 
       case 'run': {
-        db.run(request.sql, request.params);
+        if (request.reuseStatement) runPreparedStatement(getPreparedStatement(request.sql), request.params);
+        else db.run(request.sql, request.params);
         succeed(request, db.getRowsModified());
         break;
       }
@@ -384,7 +412,9 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
         statementCache.freeAll();
 
         db.close();
+        attachments.close();
         db = new sqlJsModule.Database(new Uint8Array(request.data));
+        if (request.fromDisk) dropUserTriggers(db);
         schemaManager = new DatabaseSchemaManager(db);
         matRefreshSqlCache.invalidate();
         runPragmaStatements();
@@ -398,6 +428,7 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
       case 'close': {
         statementCache.freeAll();
         db.close();
+        attachments.close();
         matRefreshSqlCache.invalidate();
         succeed(request, undefined);
         break;
@@ -444,6 +475,11 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
 
       case 'getAllUserTriggers': {
         succeed(request, getAllUserTriggers());
+        break;
+      }
+
+      case 'registerNoteView': {
+        succeed(request, installUserView(createIndexingAdapter(), request.path, { view_name: request.name, sql: request.sql }));
         break;
       }
 

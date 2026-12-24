@@ -14,7 +14,7 @@ const STAT_CONCURRENCY = 8;
 const WATCH_RETRY_MIN_MS = 1_000;
 const WATCH_RETRY_MAX_MS = 60_000;
 
-const UNSUPPORTED_PLATFORM = 'This device cannot read folders outside the vault.';
+const UNSUPPORTED_PLATFORM = 'VaultQuery has no file system adapter for external folders.';
 
 export interface ExternalDirent {
   name: string;
@@ -37,7 +37,15 @@ export interface ExternalStat {
   isDirectory(): boolean;
 }
 
+export interface DatabaseFileWriter {
+  read(path: string): Promise<Uint8Array>;
+  write(path: string, data: ArrayBuffer): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  remove(path: string): Promise<void>;
+}
+
 export interface ExternalFileSystem {
+  writer?: Omit<DatabaseFileWriter, 'read'>;
   readdir(path: string, options: { withFileTypes: true }): Promise<ExternalDirent[]>;
   stat(path: string): Promise<ExternalStat>;
   realpath(path: string): Promise<string>;
@@ -612,7 +620,7 @@ function indexedFile(path: string, stat: ExternalStat): IndexableExternalFile {
   return { path, stat: { size: stat.size, mtime: stat.mtimeMs, ctime: stat.birthtimeMs ?? stat.mtimeMs } };
 }
 
-function isMissing(error: unknown): boolean {
+export function isMissing(error: unknown): boolean {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
 
   return code === 'ENOENT' || code === 'ENOTDIR';
@@ -621,7 +629,7 @@ function isMissing(error: unknown): boolean {
 function describeState(state: ResolvedExternalRoot['state']): string {
   switch (state) {
     case 'invalid': return 'Enter an absolute folder path.';
-    case 'inside-vault': return 'This folder is inside the vault and is already indexed.';
+    case 'inside-vault': return 'The folder path overlaps the vault path.';
     case 'unsupported-platform': return UNSUPPORTED_PLATFORM;
     case 'missing': return 'This folder could not be read.';
     default: return 'This folder could not be used.';

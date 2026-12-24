@@ -1,3 +1,4 @@
+import { expandRadiusFilters } from './GeoRadius';
 import type { Database, Statement } from 'sql.js';
 import type { QueryRow, SqlParameter } from './QueryValues';
 import { queryRowBytes } from './QueryValues';
@@ -10,9 +11,21 @@ export function queryChangesDatabase(sql: string): boolean {
   return !isSelectOnly(sql) && !/^\s*PRAGMA\s+(?:(?:main|temp)\s*\.\s*)?(?:(?:schema_version|query_only|function_list|database_list)|(?:table_info|table_xinfo|index_list|index_info|index_xinfo)\s*\([^;]*\))\s*;?\s*$/i.test(sql);
 }
 
+export interface SnapshotTimings {
+  templateMs?: number;
+  prepareMs?: number;
+  mirrorSyncMs?: number;
+  providerReadyMs?: number;
+  databaseMs?: number;
+  workerQueueMs?: number;
+  workerSqlMs?: number;
+}
+
 export interface QueryIterationOptions {
   signal?: AbortSignal;
   snapshot?: boolean;
+  snapshotTimings?: SnapshotTimings;
+  onSnapshotRead?: () => void;
 }
 
 export class QueryIterationInvalidatedError extends Error {
@@ -101,7 +114,7 @@ export class QueryBatchCursors {
     this.releaseReadOnly ??= release;
 
     try {
-      const statement = db.prepare(sql);
+      const statement = db.prepare(expandRadiusFilters(sql, params));
 
       try {
         statement.bind(params);
@@ -122,7 +135,7 @@ export class QueryBatchCursors {
     }
   }
 
-  next(id: number): QueryBatch {
+  next(id: number, transfers?: Set<ArrayBuffer>): QueryBatch {
     const cursor = this.cursors.get(id);
 
     if (!cursor) throw new QueryIterationInvalidatedError();
@@ -156,7 +169,7 @@ export class QueryBatchCursors {
         }
 
         cursor.pending = undefined;
-        rows.push(rowFromStatementValues(cursor.columns, values));
+        rows.push(rowFromStatementValues(cursor.columns, values, transfers));
         bytes += size;
         if (bytes >= BATCH_BYTES) break;
       }

@@ -24,11 +24,15 @@ function project(results: Record<string, unknown>[], columns: readonly string[])
 }
 
 export function formatResults(results: Record<string, unknown>[], format: ExportFormat, options: ResultFormatOptions = {}): string {
-  assertTextResults(results);
-
   if (format === 'tsv') return formatResultsAsDelimited(results, '\t', { columns: options.columns ?? options.dataFileColumns });
 
-  return format === 'scalar' ? scalarFromResults(results) : [...exportChunks(results, format, options)].join('');
+  if (format === 'scalar') {
+    assertTextResults(results);
+
+    return scalarFromResults(results);
+  }
+
+  return [...exportChunks(results, format, options)].join('');
 }
 
 export const EXPORT_CHUNK_ROWS = 1_000;
@@ -51,7 +55,7 @@ export function* exportChunks(results: Record<string, unknown>[], format: 'md' |
     return;
   }
 
-  const columns = explicit ? [...explicit] : resultColumns(results, { scanAllRows: true });
+  const columns = explicit ?? resultColumns(results);
   const preserveText = Boolean(dataFileColumns);
 
   const line = format === 'csv'

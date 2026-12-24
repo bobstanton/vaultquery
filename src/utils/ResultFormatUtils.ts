@@ -44,15 +44,11 @@ export const epochMilliseconds = (value: number): number => value < 1_000_000_00
 export interface ResultColumnOptions {
   columns?: readonly string[];
   preserveText?: boolean;
-  includeHidden?: boolean;
-  scanAllRows?: boolean;
 }
 
 export interface MarkdownFormatOptions extends ResultColumnOptions {
   columns?: string[];
-  emptyResult?: string;
   emptyColumns?: string;
-  newlineReplacement?: string;
   formatValues?: boolean;
   escapeColumnNames?: boolean;
 }
@@ -64,42 +60,24 @@ export function resultColumns(results: Record<string, unknown>[], options: Resul
 
   if (options.columns) return [...options.columns];
 
-  const includeColumn = (column: string) => options.includeHidden === true || !column.startsWith('_');
-
-  if (!options.scanAllRows) {
-    return Object.keys(results[0]).filter(includeColumn);
-  }
-
-  const columns = new Set<string>();
-
-  for (const row of results) {
-    Object.keys(row)
-      .filter(includeColumn)
-      .forEach(column => columns.add(column));
-  }
-
-  return Array.from(columns);
+  return Object.keys(results[0]).filter(column => !column.startsWith('_'));
 }
 
 export function formatResultsAsMarkdown(results: Record<string, unknown>[], options: MarkdownFormatOptions = {}): string {
   assertTextResults(results);
 
   if (results.length === 0) {
-    return options.emptyResult ?? '';
+    return '';
   }
 
-  const visibleColumns = options.columns && options.columns.length > 0
-    ? options.columns
-    : resultColumns(results, options);
+  const visibleColumns = resultColumns(results, options);
 
   if (visibleColumns.length === 0) {
     return options.emptyColumns ?? '';
   }
 
-  const newlineReplacement = options.newlineReplacement ?? '<br>';
-
   return [...markdownHeaderLines(visibleColumns, options),
-    ...results.map(row => markdownRowLine(row, visibleColumns, { ...options, newlineReplacement }))].join('\n');
+    ...results.map(row => markdownRowLine(row, visibleColumns, options))].join('\n');
 }
 
 export function markdownHeaderLines(columns: readonly string[], options: MarkdownFormatOptions = {}): [string, string] {
@@ -111,8 +89,6 @@ export function markdownHeaderLines(columns: readonly string[], options: Markdow
 }
 
 export function markdownRowLine(row: Record<string, unknown>, columns: readonly string[], options: MarkdownFormatOptions = {}): string {
-  const newlineReplacement = options.newlineReplacement ?? '<br>';
-
   const cells = columns.map(column => {
     const value = row[column];
 
@@ -124,7 +100,7 @@ export function markdownRowLine(row: Record<string, unknown>, columns: readonly 
 
     return str
       .replace(/\|/g, '\\|')
-      .replace(/\r?\n/g, newlineReplacement)
+      .replace(/\r?\n/g, '<br>')
       .replace(/\r/g, '');
   });
 
@@ -138,7 +114,7 @@ export function formatResultsAsDelimited(results: Record<string, unknown>[], del
     return '';
   }
 
-  const columns = resultColumns(results, { ...options, scanAllRows: options.scanAllRows ?? true });
+  const columns = resultColumns(results, options);
 
   return [delimitedHeaderLine(columns, delimiter, options),
     ...results.map(row => delimitedRowLine(row, columns, delimiter, options))].join('\n');

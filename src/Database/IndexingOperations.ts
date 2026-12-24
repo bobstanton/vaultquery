@@ -4,7 +4,8 @@
  */
 
 import { INDEXING_SQL, noteToParams, noteToUpdateParams, propertyToParams, userViewToParams, userFunctionToParams, userTriggerToParams } from './IndexingQueries';
-import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
+import { parseSQLObjectName, splitSqlStatements } from '../utils/SQLParsingUtils';
+import { sqliteIdentifierKey, quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import type { InputPropertyData } from './IndexingQueries';
 import { hashString } from '../utils/StringUtils';
 import { readRows, textValue } from './QueryValues';
@@ -54,7 +55,7 @@ function execRows<T>(adapter: IndexingDbAdapter, sql: string, params: SqlParam[]
 interface IndexingOperationHandlers {
   insertNote(note: IndexNoteData['note']): void;
   replaceProperties(path: string, frontmatterData: IndexNoteData['frontmatterData'], skipDeletes: boolean): void;
-  propertiesMatRefreshSql(): { deleteSql: string; insertSql: string } | null;
+  propertiesMatRefreshSql(): { statements: string[] } | null;
   replaceTasks(path: string, tasks: IndexNoteData['tasks'], skipDeletes: boolean): void;
   replaceHeadings(path: string, headings: IndexNoteData['headings'], skipDeletes: boolean): void;
   replaceListItems(path: string, listItems: IndexNoteData['listItems'], skipDeletes: boolean): void;
@@ -90,8 +91,9 @@ export function performIndexingOperationsCore(adapter: IndexingDbAdapter, data: 
       const matRefresh = mode === 'realtime' ? handlers.propertiesMatRefreshSql() : null;
 
       if (matRefresh) {
-        adapter.run(matRefresh.deleteSql, [note.path]);
-        adapter.run(matRefresh.insertSql, [note.path]);
+        for (const statement of matRefresh.statements) {
+          adapter.run(statement, [note.path]);
+        }
       }
     }],
     [tables, () => replaceTablesCore(adapter, note.path, tables, skipDeletes)],
@@ -373,31 +375,59 @@ function replaceUserEntitiesCore<T>(adapter: IndexingDbAdapter, path: string, it
   }
 }
 
-function replaceUserViewsCore(adapter: IndexingDbAdapter, path: string, userViews: UserViewData[] | undefined, skipDeletes: boolean, logger: IndexingLogger): void {
-  replaceUserEntitiesCore(adapter, path, userViews, skipDeletes, {
-    label: 'view',
-    deleteForPathSql: INDEXING_SQL.DELETE_USER_VIEWS,
-    dropStep: {
-      selectForPathSql: INDEXING_SQL.SELECT_USER_VIEWS_FOR_PATH,
-      dropExisting: (viewName) => adapter.run(`DROP VIEW IF EXISTS ${quoteIdentifier(viewName)}`, []),
-    },
-    reinsert: (views) => {
-      for (const view of views) {
-        const sqlHash = hashString(view.sql);
+export function installUserView(adapter: IndexingDbAdapter, path: string, view: UserViewData): boolean {
+  const { view_name: name, sql } = view;
 
-        adapter.runPrepared(INDEXING_SQL.INSERT_USER_VIEW, userViewToParams(path, view, sqlHash));
-      }
+  if (splitSqlStatements(sql).length !== 1 || parseSQLObjectName(sql, 'VIEW') !== name) {
+    throw new Error('Expected one CREATE VIEW statement.');
+  }
 
-      for (const { view_name: viewName, sql } of views) {
-        try {
-          adapter.run(`DROP VIEW IF EXISTS ${quoteIdentifier(viewName)}`, []);
-          adapter.run(sql, []);
-        } catch (error) {
-          logger.error(`Failed to create view "${viewName}"`, error);
-        }
-      }
-    },
-  }, logger);
+  const current = adapter.exec(`SELECT path, sql, EXISTS (
+    SELECT 1 FROM sqlite_schema WHERE type = 'view' AND name = ? COLLATE NOCASE
+  ) FROM _user_views WHERE view_name = ? COLLATE NOCASE`, [name, name])[0]?.values ?? [];
+  const conflict = current.find(row => row[0] !== path);
+
+  if (conflict) throw new Error(`Another vaultquery-view block already defines "${name}" in ${textValue(conflict[0])}`);
+  if (current.length === 1 && current[0][1] === sql && current[0][2]) return false;
+
+  adapter.run('SAVEPOINT install_user_view', []);
+
+  try {
+    adapter.run(`DROP VIEW IF EXISTS ${quoteIdentifier(name)}`, []);
+    adapter.run(sql, []);
+    adapter.runPrepared('DELETE FROM _user_views WHERE view_name = ? COLLATE NOCASE', [name]);
+    adapter.runPrepared(INDEXING_SQL.INSERT_USER_VIEW, userViewToParams(path, view, hashString(sql)));
+    adapter.run('RELEASE install_user_view', []);
+
+    return true;
+  } catch (error) {
+    adapter.run('ROLLBACK TO install_user_view', []);
+    adapter.run('RELEASE install_user_view', []);
+
+    throw error;
+  }
+}
+
+function replaceUserViewsCore(adapter: IndexingDbAdapter, path: string, views: UserViewData[] | undefined, skipDeletes: boolean, logger: IndexingLogger): void {
+  if (!views) return;
+
+  if (!skipDeletes) {
+    const names = execRows(adapter, INDEXING_SQL.SELECT_USER_VIEWS_FOR_PATH, [path], row => textValue(row[0]));
+
+    for (const name of names) {
+      if (views.some(view => sqliteIdentifierKey(view.view_name) === sqliteIdentifierKey(name))) continue;
+      adapter.run(`DROP VIEW IF EXISTS ${quoteIdentifier(name)}`, []);
+      adapter.runPrepared('DELETE FROM _user_views WHERE path = ? AND view_name = ?', [path, name]);
+    }
+  }
+
+  for (const view of views) {
+    try {
+      installUserView(adapter, path, view);
+    } catch (error) {
+      logger.error(`Failed to create view "${view.view_name}" in ${path}`, error);
+    }
+  }
 }
 
 type RegisterFunctionHook = (name: string, source: string) => void;

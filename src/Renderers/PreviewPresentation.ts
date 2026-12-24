@@ -10,6 +10,7 @@ export interface PreviewPresentation {
   rows: Record<string, unknown>[];
   columns?: string[];
   changedFields: number;
+  comparisons?: Map<string, { column: string; proposed: boolean }>;
 }
 
 const METADATA_COLUMNS = ['created', 'modified', 'title', 'size'];
@@ -30,8 +31,9 @@ export function previewPresentation(result: PreviewResult, options: PreviewOptio
   const { before, after, op, pkCols } = result;
   const { preserveText = false, rowKey } = options;
 
-  const columns = options.columns ? [...options.columns] : filterRelevantColumns(
-    [...new Set([...Object.keys(before[0] ?? {}), ...Object.keys(after[0] ?? {})])]);
+  const columns = options.columns ? [...options.columns] : ['image_files', 'image_metadata'].includes(result.table)
+    ? [...new Set(after.flatMap(row => Object.keys(row)))]
+    : filterRelevantColumns([...new Set([...Object.keys(before[0] ?? {}), ...Object.keys(after[0] ?? {})])]);
 
   const present = (rows: Record<string, unknown>[], changedFields = 0, fields = columns): PreviewPresentation => ({
     rows, changedFields, columns: preserveText ? fields : undefined,
@@ -66,7 +68,7 @@ export function previewPresentation(result: PreviewResult, options: PreviewOptio
         { key: unique(`${column} (proposed)`), column, proposed: true }]
       : [{ key: column, column, proposed: false }]);
 
-  return present(pairs.map(([a, b]) => {
+  const presentation = present(pairs.map(([a, b]) => {
     const entries: [string, unknown][] = [];
 
     for (const field of fields) {
@@ -81,4 +83,8 @@ export function previewPresentation(result: PreviewResult, options: PreviewOptio
 
     return Object.fromEntries(entries);
   }), changed.size, fields.map(field => field.key));
+
+  presentation.comparisons = new Map(fields.filter(field => changed.has(field.column)).map(field => [field.key, field]));
+
+  return presentation;
 }

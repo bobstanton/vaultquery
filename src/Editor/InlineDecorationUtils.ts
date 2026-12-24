@@ -1,9 +1,8 @@
 import { RangeSetBuilder, EditorState } from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view';
-import { editorLivePreviewField } from 'obsidian';
+import { syntaxTree } from '@codemirror/language';
+import { editorInfoField, editorLivePreviewField } from 'obsidian';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
-import { findCodeBlockRanges, isInsideCodeBlock } from '../utils/MarkdownFenceUtils';
-import { getActiveSourcePath } from './InlineMarkdownUtils';
 
 export interface InlineMatch<T> {
   from: number;
@@ -23,40 +22,37 @@ interface InlineExtensionOptions<T> {
   createWidget: (value: T, plugin: VaultQueryPluginContext, sourcePath: string) => WidgetType;
 }
 
-function findInlineMatches<T>(state: EditorState, syntax: InlineSyntax<T>, cursorPos: number): InlineMatch<T>[] {
-  const matches: InlineMatch<T>[] = [];
-  const text = state.doc.sliceString(0);
-  const regex = new RegExp(syntax.regex.source, syntax.regex.flags.includes('g') ? syntax.regex.flags : `${syntax.regex.flags}g`);
-  const rawMatches: Array<{ match: RegExpExecArray; from: number; to: number }> = [];
+function sourcePath(state: EditorState): string {
+  return state.field(editorInfoField, false)?.file?.path ?? '';
+}
 
-  let match: RegExpExecArray | null;
+function* findInlineMatches<T>(view: EditorView, syntax: InlineSyntax<T>): Generator<InlineMatch<T>> {
+  const { state } = view;
+  const tree = syntaxTree(state);
+  let lastLine = 0;
 
-  while ((match = regex.exec(text)) !== null) {
-    const from = match.index;
-    const to = from + match[0].length;
+  for (const range of view.visibleRanges) {
+    const end = state.doc.lineAt(range.to).number;
 
-    rawMatches.push({ match, from, to });
-  }
+    for (let n = Math.max(lastLine + 1, state.doc.lineAt(range.from).number); n <= end; n++) {
+      lastLine = n;
+      const line = state.doc.line(n);
 
-  if (rawMatches.length === 0) {
-    return matches;
-  }
+      for (const match of line.text.matchAll(syntax.regex)) {
+        const from = line.from + match.index;
+        const to = from + match[0].length;
 
-  const codeBlockRanges = findCodeBlockRanges(text);
+        if (state.selection.ranges.some(selection => selection.from <= to && selection.to >= from)) continue;
+        let node = tree.resolve(from + 1, 1);
 
-  for (const { match, from, to } of rawMatches) {
-    if (isInsideCodeBlock(from, codeBlockRanges) || (cursorPos >= from && cursorPos <= to)) {
-      continue;
+        while (node.parent && !/codeblock|FencedCode|frontmatter/i.test(node.name)) node = node.parent;
+        if (/codeblock|FencedCode|frontmatter/i.test(node.name)) continue;
+        const value = syntax.parseMatch(match);
+
+        if (value !== null) yield { from, to, value };
+      }
     }
-
-    const value = syntax.parseMatch(match);
-
-    if (value) {
-      matches.push({ from, to, value });
-    }
   }
-
-  return matches;
 }
 
 export function createInlineDecorationExtension<T>(options: InlineExtensionOptions<T>) {
@@ -68,7 +64,7 @@ export function createInlineDecorationExtension<T>(options: InlineExtensionOptio
       private sourcePath = '';
 
       public constructor(view: EditorView) {
-        this.sourcePath = getActiveSourcePath(plugin);
+        this.sourcePath = sourcePath(view.state);
         this.decorations = this.buildDecorations(view, options.enabled?.() ?? true);
       }
 
@@ -81,22 +77,23 @@ export function createInlineDecorationExtension<T>(options: InlineExtensionOptio
           return;
         }
 
-        this.sourcePath = getActiveSourcePath(plugin);
+        const path = sourcePath(update.state);
 
-        if (update.docChanged || update.viewportChanged || update.selectionSet) {
+        if (path !== this.sourcePath || update.docChanged || update.viewportChanged || update.selectionSet
+          || syntaxTree(update.state) !== syntaxTree(update.startState) || update.state.field(editorLivePreviewField) !== update.startState.field(editorLivePreviewField)) {
+          this.sourcePath = path;
           this.decorations = this.buildDecorations(update.view, enabled);
         }
       }
 
       private buildDecorations(view: EditorView, enabled: boolean): DecorationSet {
-        if (!enabled || !view.state.field(editorLivePreviewField)) {
+        if (!enabled || !this.sourcePath || !view.state.field(editorLivePreviewField)) {
           return Decoration.none;
         }
 
         const builder = new RangeSetBuilder<Decoration>();
-        const cursorPos = view.state.selection.main.head;
 
-        for (const match of findInlineMatches(view.state, options.syntax, cursorPos)) {
+        for (const match of findInlineMatches(view, options.syntax)) {
           builder.add(match.from, match.to, Decoration.replace({
             widget: options.createWidget(match.value, plugin, this.sourcePath),
             inclusive: false,

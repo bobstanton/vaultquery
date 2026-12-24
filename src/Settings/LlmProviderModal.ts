@@ -1,4 +1,5 @@
 import { App, Modal, Setting } from 'obsidian';
+import { modalButtons } from '../Modals/ModalButtons';
 import { CUSTOM_PRESET_URL, findPresetByUrl, getPresetOptions } from './LlmProviderPresets';
 import type { LlmProviderConfig } from '../LLM/LlmTypes';
 
@@ -87,28 +88,19 @@ export class LlmProviderModal extends Modal {
 
     errorEl.hide();
 
-    new Setting(contentEl)
-      .addButton(button => button
-        .setButtonText('Cancel')
-        .onClick(() => {
-          this.close();
-        }))
-      .addButton(button => button
-        .setButtonText('Save')
-        .setCta()
-        .onClick(() => {
-          const error = this.validate();
+    modalButtons(this, 'Save').onclick = () => {
+      const error = this.validate();
 
-          if (error) {
-            errorEl.setText(error);
-            errorEl.show();
+      if (error) {
+        errorEl.setText(error);
+        errorEl.show();
 
-            return;
-          }
+        return;
+      }
 
-          this.onSubmit(this.normalizedDraft());
-          this.close();
-        }));
+      this.onSubmit(this.normalizedDraft());
+      this.close();
+    };
   }
 
   private applyPreset(url: string): void {

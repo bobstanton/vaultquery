@@ -1,5 +1,20 @@
-import type { Database } from 'sql.js';
+import type { Database, SqlJsStatic } from 'sql.js';
+import { getErrorMessage, isSqlSyntaxError } from '../utils/ErrorMessages';
 import { isSelectOnly } from '../utils/SQLParsingUtils';
+
+export function sqlSyntaxError(sqlJs: SqlJsStatic, sql: string): string | null {
+  const scratch = new sqlJs.Database();
+
+  try {
+    scratch.prepare(sql).free();
+
+    return null;
+  } catch (error) {
+    return isSqlSyntaxError(error) ? getErrorMessage(error) : null;
+  } finally {
+    scratch.close();
+  }
+}
 
 export function enterReadOnlyQuery(db: Database, sql: string): () => void {
   if (!isSelectOnly(sql)) throw new Error('Read-only queries require a single SELECT without trigger actions.');

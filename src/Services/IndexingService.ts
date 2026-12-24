@@ -1,7 +1,8 @@
+import { needsNotePropertiesRebuild, NOTE_PROPERTIES_VIEW_SQL } from '../Database/DatabaseSchema';
 import { hasPlaceholders } from 'placeholder-resolver/core';
 import { PathExclusions } from '../utils/PathExclusions';
 import { mapWithConcurrency } from '../utils/Concurrent';
-import { App, TFile, CachedMetadata, HeadingCache, LinkCache, TagCache, ListItemCache, BlockCache, ReferenceCache, type Pos, normalizePath, getFrontMatterInfo, parseYaml } from 'obsidian';
+import { App, TFile, CachedMetadata, HeadingCache, LinkCache, TagCache, ListItemCache, BlockCache, ReferenceCache, type Pos, normalizePath, getFrontMatterInfo, parseFrontMatterTags, parseYaml } from 'obsidian';
 import { VaultDatabase } from '../Database/DatabaseService';
 import { WorkerDatabase } from '../Database/WorkerDatabaseService';
 import { VaultQuerySettings } from '../Settings/Settings';
@@ -24,8 +25,12 @@ import type { IndexNoteData, NoteRecord, IndexingStats, IndexingProgress, Indexi
 
 const logger = rootLogger.scope('Indexing');
 
-/** Sticky regex to measure a whitespace run without copying the string. */
-const WHITESPACE_RUN = /\s*/y;
+export interface NoteChange {
+  file: TFile;
+  modified: number;
+  data: string;
+  cache: CachedMetadata;
+}
 
 function sumFileBytes(total: number, file: TFile): number {
   return total + file.stat.size;
@@ -41,6 +46,7 @@ interface IndexingEventEmitter {
   emitFileIndexed: (path: string, isUpdate: boolean) => void;
   emitFileRemoved: (path: string) => void;
   emitVaultIndexed: (filesIndexed: number, filesRemoved: number, isForced: boolean) => void;
+  onBeforeNotesRemoved?: (paths?: string[]) => Promise<void>;
   onBeforeVaultIndexed?: (force: boolean) => Promise<void>;
 }
 
@@ -89,6 +95,7 @@ export class IndexingService {
 
   public constructor(private app: App, private database: VaultDatabase | WorkerDatabase, private settings: VaultQuerySettings) {
     this.performanceMonitor = new PerformanceMonitor();
+    this.setDatabase(database);
   }
 
   public setEventEmitter(emitter: IndexingEventEmitter): void {
@@ -101,6 +108,7 @@ export class IndexingService {
 
   public setDatabase(database: VaultDatabase | WorkerDatabase): void {
     this.database = database;
+    if (database instanceof VaultDatabase) database.setUserTriggersEnabled(Boolean(this.settings.enableTriggers));
   }
 
   private needsContentProcessing(): boolean {
@@ -173,7 +181,9 @@ export class IndexingService {
       }
 
       const selectionStarted = performance.now();
-      const { toIndex, toRemove } = await this.getFilesToProcess(force);
+      const upgrade = this.settings.databaseStorage !== 'memory' && !this.initialIndexingComplete
+        && Number((await this.database.all('PRAGMA main.user_version'))[0]?.user_version) === 0;
+      const { toIndex, toRemove } = await this.getFilesToProcess(force, upgrade);
       const selectedAt = performance.now();
 
       if (toRemove.length > 0) {
@@ -195,7 +205,11 @@ export class IndexingService {
         }
 
         filesIndexed = toIndex.length;
+      }
 
+      if (upgrade) await this.database.run('PRAGMA main.user_version = 1');
+
+      if (force || toIndex.length || upgrade) {
         await this.rebuildDerivedDatabaseStructures(force ? 'force-reindex' : 'indexed-files');
       }
       else if (filesRemoved > 0 || await this.isNotePropertiesBootstrapShape()) {
@@ -268,9 +282,7 @@ export class IndexingService {
       return false;
     }
 
-    const columns = await this.database.schema.getViewColumns('note_properties');
-
-    return columns.includes('key') && columns.includes('value') && columns.includes('value_type');
+    return needsNotePropertiesRebuild(await this.database.all(NOTE_PROPERTIES_VIEW_SQL));
   }
 
   /**
@@ -413,7 +425,7 @@ export class IndexingService {
     this.eventEmitter?.emitFileIndexed(file.path, isUpdate);
   }
 
-  public async processRealtimeBatch(filePathsToRemove: readonly string[], candidateFiles: readonly TFile[], force = false): Promise<RealtimeIndexBatchResult> {
+  public async processRealtimeBatch(filePathsToRemove: readonly string[], candidateFiles: readonly TFile[], force = false, changes?: ReadonlyMap<string, NoteChange>): Promise<RealtimeIndexBatchResult> {
     const startedAt = performance.now();
 
     this.beginIndexing();
@@ -468,7 +480,7 @@ export class IndexingService {
       }
 
       const failedRemovals = new Set(failedRemovalPaths);
-      const { indexedFiles, failedPaths } = await this.processRealtimeFiles(filesToIndex.filter(file => !failedRemovals.has(file.path)));
+      const { indexedFiles, failedPaths } = await this.processRealtimeFiles(filesToIndex.filter(file => !failedRemovals.has(file.path)), changes);
 
       for (const file of filesToIndex) if (failedRemovals.has(file.path)) failedPaths.push(file.path);
 
@@ -527,14 +539,17 @@ export class IndexingService {
     }
   }
 
-  private async processRealtimeFiles(files: TFile[]): Promise<{ indexedFiles: TFile[]; failedPaths: string[] }> {
+  private async processRealtimeFiles(files: TFile[], changes?: ReadonlyMap<string, NoteChange>): Promise<{ indexedFiles: TFile[]; failedPaths: string[] }> {
     const indexedFiles: TFile[] = [];
     const failedPaths: string[] = [];
 
     for (const batch of this.createMemoryAwareBatches(files)) {
       const prepared = await mapWithConcurrency(batch, this.PREPARE_CONCURRENCY, async file => {
         try {
-          return { file, data: await this.prepareNoteForIndexing(file) };
+          const change = changes?.get(file.path);
+          const paired = change?.file === file && change.modified === file.stat.mtime ? change : undefined;
+
+          return { file, data: await this.prepareNoteForIndexing(file, paired?.data, undefined, paired?.cache) };
         }
         catch (error) {
           logger.error('Could not prepare note for realtime indexing', { path: file.path, error });
@@ -659,6 +674,7 @@ export class IndexingService {
     this.providerDefinitionBlockHandler?.removeProviderDefinitionBlocks(notePath);
     const propertyKeysBefore = await this.getNotePropertyKeySet(notePath);
 
+    await this.eventEmitter?.onBeforeNotesRemoved?.([notePath]);
     await this.database.run(INDEXING_SQL.DELETE_NOTE, [notePath]);
     await this.rebuildPropertiesViewIfNoteKeysChanged(notePath, propertyKeysBefore);
 
@@ -667,6 +683,7 @@ export class IndexingService {
 
   public async clearAllNotes(): Promise<void> {
     this.providerDefinitionBlockHandler?.clearProviderDefinitionBlocks();
+    await this.eventEmitter?.onBeforeNotesRemoved?.();
 
     if (!(this.database instanceof VaultDatabase)) {
       await this.database.run('DELETE FROM notes');
@@ -718,7 +735,7 @@ export class IndexingService {
     return file;
   }
 
-  private async getFilesToProcess(force: boolean): Promise<{ toIndex: TFile[], toRemove: string[] }> {
+  private async getFilesToProcess(force: boolean, upgrade: boolean): Promise<{ toIndex: TFile[], toRemove: string[] }> {
     const indexedFiles = force ? [] : await getIndexedFilesFromDatabase(this.database);
     const candidates = new Map<string, TFile>();
     const toRemove: string[] = [];
@@ -727,14 +744,68 @@ export class IndexingService {
       if (this.shouldIndexFile(file)) candidates.set(file.path, file);
     }
 
+    const unchanged = new Map<string, TFile>();
+
     for (const { path, modified } of indexedFiles) {
       const file = candidates.get(path);
 
       if (!file) toRemove.push(path);
-      else if (file.stat.mtime === modified) candidates.delete(path);
+      else if (file.stat.mtime === modified) {
+        candidates.delete(path);
+        if (upgrade) unchanged.set(path, file);
+      }
     }
 
+    if (unchanged.size) await this.upgradeUnchangedNotes(unchanged, candidates);
+
     return { toIndex: [...candidates.values()], toRemove };
+  }
+
+  private async upgradeUnchangedNotes(unchanged: Map<string, TFile>, candidates: Map<string, TFile>): Promise<void> {
+    const features = this.settings.enabledFeatures;
+    const oldTables = new Set(features.indexTables
+      ? (await this.database.all('SELECT DISTINCT path FROM tables')).map(row => row.path) : []);
+    const properties = new Map<string, string | string[]>();
+
+    if (features.indexTags && features.indexFrontmatter) {
+      const rows = await this.database.all(`SELECT path, value, array_index FROM properties
+        WHERE key = 'tags' AND value_type = 'string' ORDER BY path, array_index`);
+
+      for (const row of rows) {
+        const { path, value, array_index } = readRecord(row, { path: 'text', value: 'text', array_index: 'nullableNumber' });
+
+        if (!unchanged.has(path)) continue;
+        const previous = properties.get(path);
+
+        if (array_index === null) properties.set(path, value);
+        else if (Array.isArray(previous)) previous.push(value);
+        else properties.set(path, [value]);
+      }
+    }
+
+    const additions: [string, string][] = [];
+
+    for (const [path, file] of unchanged) {
+      const cache = this.app.metadataCache.getFileCache(file);
+
+      if (oldTables.has(path) || (features.indexTables && cache?.sections?.some(section => section.type === 'table'))
+        || cache?.listItems?.some(item => item.task === undefined ? features.indexListItems : features.indexTasks)) {
+        candidates.set(path, file);
+        continue;
+      }
+
+      if (!features.indexTags) continue;
+      const tags: unknown = properties.get(path) ?? cache?.frontmatter?.tags;
+
+      if (tags == null) continue;
+      for (const tag of parseFrontMatterTags({ tags }) ?? []) additions.push([path, tag]);
+    }
+
+    if (additions.length) {
+      await this.database.run(`INSERT INTO tags(path, tag_name)
+        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+        EXCEPT SELECT path, tag_name FROM tags WHERE line_number IS NULL`, [JSON.stringify(additions)]);
+    }
   }
 
   private async removeDeletedFiles(filePaths: string[], emitEvents: boolean = true): Promise<void> {
@@ -746,6 +817,8 @@ export class IndexingService {
     for (let i = 0; i < filePaths.length; i += CHUNK_SIZE) {
       const chunk = filePaths.slice(i, i + CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
+
+      await this.eventEmitter?.onBeforeNotesRemoved?.(chunk);
 
       await this.database.run(`${INDEXING_SQL.DELETE_NOTES_BY_PATH_IN}(${placeholders})`, chunk);
     }
@@ -907,7 +980,7 @@ export class IndexingService {
     });
   }
 
-  private async prepareNoteForIndexing(file: TFile, content?: string, timings?: FilePreparationTiming[]): Promise<IndexNoteData> {
+  private async prepareNoteForIndexing(file: TFile, content?: string, timings?: FilePreparationTiming[], eventCache?: CachedMetadata): Promise<IndexNoteData> {
     const startTime = performance.now();
     let readWaitMs = 0;
 
@@ -922,7 +995,7 @@ export class IndexingService {
       } else content = '';
     }
 
-    const cache = this.app.metadataCache.getFileCache(file);
+    const cache = eventCache ?? this.app.metadataCache.getFileCache(file);
 
     let providerWaitMs = 0;
 
@@ -950,10 +1023,10 @@ export class IndexingService {
 
     const frontmatterData = this.processFrontmatter(frontmatter);
     const featuresStartedAt = performance.now();
-    const features = this.processFeatures(file, content, contentWithoutFrontmatter, cache, contentAvailable, info.contentStart);
+    const features = this.processFeatures(file, content, cache, contentAvailable);
 
     for (const trigger of features.userTriggers ?? []) {
-      if (hasPlaceholders(trigger.trigger_sql)) trigger.activation_sql = await resolveQueryTemplate(trigger.trigger_sql, this.app, file);
+      if (this.settings.enableTriggers && hasPlaceholders(trigger.trigger_sql)) trigger.activation_sql = await resolveQueryTemplate(trigger.trigger_sql, this.app, file);
     }
 
     const finishedAt = performance.now();
@@ -981,7 +1054,7 @@ export class IndexingService {
     let created = file.stat.ctime;
     let modified = file.stat.mtime;
 
-    if (!modified || modified < minValidTimestamp) {
+    if (!Number.isFinite(modified) || modified <= 0) {
       modified = now;
     }
 
@@ -1026,18 +1099,7 @@ export class IndexingService {
     return !cache.frontmatterPosition || positionMatches(cache.frontmatterPosition);
   }
 
-  private processFeatures(file: TFile, content: string, contentWithoutFrontmatter: string, cache: CachedMetadata | null, contentAvailable: boolean, frontmatterOffset: number): Omit<IndexNoteData, 'note' | 'frontmatterData'> {
-    // Count leading whitespace in place; substring().trimStart() here would
-    // allocate two copies of the note body just to measure it.
-    let trimmedOffset = 0;
-
-    if (frontmatterOffset > 0) {
-      WHITESPACE_RUN.lastIndex = frontmatterOffset;
-      trimmedOffset = WHITESPACE_RUN.exec(content)?.[0].length ?? 0;
-    }
-
-    const contentOffset = frontmatterOffset + trimmedOffset;
-
+  private processFeatures(file: TFile, content: string, cache: CachedMetadata | null, contentAvailable: boolean): Omit<IndexNoteData, 'note' | 'frontmatterData'> {
     const fullLines = content ? content.split('\n') : [];
     const lineStartOffsets = this.buildLineStartOffsets(fullLines);
 
@@ -1049,37 +1111,7 @@ export class IndexingService {
       cache = null;
     }
 
-    let contentLines: string[];
-
-    if (contentOffset > 0 && fullLines.length > 0) {
-      let charCount = 0;
-      let firstContentLine = 0;
-
-      for (let i = 0; i < fullLines.length; i++) {
-        charCount += fullLines[i].length + 1;
-
-        if (charCount >= contentOffset) {
-          firstContentLine = i + 1;
-          break;
-        }
-      }
-
-      contentLines = fullLines.slice(firstContentLine);
-    } else {
-      contentLines = fullLines;
-    }
-
-    const lineOffset = fullLines.length - contentLines.length;
-
-    const { tables, tableCells } = this.processTablesFeature(
-      contentWithoutFrontmatter,
-      contentLines,
-      contentOffset,
-      lineOffset,
-      cache,
-      file.basename
-    );
-
+    const { tables, tableCells } = this.processTablesFeature(content, fullLines, cache, file.basename);
     const tasks = this.processTasksFeature(content, fullLines, lineStartOffsets, cache);
     const headings = this.processHeadingsFeature(content, fullLines, lineStartOffsets, cache);
     const links = this.processLinksFeature(cache, file.path);
@@ -1096,9 +1128,9 @@ export class IndexingService {
     if (!this.initialIndexingComplete) {
       const { views, functions, triggers } = this.extractAllUserDefinedObjects(content);
 
-      userViews = views.length > 0 ? views : undefined;
+      userViews = views;
       userFunctions = this.settings.enableJavaScriptFunctions && functions.length > 0 ? functions : undefined;
-      userTriggers = triggers.length > 0 ? triggers : undefined;
+      userTriggers = triggers;
     }
 
     const features: Omit<IndexNoteData, 'note' | 'frontmatterData'> = {
@@ -1126,22 +1158,24 @@ export class IndexingService {
     return features;
   }
 
-  private processTablesFeature(contentWithoutFrontmatter: string, contentLines: string[], contentOffset: number, lineOffset: number, cache: CachedMetadata | null, noteTitle: string): {
+  private processTablesFeature(content: string, contentLines: string[], cache: CachedMetadata | null, noteTitle: string): {
     tables: IndexNoteData['tables'];
     tableCells: IndexNoteData['tableCells'];
   } {
-    if (!this.settings.enabledFeatures.indexTables || !contentWithoutFrontmatter) {
+    if (!this.settings.enabledFeatures.indexTables || !content) {
       return { tables: undefined, tableCells: undefined };
     }
 
-    const hasSections = cache?.sections && cache.sections.length > 0;
-
-    if (!hasSections) {
+    if (!cache?.sections) {
       return { tables: undefined, tableCells: undefined };
     }
 
-    const tables = MarkdownTableUtils.detectAllTables(contentWithoutFrontmatter, contentOffset, noteTitle);
-    const tableCells = this.parseAndIndexTables(contentLines, lineOffset, contentOffset, tables ?? []);
+    const sections = cache.sections.filter(section => section.type === 'table');
+
+    if (!sections.length) return { tables: [], tableCells: [] };
+    const tables = MarkdownTableUtils.detectAllTables(content, 0, noteTitle, sections);
+    const ends = new Map(sections.map(section => [section.position.start.line, section.position.end.line + 1]));
+    const tableCells = this.parseAndIndexTables(contentLines, tables, ends);
 
     return { tables, tableCells };
   }
@@ -1262,15 +1296,20 @@ export class IndexingService {
   }
 
   private processTagsFeature(cache: CachedMetadata | null): IndexNoteData['tags'] {
-    if (!this.settings.enabledFeatures.indexTags) {
+    if (!this.settings.enabledFeatures.indexTags || !cache) {
       return undefined;
     }
 
-    return cache?.tags?.map((tag: TagCache) => ({
-      // Normalize: always store tags with # prefix (Obsidian's cache may omit it for frontmatter tags)
+    const tags: NonNullable<IndexNoteData['tags']> = cache.tags?.map((tag: TagCache) => ({
       tag_name: tag.tag.startsWith('#') ? tag.tag : '#' + tag.tag,
       line_number: tag.position.start.line + 1
-    })) || [];
+    })) ?? [];
+
+    if (cache.frontmatter?.tags != null) {
+      for (const tag of new Set(parseFrontMatterTags(cache.frontmatter))) tags.push({ tag_name: tag, line_number: null });
+    }
+
+    return tags;
   }
 
   private processBlocksFeature(cache: CachedMetadata | null): IndexNoteData['blocks'] {
@@ -1308,8 +1347,7 @@ export class IndexingService {
     const cacheListItemsByLine = this.buildListItemCacheByLine(cacheListItems);
     const indentLevelByLine = new Map<number, number>();
 
-    let currentListIndex = 0;
-    let lastRootLineNumber = -1;
+    const groups = new Map<number, number>();
 
     const lineNumberToItemIndex = new Map<number, number>();
     const contextOccurrences = new Map<string, number>();
@@ -1330,29 +1368,26 @@ export class IndexingService {
         continue;
       }
 
-      const isRootItem = item.parent < 0;
+      let root = item;
 
-      if (isRootItem && lastRootLineNumber >= 0 && lineIndex - lastRootLineNumber > 1) {
-        currentListIndex++;
+      while (root.parent >= 0) {
+        const parent = cacheListItemsByLine.get(root.parent);
+
+        if (!parent || parent.position.start.line >= root.position.start.line) break;
+        root = parent;
       }
 
-      if (isRootItem) {
-        lastRootLineNumber = lineIndex;
-      }
+      const currentListIndex = groups.get(root.parent) ?? groups.size;
+
+      groups.set(root.parent, currentListIndex);
 
       const listType = parsedListLine.listType;
       const indentLevel = this.computeListIndentLevelFromCache(item, cacheListItemsByLine, indentLevelByLine);
       let itemContent = parsedListLine.content;
 
-      const blockMatch = line.match(/\^([\w-]+)\s*$/);
-      let blockId: string | undefined;
+      const blockId = item.id ?? ContentLocationService.extractBlockId(lines, lineIndex, line);
 
-      if (blockMatch) {
-        blockId = blockMatch[1];
-        itemContent = itemContent.replace(/\s*\^[\w-]+\s*$/, '');
-      } else {
-        blockId = ContentLocationService.extractBlockId(lines, lineIndex, line);
-      }
+      if (blockId) itemContent = itemContent.replace(/\s*\^[\w-]+\s*$/, '');
 
       const startOffset = item.position.start.offset;
       const endOffset = item.position.end.offset;
@@ -1490,28 +1525,25 @@ export class IndexingService {
     return results;
   }
 
-  private parseAndIndexTables(lines: string[], lineOffset: number, contentOffset: number, detectedTables: NonNullable<IndexNoteData['tables']>): TableCellData[] {
+  private parseAndIndexTables(lines: string[], detectedTables: NonNullable<IndexNoteData['tables']>, ends: ReadonlyMap<number, number>): TableCellData[] {
     if (detectedTables.length === 0) {
       return [];
     }
 
     const tableCells: TableCellData[] = [];
 
-    const lineStartOffsets = this.buildLineStartOffsets(lines, contentOffset);
-
     for (const detectedTable of detectedTables) {
-      const tableStartOffset = detectedTable.start_offset;
-      let lineIndex = this.findLineIndexForOffset(lineStartOffsets, tableStartOffset);
+      const lineIndex = detectedTable.line_number - 1;
 
       if (lineIndex < 0 || lineIndex >= lines.length) continue;
 
-      const tableData = MarkdownTableUtils.parseMarkdownTableAt(lines, lineIndex);
+      const tableData = MarkdownTableUtils.parseMarkdownTableAt(lines, lineIndex, ends.get(lineIndex));
 
       if (tableData.headers.length > 0 && tableData.rows.length > 0) {
         const tableName = detectedTable.table_name ?? null;
 
         tableData.rows.forEach((row, rowIndex) => {
-          const dataRowLineNumber = lineIndex + tableData.dataStartLine + rowIndex + lineOffset + 1;
+          const dataRowLineNumber = lineIndex + tableData.dataStartLine + rowIndex + 1;
 
           tableData.headers.forEach((columnName, columnIndex) => {
             const cellValue = row[columnIndex] || '';
@@ -1535,23 +1567,6 @@ export class IndexingService {
   }
 
   /** Binary search to find line index for a character offset */
-  private findLineIndexForOffset(lineStartOffsets: number[], targetOffset: number): number {
-    let low = 0;
-    let high = lineStartOffsets.length - 1;
-
-    while (low < high) {
-      const mid = Math.floor((low + high + 1) / 2);
-
-      if (lineStartOffsets[mid] <= targetOffset) {
-        low = mid;
-      } else {
-        high = mid - 1;
-      }
-    }
-
-    return low;
-  }
-
   private buildLineStartOffsets(lines: string[], startOffset = 0): number[] {
     const offsets: number[] = [];
     let offset = startOffset;
@@ -1575,7 +1590,7 @@ export class IndexingService {
       ? Math.max(start, lineStartOffsets[lineIndex + 1] - 1)
       : content.length;
 
-    return { start, end };
+    return { start, end: end > start && content[end - 1] === '\r' ? end - 1 : end };
   }
 
   private parseTasksFromCache(fullContent: string, fullLines: string[], lineStartOffsets: number[], taskItems: ListItemCache[], cache: CachedMetadata | null): TaskData[] {
@@ -1604,8 +1619,7 @@ export class IndexingService {
       const { completed, status } = ContentLocationService.getTaskStatus(checkbox);
 
       const lineText = line.replace(/\r$/, '');
-      const taskTextMatch = lineText.match(/^\s*[-*+]\s*\[.\]\s*(.*)$/);
-      const taskText = taskTextMatch ? taskTextMatch[1] : lineText;
+      const taskText = ContentLocationService.parseTaskLine(lineText)?.text ?? lineText;
 
       const { start, end } = this.getLineRange(fullContent, fullLines, lineStartOffsets, lineIndex);
 
@@ -1613,7 +1627,7 @@ export class IndexingService {
 
       const anchorHash = ContentLocationService.computeAnchorHash(lineIndex, fullLines, occurrence);
 
-      const blockId = ContentLocationService.extractBlockId(fullLines, lineIndex, line);
+      const blockId = item.id ?? ContentLocationService.extractBlockId(fullLines, lineIndex, line);
 
       const normalizedTaskText = taskText.replace(/\s*\^[\w-]+\s*$/, '').trim();
       const metadata = extractTaskMetadata(normalizedTaskText);

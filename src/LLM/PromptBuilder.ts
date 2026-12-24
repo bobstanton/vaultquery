@@ -81,8 +81,7 @@ const FEW_SHOT_EXAMPLES: readonly FewShotExample[] = [
     sql: [
       'SELECT n.path, n.title',
       'FROM notes n',
-      "WHERE EXISTS (SELECT 1 FROM tags t WHERE t.path = n.path AND t.tag_name = '#project')",
-      "   OR EXISTS (SELECT 1 FROM properties p WHERE p.path = n.path AND p.key = 'tags' AND p.value = 'project')",
+      "WHERE EXISTS (SELECT 1 FROM note_tags t WHERE t.path = n.path AND t.tag_name = '#project')",
       'ORDER BY n.title'
     ].join('\n')
   },
@@ -91,7 +90,7 @@ const FEW_SHOT_EXAMPLES: readonly FewShotExample[] = [
     sql: [
       'SELECT n.path, n.title',
       'FROM notes n',
-      "WHERE EXISTS (SELECT 1 FROM properties p WHERE p.path = n.path AND p.key = 'tags' AND LOWER(p.value) = 'restaurant')",
+      "WHERE EXISTS (SELECT 1 FROM tags t WHERE t.path = n.path AND t.line_number IS NULL AND LOWER(t.tag_name) = '#restaurant')",
       'ORDER BY n.title'
     ].join('\n')
   },
@@ -116,8 +115,8 @@ const FEW_SHOT_EXAMPLES: readonly FewShotExample[] = [
   {
     question: 'How many notes use each tag?',
     sql: [
-      'SELECT tag_name, COUNT(DISTINCT path) AS note_count',
-      'FROM tags',
+      'SELECT tag_name, COUNT(*) AS note_count',
+      'FROM note_tags',
       'GROUP BY tag_name',
       'ORDER BY note_count DESC',
       'LIMIT 20'
@@ -171,7 +170,7 @@ const SQL_RULES = [
   '- parse_number does not convert units. For mixed distance units use convert_distance(value, target_unit). Its optional third argument specifies the source unit of bare numbers; do not infer that unit from a few samples. Without a known unit, bare numbers cannot be reliably compared with unit-bearing distances.',
   '- Match the requested subject as well as location: hikes must exclude bike trails. Geography and categories may be represented by folders, titles, tags, or properties. Do not assume a Location property contains a place name; it may hold coordinates or be absent. Use available evidence to choose filters.',
   '- Paths are vault-relative with .md extensions. Match folder boundaries with = or LIKE, using parentheses around alternative folders. Avoid INNER JOINs on optional display properties.',
-  '- tags.tag_name contains body tags with #; frontmatter tags are individual properties rows with key = \'tags\' and values without #. Unless a source is explicitly requested, consider both available sources.',
+  '- Use note_tags(path, tag_name) for note membership and counts. tags stores occurrences with line_number NULL for frontmatter and non-NULL for body text. Both include the # prefix.',
   '- Double-quote identifiers when needed, single-quote string literals. created/modified on notes are Unix milliseconds; divide by 1000 for SQLite unixepoch date functions.',
   "- For questions about this note, use '{this.path}' for its vault-relative path or '{this.property}' for the requested frontmatter property in SQL text literals. Preserve explicit note placeholders. VaultQuery resolves them locally for each note.",
   '- Add a LIMIT only when the request implies a short list; "all" means no arbitrary limit.',

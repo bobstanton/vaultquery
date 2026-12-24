@@ -22,6 +22,7 @@ export const PRAGMA_STATEMENTS = [
 
 export const SQL_QUERIES = {
   GET_ALL_PROPERTY_KEYS: 'SELECT DISTINCT key FROM properties ORDER BY key',
+  GET_PROPERTY_KEY_USAGE: 'SELECT key, COUNT(DISTINCT path) FROM properties GROUP BY key ORDER BY key',
   GET_VIEW_NAMES: "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name",
   DISCOVER_TABLE_STRUCTURES: `
     SELECT

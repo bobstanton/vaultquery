@@ -6,14 +6,14 @@ import { pushInsertionEdit } from './types';
 import type { TableCellRow, ReplaceRangeEdit, EntityPlanResult, EntityPlannerContext, TableRowGroup } from './types';
 
 export class TableEditPlanner {
-  public planTableEdits(ctx: EntityPlannerContext, tableCells: TableCellRow[]): EntityPlanResult {
+  public planTableEdits(ctx: EntityPlannerContext, tableCells: TableCellRow[], sections?: readonly import('obsidian').SectionCache[]): EntityPlanResult {
     const edits: ReplaceRangeEdit[] = [];
     const warnings: string[] = [];
 
     const tables = this.groupCellsToTables(tableCells);
 
     for (const t of tables) {
-      const blockRange = MarkdownTableUtils.findTableByIndex(ctx.content, t.table_index);
+      const blockRange = MarkdownTableUtils.findTableByIndex(ctx.content, t.table_index, sections);
 
       if (!blockRange) {
         const newTable = this.buildMarkdownTable(t.header, t.rows);

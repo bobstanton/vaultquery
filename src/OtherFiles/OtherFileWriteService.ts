@@ -3,7 +3,9 @@ import type { App } from 'obsidian';
 import type { VaultDatabase } from '../Database/DatabaseService';
 import type { VaultQuerySettings } from '../Settings/Settings';
 import type { PreviewResult } from '../Services/PreviewService';
-import { otherFileWriteStatements } from '../utils/SQLParsingUtils';
+import type { ImageIndexingService } from '../Images/ImageIndexingService';
+import type { ImageChange } from '../Images/ImageWriteStaging';
+import { imageWriteStatements, otherFileWriteStatements } from '../utils/SQLParsingUtils';
 import { sha256Hex } from '../utils/Sha256';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { logger } from '../utils/logger';
@@ -12,7 +14,7 @@ import { processFileContents } from '../WriteSync/FileWriteOperations';
 import { PreparedFileWriteRegistry } from '../WriteSync/PreparedFileWriteRegistry';
 import { FilePreviewStaleError, FileWriteApplyError } from '../WriteSync/FileWriteTypes';
 import type { FileWritePhase } from '../WriteSync/FileWriteTypes';
-import { classifyFileContents, isIndexablePath } from './OtherFileContentSettings';
+import { classifyFileContents, fileMetadata, isIndexablePath } from './OtherFileContentSettings';
 import { pathExtension, pathParent } from '../utils/PathUtils';
 import { fileContentBytes } from './OtherFileWriteStaging';
 import type { OtherFileIndexingService } from './OtherFileIndexingService';
@@ -22,9 +24,14 @@ interface PreparedFile {
   path: string;
   originalHash?: string;
   originalText?: string;
-  output: string | Uint8Array | null;
+  output: string | Uint8Array | null | ImageChange;
   outputHash?: string;
 }
+
+function isImageChange(output: PreparedFile['output']): output is ImageChange {
+  return typeof output === 'object' && output !== null && !(output instanceof Uint8Array);
+}
+
 export interface PreparedOtherFiles {
   files: PreparedFile[];
   limit: number;
@@ -34,7 +41,58 @@ export class OtherFileWriteService {
   constructor(private readonly app: App, private readonly database: VaultDatabase,
     private readonly indexing: OtherFileIndexingService, private readonly settings: VaultQuerySettings,
     private readonly plans: PreparedFileWriteRegistry,
-    private readonly refresh: (paths: string[]) => Promise<string[]>) {}
+    private readonly refresh: (paths: string[]) => Promise<string[]>,
+    private readonly images: ImageIndexingService) {}
+
+  async previewImages(sql: string, params: unknown[]): Promise<PreviewResult> {
+    const assertAccess = this.plans.captureAccess('other_files');
+
+    if (!this.images.enabled) throw new Error('Enable image metadata indexing to edit images.');
+    if (!this.settings.enableExifKit) throw new Error('Enable exifkit to edit image metadata.');
+    await this.images.waitForIdle();
+    const values = toSqlParameters(params);
+    const changes = await this.database.stageImageWrites(sql, values);
+    const files: PreparedFile[] = [];
+    const limit = Number.MAX_SAFE_INTEGER;
+    const { table, statements } = imageWriteStatements(sql);
+    const preview: PreviewResult = { op: 'update', table, pkCols: ['path'], ids: [], before: [], after: [],
+      sqlToApply: statements.map(statement => ({ sql: statement, params: values })) };
+
+    for (const change of changes) {
+      assertAccess();
+      const { path, before, after } = change;
+
+      this.assertPath(path, true);
+      const current = this.getFile(path);
+
+      if (!current || current.path !== path || fileMetadata(current, 0, 'vault').revision !== change.revision) {
+        throw new FilePreviewStaleError(`Image changed since indexing: ${path}`);
+      }
+
+      const source = await this.read(current, limit);
+      const originalHash = await sha256Hex(source);
+      const output = await this.renderImage(source, change);
+      const outputHash = await sha256Hex(output);
+
+      if (originalHash === outputHash) continue;
+      files.push({ path, originalHash, outputHash, output: change });
+      preview.ids.push([path]);
+      preview.before.push({ path, ...before });
+      preview.after.push({ path, ...after });
+    }
+
+    preview.planId = this.plans.add('other_files', files.map(file => file.path), { files, limit }, assertAccess);
+
+    return preview;
+  }
+
+  private async renderImage(source: Uint8Array<ArrayBuffer>, change: ImageChange): Promise<Uint8Array<ArrayBuffer>> {
+    try {
+      return new Uint8Array(await this.images.editImage(source.buffer, change));
+    } catch (error) {
+      throw new Error(`${change.path}: ${getErrorMessage(error)}`);
+    }
+  }
 
   async preview(sql: string, params: unknown[]): Promise<PreviewResult> {
     const assertAccess = this.plans.captureAccess('other_files');
@@ -103,11 +161,12 @@ export class OtherFileWriteService {
 
       try {
         assertAccess();
-        await this.indexing.waitForIdle();
+        if (plan.files.some(file => isImageChange(file.output))) await this.images.waitForIdle();
+        else await this.indexing.waitForIdle();
 
         for (const file of plan.files) {
           failedPath = file.path;
-          this.assertPath(file.path);
+          this.assertPath(file.path, isImageChange(file.output));
 
           await this.checkSource(file, plan.limit);
         }
@@ -120,8 +179,17 @@ export class OtherFileWriteService {
             await this.plans.withPath(file.path, async () => {
               phase = 'preflight';
               assertAccess();
-              this.assertPath(file.path);
-              const current = await this.checkSource(file, plan.limit);
+              this.assertPath(file.path, isImageChange(file.output));
+              const { current, source } = await this.checkSource(file, plan.limit);
+              let output = file.output;
+
+              if (isImageChange(output)) {
+                if (!source || !current) throw new FilePreviewStaleError();
+                output = await this.renderImage(source, output);
+                if (await sha256Hex(fileContentBytes(output)) !== file.outputHash) throw new FilePreviewStaleError('Image output changed since preview.');
+
+                if ((await this.checkSource(file, plan.limit)).current !== current) throw new FilePreviewStaleError();
+              }
 
               assertAccess();
               metadata = this.watchMetadata(file);
@@ -130,17 +198,17 @@ export class OtherFileWriteService {
               let writeError: unknown;
 
               try {
-                if (file.output === null) {
+                if (output === null) {
                   if (!current) throw new FilePreviewStaleError(`File no longer exists: ${file.path}`);
 
                   await this.app.fileManager.trashFile(current);
                 }
                 else if (!current) {
-                  await createFileWithFolders(this.app.vault, file.path, file.output);
-                } else if (file.originalText !== undefined && typeof file.output === 'string') {
-                  await processFileContents(this.app.vault, current, file.path, file.originalText, file.output,
+                  await createFileWithFolders(this.app.vault, file.path, output);
+                } else if (file.originalText !== undefined && typeof output === 'string') {
+                  await processFileContents(this.app.vault, current, file.path, file.originalText, output,
                     assertAccess);
-                } else await this.app.vault.modifyBinary(current, fileContentBytes(file.output).slice().buffer);
+                } else await this.app.vault.modifyBinary(current, fileContentBytes(output).slice().buffer);
               } catch (error) {
                 writeError = error;
               }
@@ -214,7 +282,7 @@ export class OtherFileWriteService {
   }
 
   private watchMetadata(file: PreparedFile): { wait: () => Promise<boolean>; cancel: () => void } | undefined {
-    if (pathExtension(file.path).toLowerCase() !== 'md' || file.output === null) return;
+    if (pathExtension(file.path).toLowerCase() !== 'md' || file.output === null || isImageChange(file.output)) return;
     const expected = new TextDecoder().decode(fileContentBytes(file.output));
     let finish!: () => void;
     const ready = new Promise<void>(resolve => { finish = resolve; });
@@ -233,9 +301,9 @@ export class OtherFileWriteService {
     };
   }
 
-  private assertPath(path: string): void {
-    if (typeof path !== 'string' || !isIndexablePath(path) || normalizePath(path) !== path || !this.indexing.selected(path)) {
-      throw new Error(`File path is not selected for content indexing: ${String(path)}`);
+  private assertPath(path: string, image = false): void {
+    if (typeof path !== 'string' || !isIndexablePath(path) || normalizePath(path) !== path || !(image ? this.images : this.indexing).selected(path)) {
+      throw new Error(`File path is not selected for indexing: ${String(path)}`);
     }
   }
 
@@ -243,7 +311,8 @@ export class OtherFileWriteService {
     return resolveVaultFile(this.app.vault, path);
   }
 
-  private async checkSource(file: PreparedFile, limit: number): Promise<TFile | null> {
+  private async checkSource(file: PreparedFile, limit: number): Promise<{ current: TFile | null; source?: Uint8Array<ArrayBuffer> }> {
+    let source: Uint8Array<ArrayBuffer> | undefined;
     const current = this.getFile(file.path);
 
     if (current && current.path !== file.path) throw new FilePreviewStaleError(`File path spelling changed: ${file.path}`);
@@ -256,13 +325,17 @@ export class OtherFileWriteService {
       if (parent && folder && !(folder instanceof TFolder)) {
         throw new FilePreviewStaleError(`Parent path is not a folder: ${parent}`);
       }
-    } else if (!current || await sha256Hex(await this.read(current, limit)) !== file.originalHash) {
-      throw new FilePreviewStaleError(`File changed since the indexed preview: ${file.path}`);
+    } else {
+      if (current) source = await this.read(current, limit);
+
+      if (!source || await sha256Hex(source) !== file.originalHash) {
+        throw new FilePreviewStaleError(`File changed since the indexed preview: ${file.path}`);
+      }
     }
 
     if (current && (current.path !== file.path || this.getFile(file.path) !== current)) throw new FilePreviewStaleError(`File moved during reading: ${file.path}`);
 
-    return current;
+    return { current, source };
   }
 
   private async read(file: TFile, limit: number): Promise<Uint8Array<ArrayBuffer>> {

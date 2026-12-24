@@ -3,7 +3,7 @@ import type { GeneratedVaultQuery } from './LlmTypes';
 import { READ_OUTPUT_KINDS, STATEMENT_KINDS } from './LlmTypes';
 import { isOneOf } from '../Database/QueryValues';
 import { isRecord } from '../utils/TypeGuards';
-import { getDatabaseDir } from '../Settings/Settings';
+import { getPluginDir } from '../Settings/Settings';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { logger as rootLogger } from '../utils/logger';
 
@@ -64,7 +64,7 @@ export class GeneratedSqlCache {
   }
 
   private get directory(): string {
-    return getDatabaseDir(this.app.vault.configDir);
+    return getPluginDir(this.app.vault.configDir);
   }
 
   private get path(): string {

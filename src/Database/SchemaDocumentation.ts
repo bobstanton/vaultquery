@@ -142,7 +142,7 @@ export const TAGS_COLUMNS: SchemaColumnDoc[] = [
   { name: 'id', type: 'INTEGER', description: 'Auto-incrementing ID' },
   { name: 'path', type: 'TEXT', description: 'File path (foreign key)' },
   { name: 'tag_name', type: 'TEXT', description: 'Tag name (with # prefix)' },
-  { name: 'line_number', type: 'INTEGER', description: 'Line number (1-based)' },
+  { name: 'line_number', type: 'INTEGER', description: 'Body line (1-based), NULL for frontmatter' },
   { name: 'insert_position', type: 'TEXT', description: 'Position hint for INSERT: new_line, line_start, or line_end' },
 ];
 
@@ -224,7 +224,7 @@ export const TABLE_CELLS_COLUMNS: SchemaColumnDoc[] = [
   { name: 'id', type: 'INTEGER', description: 'Auto-incrementing ID' },
   { name: 'path', type: 'TEXT', description: 'File path (foreign key)' },
   { name: 'table_index', type: 'INTEGER', description: 'Table index (0-based)' },
-  { name: 'table_name', type: 'TEXT', description: 'Table name from heading or block ID' },
+  { name: 'table_name', type: 'TEXT', description: 'Block ID, heading above the table, or note title' },
   { name: 'row_index', type: 'INTEGER', description: 'Row index (0-based)' },
   { name: 'column_name', type: 'TEXT', description: 'Column header' },
   { name: 'cell_value', type: 'TEXT', description: 'Cell content' },

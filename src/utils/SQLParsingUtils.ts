@@ -80,6 +80,10 @@ const QUERY_STATEMENT_KEYWORDS: ReadonlySet<string> = new Set(['SELECT', 'VALUES
 const SCHEMA_STATEMENT_KEYWORDS: ReadonlySet<string> = new Set([...QUERY_STATEMENT_KEYWORDS, 'CREATE', 'DROP', 'ALTER']);
 
 export function disallowedSqlStatement(sql: string, allowSchemaChanges: boolean): string | null {
+  return findDisallowedStatement(sql, allowSchemaChanges)?.keyword ?? null;
+}
+
+export function findDisallowedStatement(sql: string, allowSchemaChanges: boolean): { statement: string; keyword: string } | null {
   const allowed = allowSchemaChanges ? SCHEMA_STATEMENT_KEYWORDS : QUERY_STATEMENT_KEYWORDS;
 
   for (const statement of splitSqlStatements(sql)) {
@@ -90,7 +94,7 @@ export function disallowedSqlStatement(sql: string, allowSchemaChanges: boolean)
     const index = findMainStatementToken(tokens.slice(start));
     const token = index < 0 ? undefined : tokens[start + index];
 
-    if (token?.kind !== 'word' || !allowed.has(token.value)) return token?.value ?? 'statement';
+    if (token?.kind !== 'word' || !allowed.has(token.value)) return { statement, keyword: token?.value ?? 'statement' };
   }
 
   return null;
@@ -136,6 +140,11 @@ export function rewriteTriggerTarget(sql: string, table: string, replacement: st
 }
 
 export function sqlUpdatesColumn(sql: string, table: string, column: string): boolean {
+  return updatedColumns(sql, table).has(sqliteIdentifierKey(column));
+}
+
+export function updatedColumns(sql: string, table: string): Set<string> {
+  const fields = new Set<string>();
   const tokens = tokenizeSqlStatement(sql);
 
   for (let index = 0; index < tokens.length; index++) {
@@ -166,7 +175,7 @@ export function sqlUpdatesColumn(sql: string, table: string, column: string): bo
       }
       else columns.push(readSqlIdentifier(sql, tokens[cursor++], true) ?? '');
       if (tokens[cursor++]?.value !== '=') break;
-      if (columns.some(name => sqliteIdentifierKey(name) === sqliteIdentifierKey(column))) return true;
+      for (const name of columns) if (name) fields.add(sqliteIdentifierKey(name));
 
       let cases = 0;
 
@@ -190,7 +199,7 @@ export function sqlUpdatesColumn(sql: string, table: string, column: string): bo
     }
   }
 
-  return false;
+  return fields;
 }
 
 export function parseFunctionName(source: string): string | null {
@@ -364,26 +373,7 @@ export function hasSqlFileActionFunctions(sql: string): boolean {
   return [...extractSqlFunctionCalls(sql)].some(name => ACTION_FUNCTIONS.has(name) && !NON_FILE_ACTION_FUNCTIONS.has(name));
 }
 
-const selectOnlyCache = new Map<string, boolean>();
-
 export function isSelectOnly(sql: string): boolean {
-  const cached = selectOnlyCache.get(sql);
-
-  if (cached !== undefined) return cached;
-  const result = classifySelectOnly(sql);
-
-  if (selectOnlyCache.size >= 200) {
-    const oldest = selectOnlyCache.keys().next();
-
-    if (!oldest.done) selectOnlyCache.delete(oldest.value);
-  }
-
-  selectOnlyCache.set(sql, result);
-
-  return result;
-}
-
-function classifySelectOnly(sql: string): boolean {
   const statements = splitSqlStatements(sql);
 
   if (statements.length !== 1) return false;
@@ -534,6 +524,7 @@ export function sqlIdentifierAtCursor(sql: string): { start: number; query: stri
 }
 
 export interface SqlRelationReferences {
+  readonly attached?: Set<string>;
   readonly names: Set<string>;
   readonly dynamic: boolean;
 }
@@ -544,7 +535,8 @@ export function extractSqlReferencedTables(sql: string): Set<string> {
 
 const FROM_CLAUSE_END_WORDS = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'WINDOW', 'UNION', 'EXCEPT', 'INTERSECT', 'RETURNING']);
 
-export function extractSqlRelationReferences(sql: string): SqlRelationReferences {
+export function extractSqlRelationReferences(sql: string, qualify = false): SqlRelationReferences {
+  const attached = new Set<string>();
   const tokens = tokenizeSqlStatement(sql);
   const references = new Set<string>();
   let dynamic = false;
@@ -609,8 +601,9 @@ export function extractSqlRelationReferences(sql: string): SqlRelationReferences
         if (token.kind === 'placeholder') dynamic = true;
         const relation = readQualifiedSqlIdentifier(sql, tokens, index);
 
-        if (relation && tokens[relation.next]?.value !== '(' && !ctes.has(fold(relation.name))) {
-          references.add(relation.name);
+        if (relation && tokens[relation.next]?.value !== '(') {
+          if (qualify && relation.schema && !/^(main|temp)$/i.test(relation.schema)) attached.add(relation.schema + '.' + relation.name);
+          else if (relation.schema || !ctes.has(fold(relation.name))) references.add(relation.name);
         }
 
         expectRelation = false;
@@ -628,7 +621,7 @@ export function extractSqlRelationReferences(sql: string): SqlRelationReferences
 
   scan(0, tokens.length, new Set());
 
-  return { names: references, dynamic };
+  return { names: references, dynamic, ...(attached.size && { attached }) };
 }
 
 export function extractSqlMutationTarget(sql: string): string | null {
@@ -687,6 +680,39 @@ export function csvInsertColumns(sql: string): string[] | null {
   return null;
 }
 
+export function imageWriteStatements(sql: string) {
+  let table: 'image_files' | 'image_metadata' | undefined;
+  const statements = splitSqlStatements(sql);
+
+  if (!statements.length || sql.includes('\0')) throw new Error('Invalid image update.');
+
+  for (const statement of statements) {
+    const tokens = tokenizeSqlStatement(statement);
+    const first = findMainStatementToken(tokens);
+    const relation = readQualifiedSqlIdentifier(statement, tokens, dmlTargetStart(tokens, first));
+
+    const name = relation?.name.toLowerCase();
+
+    if (!relation || (name !== 'image_files' && name !== 'image_metadata') || table && name !== table
+      || relation.schema && relation.schema.toLowerCase() !== 'main' || tokenIsWord(tokens[first + 1], 'OR')
+      || !(tokenIsWord(tokens[first], 'UPDATE') || name === 'image_metadata' && (tokenIsWord(tokens[first], 'INSERT') || tokenIsWord(tokens[first], 'DELETE')))) {
+      throw new Error('Use UPDATE on image_files or a separate batch of image_metadata tag edits.');
+    }
+
+    table = name;
+
+    if (name === 'image_metadata' && tokenIsWord(tokens[first], 'UPDATE')) {
+      const fields = updatedColumns(statement, name);
+
+      if (fields.size !== 1 || !fields.has('value')) throw new Error('Only image_metadata.value is writable.');
+    }
+  }
+
+  if (!table) throw new Error('Missing image table.');
+
+  return { table, statements };
+}
+
 export function otherFileWriteStatements(sql: string): Array<{ sql: string; op: DmlOperation }> {
   const statements = splitSqlStatements(sql);
 
@@ -743,7 +769,7 @@ export function otherFileWriteStatements(sql: string): Array<{ sql: string; op: 
   });
 }
 
-export function extractSqlAliasMap(sqlSource: string): Map<string, string> {
+export function extractSqlAliasMap(sqlSource: string, qualify = false): Map<string, string> {
   const aliases = new Map<string, string>();
   const tokens = tokenizeSqlStatement(sqlSource);
 
@@ -770,14 +796,16 @@ export function extractSqlAliasMap(sqlSource: string): Map<string, string> {
     const relation = readQualifiedSqlIdentifier(sqlSource, tokens, start);
 
     if (!relation) continue;
-    aliases.set(sqliteIdentifierKey(relation.name), relation.name);
+    const name = qualify && relation.schema && !/^(main|temp)$/i.test(relation.schema) ? relation.schema + '.' + relation.name : relation.name;
+
+    aliases.set(sqliteIdentifierKey(relation.name), name);
     const aliasIndex = tokenIsWord(tokens[relation.next], 'AS') ? relation.next + 1 : relation.next;
     const aliasToken = tokens[aliasIndex];
 
     if (aliasToken?.kind === 'word' && clauses.has(aliasToken.value)) continue;
     const alias = readSqlIdentifier(sqlSource, aliasToken);
 
-    if (alias !== null) aliases.set(sqliteIdentifierKey(alias), relation.name);
+    if (alias !== null) aliases.set(sqliteIdentifierKey(alias), name);
   }
 
   return aliases;

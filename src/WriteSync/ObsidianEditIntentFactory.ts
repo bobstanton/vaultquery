@@ -1,3 +1,5 @@
+import { TASK_PRIORITY_EMOJIS } from '../utils/TaskMetadataParser';
+import { renamedNotePath } from './NoteFileEdits';
 import { appendAll } from '../utils/ArrayUtils';
 import type { App } from 'obsidian';
 import { generateFileLink, formatWikiLink } from '../utils/MarkdownLinkUtils';
@@ -36,13 +38,6 @@ export interface IntentCreationResult {
   warnings: string[];
 }
 
-interface PropertyRow {
-  path: string;
-  key: string;
-  value: string;
-  type: string | null;
-}
-
 const DIRECT_TABLES = new Set([
   'notes',
   'notes_with_properties',
@@ -61,47 +56,23 @@ const DIRECT_TABLES = new Set([
 
 const NOTES_CORE_COLUMNS = ['path', 'title', 'content', 'created', 'modified', 'size'];
 
-function createPropertyIntents(previewResult: PreviewResult): ObsidianEditIntent[] {
-  if (previewResult.op === 'delete') {
-    return previewResult.before.map(row => {
-      const property = toPropertyRow(row);
+function createPropertyIntents(result: PreviewResult): ObsidianEditIntent[] {
+  const rows = result.op === 'delete' ? result.before : result.after;
 
-      return {
-        type: 'deleteProperty',
-        path: property.path,
-        key: property.key
-      };
-    });
-  }
+  return rows.map((row, index) => {
+    const path = asStr(row.path);
+    const key = asStr(row.key);
+    const arrayIndex = typeof row.array_index === 'number' ? row.array_index : undefined;
 
-  if (previewResult.op === 'update') {
-    const beforeProps = previewResult.before.map(toPropertyRow);
-    const afterProps = previewResult.after.map(toPropertyRow);
-    const intents: ObsidianEditIntent[] = [];
+    if (result.op === 'delete') return { type: 'deleteProperty', path, key, arrayIndex };
+    const original = result.before[index];
+    const previousKey = original && original.key !== key ? asStr(original.key) : undefined;
 
-    for (let i = 0; i < afterProps.length; i++) {
-      const before = beforeProps[i];
-      const after = afterProps[i];
+    if (previousKey && arrayIndex !== undefined) throw new Error('List keys are read-only.');
 
-      if (!after) {
-        continue;
-      }
-
-      intents.push(createSetPropertyIntent(after));
-
-      if (before && before.key !== after.key) {
-        intents.push({
-          type: 'deleteProperty',
-          path: before.path,
-          key: before.key
-        });
-      }
-    }
-
-    return intents;
-  }
-
-  return previewResult.after.map(row => createSetPropertyIntent(toPropertyRow(row)));
+    return { type: 'setProperty', path, key, previousKey, arrayIndex,
+      value: asStr(row.value), valueType: asStr(row.value_type, null) ?? asStr(row.type, null) };
+  });
 }
 
 async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes: boolean, queryDatabase: QueryDatabase): Promise<ObsidianEditIntent[]> {
@@ -117,17 +88,7 @@ async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes:
   }
 
   if (previewResult.op === 'update') {
-    if (previewResult.table === 'notes_with_properties') {
-      return [];
-    }
-
-    return previewResult.after
-      .filter(row => row.content !== undefined)
-      .map(row => ({
-        type: 'replaceNoteBody',
-        path: asStr(row.path),
-        content: processEscapeSequences(asStr(row.content))
-      }));
+    return createNoteUpdateIntents(previewResult, queryDatabase);
   }
 
   if (previewResult.op === 'insert') {
@@ -199,10 +160,6 @@ async function createIntentsForResult(app: App, previewResult: PreviewResult, al
   }
 
   if (previewResult.table === 'notes' || previewResult.table === 'notes_with_properties') {
-    if (previewResult.table === 'notes_with_properties' && previewResult.op === 'update') {
-      return createNotesWithPropertiesUpdateIntents(previewResult, queryDatabase);
-    }
-
     return createNoteIntents(previewResult, allowDeleteNotes, queryDatabase);
   }
 
@@ -229,7 +186,7 @@ async function createIntentsForResult(app: App, previewResult: PreviewResult, al
   }
 
   if (previewResult.table === 'tags') {
-    return await createTagIntents(previewResult, queryDatabase, readNoteContent, warnings);
+    return await createTagIntents(previewResult, readNoteContent, warnings);
   }
 
   if (previewResult.table === 'links') {
@@ -352,14 +309,23 @@ async function readPropertyColumns(queryDatabase: QueryDatabase) {
   return getPropertyColumns(rows.map(row => textValue(row.key)));
 }
 
-async function createNotesWithPropertiesUpdateIntents(previewResult: PreviewResult, queryDatabase: QueryDatabase): Promise<ObsidianEditIntent[]> {
+async function createNoteUpdateIntents(previewResult: PreviewResult, queryDatabase: QueryDatabase): Promise<ObsidianEditIntent[]> {
   const intents: ObsidianEditIntent[] = [];
-  const propertyColumns = await readPropertyColumns(queryDatabase);
+  const propertyColumns = previewResult.table === 'notes_with_properties' ? await readPropertyColumns(queryDatabase) : undefined;
 
   for (let i = 0; i < previewResult.after.length; i++) {
     const afterRow = previewResult.after[i];
     const beforeRow = previewResult.before[i];
     const path = asStr(afterRow.path);
+
+    const destination = beforeRow && afterRow.title !== beforeRow.title ? renamedNotePath(path, afterRow.title) : undefined;
+    const modified = beforeRow && afterRow.modified !== beforeRow.modified ? afterRow.modified : undefined;
+
+    if (modified !== undefined && (typeof modified !== 'number' || !Number.isSafeInteger(modified) || modified <= 0 || modified > 8640000000000000)) {
+      throw new Error('Modified must be a timestamp in milliseconds.');
+    }
+
+    if (destination || modified !== undefined) intents.push({ type: 'editNoteFile', path, destination, modified });
 
     if (afterRow.content !== undefined && afterRow.content !== beforeRow?.content) {
       intents.push({
@@ -368,6 +334,8 @@ async function createNotesWithPropertiesUpdateIntents(previewResult: PreviewResu
         content: processEscapeSequences(asStr(afterRow.content))
       });
     }
+
+    if (!propertyColumns) continue;
 
     for (const [key, afterValue] of Object.entries(afterRow)) {
       if (NOTES_CORE_COLUMNS.includes(key)) {
@@ -394,9 +362,9 @@ async function createNotesWithPropertiesUpdateIntents(previewResult: PreviewResu
   return intents;
 }
 
-async function createTagIntents(previewResult: PreviewResult, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
+async function createTagIntents(previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
   if (previewResult.op === 'insert') {
-    return await createTagInsertIntents(previewResult, queryDatabase, readNoteContent, warnings);
+    return await createTagInsertIntents(previewResult, readNoteContent, warnings);
   }
 
   if (previewResult.op === 'update' || previewResult.op === 'delete') {
@@ -447,6 +415,7 @@ async function createContentPatchIntents<T>(entriesByPath: Map<string, T[]>, rea
 
 // A slash continues a nested tag, so a parent tag must not match its prefix.
 const TAG_BOUNDARY = `(?!${TAG_NAME_CHARACTER})`;
+const TAG_NAME = new RegExp('^#' + TAG_NAME_CHARACTER + '+$');
 
 function replaceTagOnLine(content: string, pattern: RegExp, lineNumber: number | null, replacement: string): string | null {
   if (lineNumber == null || lineNumber < 1) {
@@ -472,13 +441,24 @@ function replaceTagOnLine(content: string, pattern: RegExp, lineNumber: number |
 
 async function createTagPatchIntents(previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
   const deleting = previewResult.op === 'delete';
+  const yaml = new Map<string, Map<string, string | null>>();
   const changesByPath = new Map<string, Array<{ tag: string; replacement: string; lineNumber: number | null }>>();
 
   for (const [index, before] of previewResult.before.entries()) {
     const after = previewResult.after[index];
 
     if (!deleting && (!after || before.tag_name === after.tag_name)) continue;
+    if (!deleting && !TAG_NAME.test(asStr(after.tag_name))) throw new Error('Invalid tag name.');
     const path = asStr(deleting ? before.path : after.path);
+
+    if (before.line_number === null) {
+      const changes = yaml.get(path) ?? new Map<string, string | null>();
+
+      changes.set(asStr(before.tag_name).replace(/^#/, '').toLowerCase(), deleting ? null : asStr(after.tag_name).replace(/^#/, ''));
+      yaml.set(path, changes);
+      continue;
+    }
+
     const changes = changesByPath.get(path) ?? [];
 
     changes.push({ tag: asStr(before.tag_name), replacement: deleting ? '' : asStr(after.tag_name),
@@ -486,7 +466,7 @@ async function createTagPatchIntents(previewResult: PreviewResult, readNoteConte
     changesByPath.set(path, changes);
   }
 
-  return createContentPatchIntents(changesByPath, readNoteContent, (content, changes, warn) => {
+  const intents = await createContentPatchIntents(changesByPath, readNoteContent, (content, changes, warn) => {
     for (const change of changes) {
       const pattern = new RegExp(escapeRegex(change.tag) + (deleting ? '(\\s?)' : '') + TAG_BOUNDARY);
       const next = replaceTagOnLine(content, pattern, change.lineNumber, change.replacement);
@@ -501,9 +481,13 @@ async function createTagPatchIntents(previewResult: PreviewResult, readNoteConte
 
     return content;
   }, warnings);
+
+  for (const [path, changes] of yaml) intents.push({ type: 'editFrontmatterTags', path, changes });
+
+  return intents;
 }
 
-async function createTagInsertIntents(previewResult: PreviewResult, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
+async function createTagInsertIntents(previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
   const inlineTagsByPath = new Map<string, Array<{ tagName: string; lineNumber: number; insertPosition: string }>>();
   const frontmatterTagsByPath = new Map<string, string[]>();
 
@@ -539,11 +523,7 @@ async function createTagInsertIntents(previewResult: PreviewResult, queryDatabas
     }))), warnings, true);
 
   for (const [path, newTags] of frontmatterTagsByPath) {
-    const existingTagsResult = await queryDatabase('SELECT DISTINCT tag_name FROM tags WHERE path = ?', [path]);
-    const existingTags = existingTagsResult.map(r => textValue(r.tag_name).replace(/^#/, ''));
-    const allTags = [...new Set([...existingTags, ...newTags])];
-
-    intents.push({ type: 'setProperty', path, key: 'tags', value: allTags, valueType: 'tags' });
+    intents.push({ type: 'editFrontmatterTags', path, add: newTags });
   }
 
   return intents;
@@ -947,13 +927,31 @@ function createTaskIntents(previewResult: PreviewResult, warnings: string[]): Ob
   const intents: ObsidianEditIntent[] = [];
 
   for (const row of previewResult.after) {
+    const beforeRow = previewResult.before.find(before => before.id === row.id);
+
+    if (row.priority && !TASK_PRIORITY_EMOJIS.some(item => item.priority === String(row.priority).toLowerCase())) {
+      throw new Error('Invalid task priority.');
+    }
+
+    for (const field of ['due_date','start_date','scheduled_date','created_date','done_date','cancelled_date']) {
+      const value = row[field];
+
+      if (!value || value === beforeRow?.[field]) continue;
+      const date = new Date(asStr(value));
+
+      if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== value) throw new Error('Invalid task date.');
+      if (field === 'done_date' && row.status !== 'DONE') throw new Error('Done date requires DONE.');
+      if (field === 'cancelled_date' && row.status !== 'CANCELLED') throw new Error('Cancelled date requires CANCELLED.');
+    }
+
+    if (beforeRow && row.task_id !== beforeRow.task_id && row.task_id && !/^[\w-]+$/.test(asStr(row.task_id))) throw new Error('Invalid task ID.');
+    if (beforeRow && row.depends_on !== beforeRow.depends_on && row.depends_on && !/^[\w-]+(?:,[\w-]+)*$/.test(asStr(row.depends_on))) throw new Error('Invalid task dependencies.');
+    if (beforeRow && row.on_completion !== beforeRow.on_completion && row.on_completion && !/^\w+$/.test(asStr(row.on_completion))) throw new Error('Invalid completion action.');
     const task = toTaskRow(row, warnings);
 
     if (!task) {
       continue;
     }
-
-    const beforeRow = previewResult.before.find(before => before.id === row.id);
 
     if (!beforeRow) {
       if (task.line_number == null) {
@@ -992,7 +990,11 @@ function createHeadingIntents(previewResult: PreviewResult, warnings: string[]):
 
   const intents: ObsidianEditIntent[] = [];
 
+  const key = (row: Row) => row.id ?? JSON.stringify([row.path, row.line_number]);
+  const originals = new Map(previewResult.before.map(row => [key(row), row]));
+
   for (const row of previewResult.after) {
+    if (row.level != null && (!Number.isInteger(row.level) || Number(row.level) < 1 || Number(row.level) > 6)) throw new Error('Heading level must be 1 to 6.');
     const heading = toHeadingRow(row, warnings);
 
     if (!heading) {
@@ -1011,6 +1013,14 @@ function createHeadingIntents(previewResult: PreviewResult, warnings: string[]):
       });
 
       continue;
+    }
+
+    const before = originals.get(key(row));
+
+    if (before && before.path === heading.path) {
+      copyMissingLocationFields(heading, before);
+      heading.original = { level: asNum(before.level, heading.level), heading_text: asStr(before.heading_text, heading.heading_text) };
+      heading.line_number = null;
     }
 
     intents.push({
@@ -1079,25 +1089,6 @@ function createListItemIntents(previewResult: PreviewResult, warnings: string[])
   }
 
   return intents;
-}
-
-function toPropertyRow(row: Row): PropertyRow {
-  return {
-    path: asStr(row.path),
-    key: asStr(row.key),
-    value: asStr(row.value),
-    type: asStr(row.value_type, null) ?? asStr(row.type, null)
-  };
-}
-
-function createSetPropertyIntent(property: PropertyRow): ObsidianEditIntent {
-  return {
-    type: 'setProperty',
-    path: property.path,
-    key: property.key,
-    value: property.value,
-    valueType: property.type
-  };
 }
 
 function convertRows<T>(rows: Row[], convert: (row: Row) => T | null): T[] {

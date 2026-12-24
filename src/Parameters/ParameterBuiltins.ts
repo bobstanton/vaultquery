@@ -1,3 +1,4 @@
+import { localDateTime } from 'placeholder-resolver/core';
 import { isRecord } from '../utils/TypeGuards';
 import { parseBooleanOption } from '../utils/ConfigParsingUtils';
 import { formatUnknownValue, toFiniteNumber } from '../utils/ResultFormatUtils';
@@ -29,12 +30,6 @@ function clamp(value: number, min: number | undefined, max: number | undefined):
   if (max !== undefined && value > max) return max;
 
   return value;
-}
-
-export function localDateTime(date: Date): string {
-  const pad = (value: number): string => String(value).padStart(2, '0');
-
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function roundFor(type: string): (value: number) => number {

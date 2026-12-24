@@ -5,6 +5,14 @@ import { FilePreviewStaleError } from './FileWriteTypes';
 const BOM = '\ufeff';
 const withoutBom = (text: string): string => text.startsWith(BOM) ? text.slice(1) : text;
 
+export function replaceNoteBody(content: string, body: string): string {
+  const text = withoutBom(content);
+  const prefix = text.slice(0, getFrontMatterInfo(text).contentStart);
+  const separator = prefix && body && !prefix.endsWith('\n') ? (prefix.includes('\r\n') ? '\r\n' : '\n') : '';
+
+  return (text === content ? '' : BOM) + prefix + separator + body;
+}
+
 export async function processFileContents(vault: Vault, file: TFile, path: string, expected: string, replacement: string, assertAccess: () => void): Promise<void> {
   await vault.process(file, current => {
     assertAccess();
@@ -17,7 +25,7 @@ export async function processFileContents(vault: Vault, file: TFile, path: strin
   });
 }
 
-export interface TextFileSource { file: TFile | null; content: string | null; frontmatterOnly?: boolean }
+export interface TextFileSource { file: TFile | null; content: string | null; frontmatterOnly?: boolean; modified?: number }
 
 export async function readTextFileSource(vault: Vault, path: string, frontmatterOnly = false): Promise<TextFileSource> {
   const file = vault.getAbstractFileByPath(path);

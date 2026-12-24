@@ -1,9 +1,10 @@
 import { App, Notice, normalizePath } from 'obsidian';
 import { VaultDatabase } from '../Database/DatabaseService';
 import { WorkerDatabase } from '../Database/WorkerDatabaseService';
-import { getErrorMessage, ERROR_MESSAGES, INFO_MESSAGES } from '../utils/ErrorMessages';
+import { INFO_MESSAGES } from '../utils/ErrorMessages';
+import { checkNoteDestinations } from '../WriteSync/NoteFileEdits';
 import { ObsidianEditApplier } from '../WriteSync/ObsidianEditApplier';
-import { FilePreviewStaleError, FileWriteApplyError } from '../WriteSync/FileWriteTypes';
+import { FilePreviewStaleError } from '../WriteSync/FileWriteTypes';
 import { readTextFileSource } from '../WriteSync/FileWriteOperations';
 import type { TextFileSource } from '../WriteSync/FileWriteOperations';
 import type { IntentCreationResult } from '../WriteSync/ObsidianEditIntentFactory';
@@ -27,6 +28,7 @@ class WriteOperationError extends Error {
 
 export interface PreparedMarkdownChanges extends IntentCreationResult {
   sources: Map<string, TextFileSource>;
+  strict?: boolean;
 }
 
 export class WriteSyncService {
@@ -74,13 +76,17 @@ export class WriteSyncService {
 
     if (!result) throw new WriteOperationError(`Unsupported write target: ${previewResult.table}`, 'preview');
 
-    const bodyPaths = new Set(result.intents.filter(intent => intent.type !== 'setProperty' && intent.type !== 'deleteProperty')
+    checkNoteDestinations(this.app.vault, result.intents);
+    const bodyPaths = new Set(result.intents.filter(intent => intent.type !== 'editFrontmatterTags' && intent.type !== 'setProperty' && intent.type !== 'deleteProperty')
       .map(intent => normalizePath(intent.path)));
 
     for (const intent of result.intents) {
       const path = normalizePath(intent.path);
 
-      const { file } = await capture(path, !bodyPaths.has(path));
+      const source = await capture(path, !bodyPaths.has(path));
+      const { file } = source;
+
+      if (intent.type === 'editNoteFile' && intent.modified !== undefined) source.modified = file?.stat.mtime;
 
       if (intent.type === 'createNote' ? file !== null : file === null
         && !result.intents.some(item => item.type === 'createNote' && normalizePath(item.path) === path)) {
@@ -97,39 +103,13 @@ export class WriteSyncService {
       throw new WriteOperationError(NOTE_DELETION_DISABLED, 'syncChanges');
     }
 
-    try {
-      const { affectedPaths, warnings: applyWarnings } = await this.intentApplier.applyIntents(creationResult.intents, creationResult.sources, assertAccess);
-      const warnings = [...creationResult.warnings, ...applyWarnings];
+    const { affectedPaths, warnings: applyWarnings } = await this.intentApplier.applyIntents(creationResult.intents, creationResult.sources, assertAccess, creationResult.strict);
+    const warnings = [...creationResult.warnings, ...applyWarnings];
 
-      if (warnings.length > 0) {
-        logger.warn('Write sync skipped changes', warnings);
-      }
+    if (warnings.length > 0) logger.warn('Write sync skipped changes', warnings);
+    this.showSyncNotice(affectedPaths.length, warnings.length);
 
-      this.showSyncNotice(affectedPaths.length, warnings.length);
-
-      return affectedPaths;
-    } catch (error: unknown) {
-      if (error instanceof FilePreviewStaleError || error instanceof FileWriteApplyError) throw error;
-      const message = getErrorMessage(error);
-
-      logger.error('WriteSyncService error', message);
-
-      const contextualError = error instanceof WriteOperationError
-        ? error
-        : new WriteOperationError(
-          ERROR_MESSAGES.WRITE_SYNC_FAILED(message),
-          'syncChanges',
-          undefined,
-          error instanceof Error ? error : undefined
-        );
-
-      const noticeMessage = INFO_MESSAGES.SYNC_FAILED(contextualError.message);
-
-      logger.error('Write sync notice', noticeMessage);
-      new Notice(noticeMessage, 8000);
-
-      throw contextualError;
-    }
+    return affectedPaths;
   }
 
   private showSyncNotice(updatedFileCount: number, skippedChangeCount: number): void {

@@ -1,7 +1,7 @@
 {
 	"name": "vaultquery",
-	"version": "1.2.5",
-	"description": "Query notes and frontmatter through a local SQLite index with output to table, chart or calendar.",
+	"version": "1.5.0",
+	"description": "Query and edit notes, properties, tasks, tables, CSV and JSON files, and SQLite databases with SQL. Display results as tables, charts, calendars, or Markdown.",
 	"main": "main.js",
 	"types": "index.d.ts",
 	"files": [
@@ -48,7 +48,9 @@
 	"license": "MIT",
 	"devDependencies": {
 		"@codemirror/autocomplete": "^6.20.4",
+		"@codemirror/commands": "^6.11.2",
 		"@codemirror/language": "^6.13.1",
+		"@codemirror/search": "^6.7.3",
 		"@codemirror/state": "6.7.6",
 		"@codemirror/view": "6.43.13",
 		"@lezer/common": "^1.5.7",
@@ -59,24 +61,26 @@
 		"esbuild-plugin-inline-worker": "^0.1.1",
 		"obsidian": "^1.16.0",
 		"prismjs": "^1.30.0",
-		"rollup": "^4.71.0",
+		"rollup": "^4.71.1",
 		"rollup-plugin-dts": "^6.5.1",
-		"tslib": "2.8.1",
+		"tslib": "2.9.1",
 		"typescript": "6.0.3"
 	},
 	"dependencies": {
+		"@codemirror/lang-json": "^6.0.2",
 		"@fullcalendar/core": "^6.1.22",
 		"@fullcalendar/daygrid": "^6.1.22",
 		"@fullcalendar/timegrid": "^6.1.22",
 		"@xmldom/xmldom": "0.9.12",
-		"chart.js": "^4.6.3",
+		"chart.js": "^4.6.4",
 		"exifreader": "^4.58.0",
 		"markdown-table": "^3.1.0",
 		"obsidian-debug-logger": "git+https://github.com/bobstanton/obsidian-debug-logger.git#e9cd205ae8da09db33b4c758488ec8200323d370",
+		"obsidian-file-view": "git+https://github.com/bobstanton/obsidian-file-view.git#32734249b1f1fe6b0b1fa771f42fa49282ae1525",
 		"obsidian-update-notice": "git+https://github.com/bobstanton/obsidian-update-notice.git#dabfa75806df12ea8c3957d75178e240fb6b3cb5",
-		"papaparse": "^5.7.1",
-		"placeholder-resolver": "git+https://github.com/bobstanton/placeholder-resolver.git#69c19bb29014fbc861067660bd926a6696f1e437",
-		"slickgrid": "^6.1.0",
+		"papaparse": "^5.7.2",
+		"placeholder-resolver": "git+https://github.com/bobstanton/placeholder-resolver.git#50dd917e36a5b05e9677b2a4fab71f0b7db3fb7a",
+		"slickgrid": "^6.1.1",
 		"sql.js": "~1.17.0"
 	},
 	"overrides": {

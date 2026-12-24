@@ -1,3 +1,5 @@
+import { configureQueryEditing, editingQuery } from '../Renderers/QueryEditing';
+import { SlickGridRenderer } from '../Renderers/SlickGridRenderer';
 import { resolveOutputParameters } from './OutputParameters';
 import { processQueryBlock } from './QueryBlockLifecycle';
 import { App, MarkdownPostProcessorContext, MarkdownRenderChild } from 'obsidian';
@@ -5,7 +7,8 @@ import { parseQueryBlock } from '../utils/QueryParsingUtils';
 import { BaseRenderer } from '../Renderers/BaseRenderer';
 import { QueryRenderer, RenderContext } from '../Renderers/QueryRenderer';
 import { cleanupRenderedOutput } from '../Renderers/RendererCleanup';
-import { createOpenFileHandler, isBlockUnloaded, RenderVersionGuard } from './ProcessorUtils';
+import { createLoadingIndicator } from '../utils/IndexingUtils';
+import { createOpenFileHandler, isBlockUnloaded, RenderVersionGuard, trackPendingWork } from './ProcessorUtils';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import type { ParsedQuery, ParseQueryBlockOptions } from '../utils/QueryParsingUtils';
 import { logger as rootLogger } from '../utils/logger';
@@ -14,7 +17,7 @@ import { waitForConnected } from '../utils/DomAttachment';
 import { QueryRefreshRegistry } from '../Renderers/QueryRefreshRegistry';
 import type { VaultQueryAPI, QueryResult } from '../VaultQueryAPI';
 import { ProviderSnapshotUnavailableError } from '../Providers/ProviderSnapshotUnavailableError';
-import { isProviderTableArriving, renderProviderFreshness, renderProviderWaiting } from '../Renderers/ProviderStatusNotice';
+import { PROVIDER_WAIT_CEILING_MS, renderProviderFreshness, renderProviderWaiting } from '../Renderers/ProviderStatusNotice';
 import type { ProviderWaitingHandle } from '../Renderers/ProviderStatusNotice';
 import { referencedNames, referencesRoot } from '../Parameters/ParameterOptions';
 import { parameterControlsOptions } from '../Parameters/ParameterDefinitions';
@@ -88,31 +91,40 @@ export abstract class BaseReadQueryCodeBlockProcessor {
     });
   }
 
-  private readonly waitStartedAt = new WeakMap<HTMLElement, number>();
   private readonly waiting = new WeakMap<HTMLElement, ProviderWaitingHandle>();
 
   protected async processQueryInContainer(container: HTMLElement, parsed: ParsedQuery, ctx: MarkdownPostProcessorContext): Promise<void> {
     const api = this.plugin.api;
 
-    if (!api) return;
+    if (!api || isBlockUnloaded(container)) return;
 
+    if (parsed.output?.options?.editingmode && SlickGridRenderer.editorFor(container)?.deferRefresh()) return;
     const renderVersion = this.renderGuard.begin(container);
+    const current = () => !isBlockUnloaded(container) && this.renderGuard.isCurrent(container, renderVersion);
+    const isFirstRender = !this.renderedContainers.has(container);
+    const loading = isFirstRender && !this.waiting.has(container) ? createLoadingIndicator(container, 'Preparing query...') : undefined;
+    const finishLoading = loading && trackPendingWork(container, loading.remove);
 
     try {
       await api.waitForInitialQueryReadiness();
-      if (!await waitForConnected(container, () => this.renderGuard.isCurrent(container, renderVersion))) return;
+      if (!current() || !await waitForConnected(container, current)) return;
       const queryHash = hashString(parsed.query);
-      const isFirstRender = !this.renderedContainers.has(container);
       const scope = await this.parameterScope(container, parsed, ctx);
 
-      if (isBlockUnloaded(container) || !this.renderGuard.isCurrent(container, renderVersion)) return;
+      if (!current()) return;
+      loading?.setText('Running query...');
       const queryStartedAt = performance.now();
-      const results = await this.executeQuery(api, parsed.query, ctx.sourcePath, scope);
+      const query = this.language === 'vaultquery' && this.plugin.settings.allowWriteOperations
+        ? editingQuery(parsed) : parsed.query;
+      const results = await this.executeQuery(api, query, ctx.sourcePath, scope);
+
+      if (!current()) return;
+      loading?.setText('Rendering results...');
       const dataFileColumns = await api.getDataFileColumnNames(results);
       const renderedQuery = await resolveOutputParameters(parsed, this.app, ctx.sourcePath);
       const queryMs = performance.now() - queryStartedAt;
 
-      if (!this.renderGuard.isCurrent(container, renderVersion)) {
+      if (!current()) {
         return;
       }
 
@@ -122,7 +134,7 @@ export abstract class BaseReadQueryCodeBlockProcessor {
         parsed: renderedQuery,
         container,
         app: this.app,
-        openFile: createOpenFileHandler(this.app),
+        openFile: createOpenFileHandler(this.app, ctx.sourcePath),
         settings: this.plugin.settings,
         sourcePath: ctx.sourcePath,
         onRefresh: async () => {
@@ -130,19 +142,28 @@ export abstract class BaseReadQueryCodeBlockProcessor {
         }
       };
 
+      if (this.language === 'vaultquery' && parsed.output?.options?.editingmode) {
+        await configureQueryEditing(renderContext, api);
+        if (!current() || SlickGridRenderer.editorFor(container)?.deferRefresh()) return;
+      }
+
       const renderStartedAt = performance.now();
 
       await QueryRenderer.render(renderContext);
+      if (!current()) return;
+      finishLoading?.();
       this.stopWaiting(container);
-      this.waitStartedAt.delete(container);
 
       try {
-        renderProviderFreshness(container, await api.getQueryProviderStatus(parsed.query));
+        const statuses = await api.getQueryProviderStatus(parsed.query);
+
+        if (current()) renderProviderFreshness(container, statuses);
       }
       catch (error) {
         logger.debug('Provider freshness is unavailable', error);
       }
 
+      if (!current()) return;
       logger.debug('Query refresh phases', {
         queryHash,
         cacheState: isFirstRender ? 'cold' : 'warm',
@@ -157,15 +178,35 @@ export abstract class BaseReadQueryCodeBlockProcessor {
       this.afterRender(container);
     }
     catch (error: unknown) {
-      if (!this.renderGuard.isCurrent(container, renderVersion)) {
+      if (!current()) {
         return;
       }
 
+      finishLoading?.();
       cleanupRenderedOutput(container);
       this.stopWaiting(container);
 
       if (error instanceof ProviderSnapshotUnavailableError) {
-        if (!await this.showProviderWaiting(container, error)) {
+        if (error.providerWait) {
+          const { status, timeoutMs } = error.providerWait;
+          const startedAt = Date.now() - (PROVIDER_WAIT_CEILING_MS - timeoutMs);
+
+          const notice = renderProviderWaiting(container, status, startedAt);
+          const timer = window.setTimeout(() => {
+            notice.stop();
+
+            if (!isBlockUnloaded(container) && this.renderGuard.isCurrent(container, renderVersion)) {
+              void this.processQueryInContainer(container, parsed, ctx);
+            }
+          }, timeoutMs);
+
+          const stop = trackPendingWork(container, () => {
+            window.clearTimeout(timer);
+            notice.stop();
+          });
+
+          this.waiting.set(container, { stop });
+        } else {
           BaseRenderer.renderQueryError(this.app, container, error, parsed.query, this.language);
         }
 
@@ -177,8 +218,9 @@ export abstract class BaseReadQueryCodeBlockProcessor {
         return;
       }
 
-      this.waitStartedAt.delete(container);
       BaseRenderer.renderQueryError(this.app, container, error, parsed.query, this.language);
+    } finally {
+      finishLoading?.();
     }
   }
 
@@ -217,30 +259,6 @@ export abstract class BaseReadQueryCodeBlockProcessor {
     }, { delayMs: PARAMETER_REFRESH_DELAY_MS });
 
     return scope;
-  }
-
-  private async showProviderWaiting(container: HTMLElement, error: ProviderSnapshotUnavailableError): Promise<boolean> {
-    const api = this.plugin.api;
-
-    if (!api || !error.tableName) return false;
-    const startedAt = this.waitStartedAt.get(container) ?? Date.now();
-
-    try {
-      const statuses = await api.getTableProviderStatus();
-      const key = error.tableName.toLowerCase();
-      const status = statuses.find(candidate => candidate.tableName.toLowerCase() === key);
-
-      if (!status || !isProviderTableArriving(status, Date.now() - startedAt)) return false;
-      this.waitStartedAt.set(container, startedAt);
-      this.waiting.set(container, renderProviderWaiting(container, status, startedAt));
-
-      return true;
-    }
-    catch (statusError) {
-      logger.debug('Provider status is unavailable while waiting', statusError);
-
-      return false;
-    }
   }
 
   private stopWaiting(container: HTMLElement): void {

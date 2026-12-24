@@ -111,12 +111,18 @@ export class DataFileIndexingService {
     this.sourceList = undefined;
   }
 
-  public hasReadyRelation(name: string): boolean {
+  public readySource(name: string): IndexedDataFile | undefined {
     for (const path of this.sourcePathsByKey.get(sqliteIdentifierKey(name)) ?? []) {
-      if (this.sources.get(path)?.status === 'ready') return true;
+      const source = this.sources.get(path);
+
+      if (source?.status === 'ready') return source;
     }
 
-    return false;
+    return undefined;
+  }
+
+  public hasReadyRelation(name: string): boolean {
+    return Boolean(this.readySource(name));
   }
 
   public invalidate(path: string): void {

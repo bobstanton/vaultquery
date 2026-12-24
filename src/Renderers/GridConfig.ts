@@ -1,4 +1,4 @@
-import { parseBooleanOption, parseColumnList, parseList, resolveColumn } from '../utils/ConfigParsingUtils';
+import { parseBooleanOption, parseColumnAlignments, parseColumnList, parseList, resolveColumn } from '../utils/ConfigParsingUtils';
 import { hierarchyColumns, readGridHierarchy } from './GridHierarchy';
 import type { GridHierarchy } from './GridHierarchy';
 import { readTotals } from './GridTotals';
@@ -9,6 +9,7 @@ export interface GridConfig {
   totals: TotalSpec[];
   pin: string[];
   widths: Record<string, number>;
+  alignment?: ReturnType<typeof parseColumnAlignments>;
   filters: boolean;
   shown: string[];
   preserveText: boolean;
@@ -21,11 +22,13 @@ export function readGridConfig(options: Record<string, unknown> | undefined, fie
   const pin = parseColumnList(options?.pin, shown);
 
   return { hierarchy, totals: readTotals(options?.totals, shown), pin: pin.length < shown.length ? pin : [], widths: readWidths(options?.widths, shown),
-    filters: parseBooleanOption(options?.filters) ?? false, shown, preserveText };
+    alignment: parseColumnAlignments(options?.alignment), filters: parseBooleanOption(options?.filters) ?? false, shown, preserveText };
 }
 
 function readWidths(value: unknown, fields: readonly string[]): Record<string, number> {
   const widths: Record<string, number> = {};
+
+  Object.setPrototypeOf(widths, null);
 
   for (const entry of parseList(value)) {
     const separator = entry.lastIndexOf('=');

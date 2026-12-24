@@ -44,7 +44,8 @@ export class TriggerFunctions {
   private isProcessingTriggers = false;
   private isPreviewMode = false;
   private readOnlyDepth = 0;
-  private debounceTimestamps: Map<string, number> = new Map();
+  private readonly debounceExpiry = new Map<string, number>();
+  private nextDebounceSweep = 0;
 
   private deferredActionsByKey: Map<string, PendingAction[]> = new Map();
   private deferTimers: Map<string, DeferTimer> = new Map();
@@ -219,14 +220,18 @@ export class TriggerFunctions {
       }
 
       const now = Date.now();
-      const lastFire = this.debounceTimestamps.get(key);
 
-      if (lastFire !== undefined && now - lastFire < ms) {
-        return 0;
+      if (now < (this.debounceExpiry.get(key) ?? 0)) return 0;
+
+      if (this.debounceExpiry.size >= 1000 && now >= this.nextDebounceSweep) {
+        for (const [name, expiry] of this.debounceExpiry) {
+          if (expiry <= now) this.debounceExpiry.delete(name);
+        }
+
+        this.nextDebounceSweep = now + 60_000;
       }
 
-      this.debounceTimestamps.set(key, now);
-      this.prunedDebounceTimestamps(now);
+      this.debounceExpiry.set(key, now + ms);
 
       return 1;
     });
@@ -276,6 +281,13 @@ export class TriggerFunctions {
 
       return 1;
     });
+
+    db.create_function('vq_move_completed_tasks', (path: unknown, lineNumber: unknown) =>
+      this.guarded(() => this.actionFromArgs('vq_move_completed_tasks', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
+        type: 'move_completed_tasks',
+        params: { path: values.path, lineNumber: values.lineNumber }
+      })))
+    );
 
     db.create_function('vq_complete_task', (path: unknown, lineNumber: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_complete_task', [path, lineNumber], [{ name: 'path', type: 'string' }, { name: 'lineNumber', type: 'number' }], values => ({
@@ -493,6 +505,7 @@ export class TriggerFunctions {
       case 'delete_table_row':
         return 1;
 
+      case 'move_completed_tasks':
       case 'set_property':
       case 'remove_property':
         return 2;
@@ -595,24 +608,6 @@ export class TriggerFunctions {
     });
 
     return filteredActions;
-  }
-
-  /**
-   * Keep per-path debounce keys from accumulating forever. Entries older than
-   * an hour are no longer useful for any realistic debounce window.
-   */
-  private prunedDebounceTimestamps(now: number): void {
-    if (this.debounceTimestamps.size <= 1000) {
-      return;
-    }
-
-    const MAX_AGE_MS = 60 * 60 * 1000;
-
-    for (const [key, timestamp] of this.debounceTimestamps) {
-      if (now - timestamp > MAX_AGE_MS) {
-        this.debounceTimestamps.delete(key);
-      }
-    }
   }
 
   public hasPendingActions(): boolean {

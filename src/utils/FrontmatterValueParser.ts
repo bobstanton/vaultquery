@@ -4,7 +4,7 @@ export function frontmatterValueType(value: unknown): string {
   return value == null ? 'null' : typeof value;
 }
 
-function parseJsonList(value: string): FrontmatterValue[] | null {
+export function parseJsonList(value: string): FrontmatterValue[] | null {
   if (!value.trimStart().startsWith('[')) return null;
 
   try {

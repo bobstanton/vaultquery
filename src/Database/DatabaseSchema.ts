@@ -2,6 +2,16 @@ import { escapeSqlString, quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import { getPropertyColumns } from '../utils/PropertyViewUtils';
 import type { PropertyColumn } from '../utils/PropertyViewUtils';
 
+export const PROPERTIES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS properties (
+  path TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  value_type TEXT NOT NULL DEFAULT '',
+  array_index INTEGER,
+  PRIMARY KEY (path, key, array_index),
+  FOREIGN KEY (path) REFERENCES notes(path) ON DELETE CASCADE
+);`;
+
 const TABLE_DEFINITIONS = `
 CREATE TABLE IF NOT EXISTS notes (
   path TEXT PRIMARY KEY,
@@ -13,15 +23,7 @@ CREATE TABLE IF NOT EXISTS notes (
   size INTEGER DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS properties (
-  path TEXT NOT NULL,
-  key TEXT NOT NULL,
-  value TEXT NOT NULL,
-  value_type TEXT NOT NULL,
-  array_index INTEGER,
-  PRIMARY KEY (path, key, array_index),
-  FOREIGN KEY (path) REFERENCES notes(path) ON DELETE CASCADE
-);
+${PROPERTIES_TABLE_SQL}
 
 CREATE TABLE IF NOT EXISTS table_cells (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -297,6 +299,15 @@ export function getIndexesForFeatures(features: EnabledFeatures): string {
   return sql;
 }
 
+const BOOTSTRAP_PROPERTIES_SELECT = `SELECT
+  n.path,
+  n.title,
+  p.key,
+  p.value,
+  p.value_type
+FROM notes n
+LEFT JOIN properties p ON n.path = p.path AND p.array_index IS NULL`;
+
 const VIEWS_AND_TRIGGERS = `
 PRAGMA foreign_keys = ON;
 
@@ -442,11 +453,12 @@ CREATE VIEW IF NOT EXISTS headings_view AS
 SELECT path, level, line_number, heading_text, block_id, start_offset, end_offset, anchor_hash
 FROM headings;
 
-CREATE TRIGGER IF NOT EXISTS trg_headings_view_update
+DROP TRIGGER IF EXISTS trg_headings_view_update;
+CREATE TRIGGER trg_headings_view_update
 INSTEAD OF UPDATE ON headings_view
 BEGIN
   UPDATE headings
-  SET heading_text = COALESCE(NEW.heading_text, heading_text)
+  SET level = COALESCE(NEW.level, level), heading_text = COALESCE(NEW.heading_text, heading_text)
   WHERE path = OLD.path
     AND line_number = OLD.line_number
     AND level = OLD.level;
@@ -508,17 +520,11 @@ BEGIN
 END;
 
 CREATE VIEW IF NOT EXISTS note_properties AS
-SELECT
-  n.path,
-  n.title,
-  p.key,
-  p.value,
-  p.value_type
-FROM notes n
-LEFT JOIN properties p ON n.path = p.path AND p.array_index IS NULL;
+${BOOTSTRAP_PROPERTIES_SELECT};
 
 -- tasks_view with computed columns for easier querying
-CREATE VIEW IF NOT EXISTS tasks_view AS
+DROP VIEW IF EXISTS tasks_view;
+CREATE VIEW tasks_view AS
 SELECT
   t.*,
   CASE t.status
@@ -538,7 +544,7 @@ SELECT
   END AS priority_order,
   CASE WHEN t.status IN ('DONE', 'CANCELLED') THEN 1 ELSE 0 END AS is_complete,
   CASE WHEN t.status NOT IN ('DONE', 'CANCELLED') AND t.due_date IS NOT NULL AND t.due_date < date('now') THEN 1 ELSE 0 END AS is_overdue,
-  CASE WHEN t.due_date IS NOT NULL THEN CAST(julianday(t.due_date) - julianday('now') AS INTEGER) ELSE NULL END AS days_until_due
+  CAST(julianday(t.due_date) - julianday(date('now')) AS INTEGER) AS days_until_due
 FROM tasks t;
 
 CREATE TRIGGER IF NOT EXISTS trg_tasks_view_insert
@@ -640,6 +646,11 @@ END;
 -- Tags are stored with # prefix (e.g., '#project' not 'project')
 -- This matches how tags appear in markdown and Obsidian's metadata cache
 
+CREATE VIEW IF NOT EXISTS note_tags AS
+SELECT path, MIN(tag_name) COLLATE NOCASE AS tag_name
+FROM tags
+GROUP BY path, tag_name COLLATE NOCASE;
+
 -- Auto-derive notes metadata on INSERT
 -- title: derived from path (filename without extension)
 -- size: uses file.stat.size during indexing; falls back to LENGTH(content) for user INSERTs
@@ -719,11 +730,19 @@ BEGIN
 END;
 `;
 
+const noteViewUpdate = `CREATE TRIGGER IF NOT EXISTS trg_notes_with_properties_update
+INSTEAD OF UPDATE ON notes_with_properties
+FOR EACH ROW
+BEGIN
+  UPDATE notes SET title = NEW.title, content = NEW.content, modified = NEW.modified WHERE path = OLD.path;`;
+
 export function getTablesOnlySQL(): string {
   const initialPropertiesView = `
 CREATE VIEW IF NOT EXISTS notes_with_properties AS
 SELECT path, title, content, created, modified, size
 FROM notes;
+${noteViewUpdate}
+END;
 `;
 
   return TABLE_DEFINITIONS + '\n' + VIEWS_AND_TRIGGERS + '\n' + initialPropertiesView;
@@ -763,24 +782,47 @@ function buildPropertyColumnInsertStatements(propertyColumnsConfig: PropertyColu
   return buildPropertyWriteStatements(propertyColumnsConfig, 'NEW.path', column => `NEW.${column} IS NOT NULL`);
 }
 
-function buildPivotSelect(propertyColumnsConfig: PropertyColumn[], pathCondition: string): string {
-  const pivotColumns = propertyColumnsConfig.map(({columnName, keys}) => {
-    const keyList = keys.map(key => `'${escapeSqlString(key)}'`).join(', ');
-    const matches = `p.key IN (${keyList})`;
-    const item = `CASE WHEN p.value_type IN ('number', 'boolean', 'object') AND json_valid(p.value) THEN json(p.value) ELSE p.value END`;
-    const list = `json_group_array(${item} ORDER BY p.array_index) FILTER (WHERE ${matches} AND p.array_index IS NOT NULL)`;
-    const text = `GROUP_CONCAT(DISTINCT CASE WHEN ${matches} THEN p.value END)`;
+export const MAX_PROPERTY_COLUMNS = 1994;
+const PIVOT_BATCH_SIZE = 600;
 
-    return `  CASE WHEN MAX(CASE WHEN ${matches} THEN p.array_index END) IS NULL THEN ${text} ELSE ${list} END AS ${quoteIdentifier(columnName)}`;
-  }).join(',\n');
+function pivotExpression({keys}: PropertyColumn): string {
+  const keyList = keys.map(key => `'${escapeSqlString(key)}'`).join(', ');
+  const matches = `p.key IN (${keyList})`;
+  const item = `CASE WHEN p.value_type IN ('number', 'boolean', 'object') AND json_valid(p.value) THEN json(p.value) ELSE p.value END`;
+  const list = `json_group_array(${item} ORDER BY p.array_index) FILTER (WHERE ${matches} AND p.array_index IS NOT NULL)`;
+  const text = `GROUP_CONCAT(DISTINCT CASE WHEN ${matches} THEN p.value END)`;
 
-  const where = pathCondition ? `\nWHERE ${pathCondition}` : '';
+  return `CASE WHEN MAX(CASE WHEN ${matches} THEN p.array_index END) IS NULL THEN ${text} ELSE ${list} END`;
+}
 
-  return `SELECT
+function pivotBatches(propertyColumnsConfig: PropertyColumn[]): PropertyColumn[][] {
+  const batches: PropertyColumn[][] = [];
+
+  for (let i = 0; i < propertyColumnsConfig.length; i += PIVOT_BATCH_SIZE) {
+    batches.push(propertyColumnsConfig.slice(i, i + PIVOT_BATCH_SIZE));
+  }
+
+  return batches;
+}
+
+function matFillStatements(propertyColumnsConfig: PropertyColumn[], pathRef?: string): string[] {
+  const [first, ...rest] = pivotBatches(propertyColumnsConfig);
+  const insertWhere = pathRef ? `\nWHERE p.path = ${pathRef}` : '';
+  const updateWhere = pathRef ? `\nWHERE path = ${pathRef}` : '';
+  const insert = `INSERT INTO ${PROPERTIES_MAT_TABLE} (${matColumnList(first)})
+SELECT
   p.path,
-${pivotColumns}
-FROM properties p${where}
+${first.map(column => `  ${pivotExpression(column)} AS ${quoteIdentifier(column.columnName)}`).join(',\n')}
+FROM properties p${insertWhere}
 GROUP BY p.path`;
+  const updates = rest.map(batch => `UPDATE ${PROPERTIES_MAT_TABLE} SET (${batch.map(({columnName}) => quoteIdentifier(columnName)).join(', ')}) = (
+  SELECT
+${batch.map(column => `    ${pivotExpression(column)}`).join(',\n')}
+  FROM properties p
+  WHERE p.path = ${PROPERTIES_MAT_TABLE}.path
+)${updateWhere}`);
+
+  return [insert, ...updates];
 }
 
 function matColumnList(propertyColumnsConfig: PropertyColumn[]): string {
@@ -788,12 +830,12 @@ function matColumnList(propertyColumnsConfig: PropertyColumn[]): string {
 }
 
 function matRowRefreshStatements(propertyColumnsConfig: PropertyColumn[], pathRef: string): string {
-  return `  DELETE FROM ${PROPERTIES_MAT_TABLE} WHERE path = ${pathRef};
-  INSERT INTO ${PROPERTIES_MAT_TABLE} (${matColumnList(propertyColumnsConfig)})
-  ${buildPivotSelect(propertyColumnsConfig, `p.path = ${pathRef}`)};`;
+  return [`DELETE FROM ${PROPERTIES_MAT_TABLE} WHERE path = ${pathRef}`, ...matFillStatements(propertyColumnsConfig, pathRef)]
+    .map(statement => `  ${statement};`)
+    .join('\n');
 }
 
-export function generatePropertiesMatRefreshSql(propertyKeys: string[], existingMatColumns: string[]): { deleteSql: string; insertSql: string } | null {
+export function generatePropertiesMatRefreshSql(propertyKeys: string[], existingMatColumns: string[]): { statements: string[] } | null {
   const existing = new Set(existingMatColumns);
   const config = getPropertyColumns(propertyKeys).filter(({columnName}) => existing.has(columnName));
 
@@ -802,9 +844,7 @@ export function generatePropertiesMatRefreshSql(propertyKeys: string[], existing
   }
 
   return {
-    deleteSql: `DELETE FROM ${PROPERTIES_MAT_TABLE} WHERE path = ?`,
-    insertSql: `INSERT INTO ${PROPERTIES_MAT_TABLE} (${matColumnList(config)})
-${buildPivotSelect(config, 'p.path = ?')}`,
+    statements: [`DELETE FROM ${PROPERTIES_MAT_TABLE} WHERE path = ?`, ...matFillStatements(config, '?')],
   };
 }
 
@@ -817,6 +857,8 @@ DROP TABLE IF EXISTS ${PROPERTIES_MAT_TABLE};
 CREATE VIEW notes_with_properties AS
 SELECT path, title, content, created, modified, size
 FROM notes;
+${noteViewUpdate}
+END;
 `;
   }
 
@@ -830,8 +872,7 @@ FROM notes;
 DROP VIEW IF EXISTS notes_with_properties;
 DROP TABLE IF EXISTS ${PROPERTIES_MAT_TABLE};
 CREATE TABLE ${PROPERTIES_MAT_TABLE} (path TEXT PRIMARY KEY, ${columnDefs});
-INSERT INTO ${PROPERTIES_MAT_TABLE} (${matColumnList(propertyColumnsConfig)})
-${buildPivotSelect(propertyColumnsConfig, '')};
+${matFillStatements(propertyColumnsConfig).map(statement => `${statement};`).join('\n')}
 
 DROP TRIGGER IF EXISTS trg_props_mat_note_delete;
 CREATE TRIGGER trg_props_mat_note_delete
@@ -854,14 +895,7 @@ FROM notes n
 LEFT JOIN ${PROPERTIES_MAT_TABLE} m ON n.path = m.path;
 
 DROP TRIGGER IF EXISTS trg_notes_with_properties_update;
-CREATE TRIGGER trg_notes_with_properties_update
-INSTEAD OF UPDATE ON notes_with_properties
-FOR EACH ROW
-BEGIN
-  UPDATE notes SET
-    title = COALESCE(NEW.title, OLD.title),
-    content = COALESCE(NEW.content, OLD.content)
-  WHERE path = OLD.path;
+${noteViewUpdate}
 ${updateStatements}
 ${matRowRefreshStatements(propertyColumnsConfig, 'OLD.path')}
 END;
@@ -889,6 +923,14 @@ BEGIN
   DELETE FROM notes WHERE path = OLD.path;
 END;
 `;
+}
+
+export const NOTE_PROPERTIES_VIEW_SQL = "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'note_properties'";
+
+export function needsNotePropertiesRebuild(rows: readonly { [key: string]: unknown }[]): boolean {
+  const sql = rows[0]?.sql;
+
+  return typeof sql !== 'string' || sql.endsWith(BOOTSTRAP_PROPERTIES_SELECT);
 }
 
 export function generateNotePropertiesView(propertyKeys: string[]): string {

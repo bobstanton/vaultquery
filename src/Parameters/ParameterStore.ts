@@ -11,6 +11,12 @@ export class ValueRecord {
   private readonly entries = new Map<string, unknown>();
   private readonly listeners = new Set<(change: RecordChange) => void>();
 
+  private snapshot?: Record<string, unknown>;
+
+  bindings(): Record<string, unknown> {
+    return this.snapshot ??= Object.freeze(Object.fromEntries(this.entries));
+  }
+
   get(name: string): unknown {
     return this.entries.get(name);
   }
@@ -26,6 +32,7 @@ export class ValueRecord {
     }
 
     if (!changed.size) return;
+    this.snapshot = undefined;
     const change: RecordChange = { names: changed, continuous: options.continuous === true, origin: options.origin };
 
     for (const listener of [...this.listeners]) listener(change);
@@ -125,8 +132,12 @@ export class NoteParameters {
   earlierNames(token: object): Set<string> {
     const earlier = new Set<string>();
 
-    for (const [other, declaration] of [...this.declarations].sort(([, a], [, b]) => a.order - b.order)) {
-      if (other === token) break;
+    const current = this.declarations.get(token);
+
+    if (!current) return earlier;
+
+    for (const declaration of this.declarations.values()) {
+      if (declaration.order >= current.order) continue;
       for (const definition of declaration.definitions) earlier.add(definition.name);
     }
 
@@ -183,6 +194,10 @@ export class NoteParameters {
 
 export class ParameterStore {
   private readonly notes = new Map<string, NoteParameters>();
+
+  bindings(path: string): Record<string, unknown> | undefined {
+    return this.notes.get(path)?.values.bindings();
+  }
 
   note(path: string): NoteParameters {
     let note = this.notes.get(path);

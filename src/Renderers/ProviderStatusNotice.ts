@@ -1,9 +1,9 @@
 import type { TableProviderStatus } from '../Providers/TableProviderTypes';
 
-export const PROVIDER_WAIT_CEILING_MS = 30_000;
+export { isProviderTableArriving, PROVIDER_WAIT_CEILING_MS } from '../Providers/ProviderSnapshotUnavailableError';
 
 const WAITING_LABELS: Partial<Record<NonNullable<TableProviderStatus['snapshotState']>, string>> = {
-  pending: 'Loading',
+  pending: 'Waiting for',
   refreshing: 'Refreshing',
 };
 
@@ -11,18 +11,12 @@ export interface ProviderWaitingHandle {
   stop(): void;
 }
 
-export function isProviderTableArriving(status: TableProviderStatus | undefined, waitedMs: number): boolean {
-  if (!status || status.lastError || waitedMs >= PROVIDER_WAIT_CEILING_MS) return false;
-
-  return status.snapshotState === 'pending' || status.snapshotState === 'refreshing';
-}
-
 export function renderProviderWaiting(container: HTMLElement, status: TableProviderStatus, startedAt: number): ProviderWaitingHandle {
   container.empty();
   const waiting = container.createDiv({ cls: 'vaultquery-loading vaultquery-provider-waiting' });
 
   waiting.createDiv({ cls: 'vaultquery-loading-spinner' });
-  const action = WAITING_LABELS[status.snapshotState ?? 'pending'] ?? 'Loading';
+  const action = WAITING_LABELS[status.snapshotState ?? 'pending'] ?? 'Waiting for';
 
   waiting.createDiv({ cls: 'vaultquery-loading-text',
     text: `${action} ${status.tableName} from ${status.displayName}...` });

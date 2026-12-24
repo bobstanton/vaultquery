@@ -2,7 +2,7 @@ import { IMAGE_FACT_FIELDS } from './ImageTypes';
 import type { SchemaTable } from '../Database/SchemaDocumentation';
 
 export const IMAGE_SCHEMA: SchemaTable[] = [
-  { name: 'image_files', description: 'Indexed image metadata; read-only', isView: false, columns: [
+  { name: 'image_files', description: 'Indexed image metadata', isView: false, columns: [
       { name: 'path', type: 'TEXT', description: 'Vault-relative or absolute external path; primary key' },
       { name: 'name', type: 'TEXT', description: 'Filename with its final suffix' },
       { name: 'basename', type: 'TEXT', description: 'Filename without its final suffix' },
@@ -22,11 +22,11 @@ export const IMAGE_SCHEMA: SchemaTable[] = [
       { name: 'metadata', type: 'TEXT', description: 'Every tag as JSON, grouped by section' },
     ],
     notes: [
-      "Metadata from vault images and configured external folders. Requires Index image metadata. The table is read-only. Exclude patterns apply; there is no size limit and no extension setting.",
+      "Metadata from vault images and configured external folders. Requires Index image metadata. Enable exifkit to read Canon CR3 files and edit metadata in vault images. External images are read-only. Exclude patterns apply; there is no size limit and no extension setting.",
       "Reading stops once the metadata is complete. bytes_read records the bytes read for each image.",
       "location contains latitude and longitude as text. Coordinates use signed decimal degrees; captured is UTC when the camera recorded an offset."
     ] },
-  { name: 'image_metadata', description: 'One row per stored metadata tag; read-only', isView: true, columns: [
+  { name: 'image_metadata', description: 'One row per stored metadata tag', isView: true, columns: [
       { name: 'path', type: 'TEXT', description: 'Image path; joins image_files' },
       { name: 'section', type: 'TEXT', description: 'Tag group, such as exif, gps, xmp, iptc, or icc' },
       { name: 'tag', type: 'TEXT', description: 'Tag name as the format records it' },
@@ -34,6 +34,6 @@ export const IMAGE_SCHEMA: SchemaTable[] = [
       { name: 'value_num', type: 'REAL', description: 'Numeric values repeated for comparison; NULL for text' },
     ],
     notes: [
-      "Read-only view of the stored tags in image_files.metadata."
+      "With exifkit enabled, use INSERT, UPDATE and DELETE for supported tags in vault images. Only value can be updated. External images are read-only."
     ] },
 ];

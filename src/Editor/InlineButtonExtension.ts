@@ -1,9 +1,11 @@
 import { EditorView, WidgetType } from '@codemirror/view';
-import { Notice } from 'obsidian';
+import { Component, Notice } from 'obsidian';
+import { inlineEdit, inlineInsert } from '../Renderers/QueryEditing';
+import { openRowDialog } from '../Modals/GridRowModal';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import { logger as rootLogger } from '../utils/logger';
 import { classifySqlBatch, extractSqlFunctionCalls } from '../utils/SQLParsingUtils';
-import { formatResultsAsMarkdown } from '../utils/ResultFormatUtils';
+import { copyResults } from '../Renderers/ExportMenu';
 import { processReadingViewInlineCode } from './InlineMarkdownUtils';
 import { createInlineDecorationExtension } from './InlineDecorationUtils';
 import type { InlineSyntax } from './InlineDecorationUtils';
@@ -78,16 +80,7 @@ async function executeInlineButtonQuery(plugin: VaultQueryPluginContext, sql: st
     const results = await api.query(sql, sourcePath);
     const dataFileColumns = await api.getDataFileColumnNames(results);
 
-    const markdown = formatResultsAsMarkdown(results, {
-      columns: dataFileColumns ? [...dataFileColumns] : undefined,
-      escapeColumnNames: Boolean(dataFileColumns),
-      formatValues: !dataFileColumns,
-      emptyResult: '(no results)',
-      emptyColumns: '(no columns)',
-      newlineReplacement: ' '
-    });
-
-    await navigator.clipboard.writeText(markdown);
+    await copyResults(results, 'md', { dataFileColumns });
 
     return { applied: false, isSelect: true, rowCount: results.length };
   }
@@ -132,6 +125,36 @@ function showInlineButtonResult(result: InlineButtonResult): void {
   }
 }
 
+async function openInlineForm(plugin: VaultQueryPluginContext, text: string, sourcePath: string, edit: boolean) {
+  const api = await waitForInlineVaultQueryReady(plugin);
+  const checkApi = () => {
+    if (api !== plugin.api) throw new Error('VaultQuery reloaded. Open the form again.');
+  };
+
+  await new Promise<void>(resolve => {
+    const lifecycle = plugin.addChild(new Component());
+    const close = openRowDialog(plugin.app, async () => {
+      const prepare = edit ? inlineEdit : inlineInsert;
+      const form = await prepare(plugin, api, sourcePath, text);
+
+      checkApi();
+
+      return form;
+    }, paths => {
+      for (const path of paths) plugin.indexingStateManager.queueIndexing(path);
+      new Notice(edit ? 'Row updated' : 'Row inserted');
+    }, () => {
+      plugin.removeChild(lifecycle);
+      resolve();
+    }, async () => {
+      await plugin.indexingStateManager.waitForIndexingComplete();
+      checkApi();
+    });
+
+    lifecycle.register(close);
+  });
+}
+
 function createInlineButtonElement(owner: Document, plugin: VaultQueryPluginContext, spec: InlineButtonSpec, sourcePath: string, debounce = true): HTMLButtonElement {
   const button = owner.body.createEl('button');
 
@@ -158,11 +181,17 @@ function createInlineButtonElement(owner: Document, plugin: VaultQueryPluginCont
     }
 
     if (button.disabled) return;
-    setButtonLoading(button, INLINE_BUTTON_LOADING_CLASS, true);
+    const form = /^\s*(insert|edit)\s*:/i.exec(spec.sql);
+
+    // A form waits for typing rather than running anything, so its button is only disabled
+    // while the form is open. The spinner marks queries that are running.
+    if (form) button.disabled = true;
+    else setButtonLoading(button, INLINE_BUTTON_LOADING_CLASS, true);
 
     void (async () => {
       try {
-        showInlineButtonResult(await executeInlineButtonQuery(plugin, spec.sql, sourcePath));
+        if (form) await openInlineForm(plugin, spec.sql, sourcePath, form[1].toLowerCase() === 'edit');
+        else showInlineButtonResult(await executeInlineButtonQuery(plugin, spec.sql, sourcePath));
       }
       catch (error) {
         showQueryFailedNotice(error);
@@ -186,7 +215,7 @@ class InlineButtonWidget extends WidgetType {
   }
 
   eq(other: InlineButtonWidget): boolean {
-    return this.spec.label === other.spec.label &&
+    return this.sourcePath === other.sourcePath && this.spec.label === other.spec.label &&
       this.spec.sql === other.spec.sql &&
       this.spec.useDefaultStyle === other.spec.useDefaultStyle &&
       this.spec.customClasses.length === other.spec.customClasses.length &&
@@ -208,7 +237,7 @@ export function createInlineButtonExtension(plugin: VaultQueryPluginContext) {
 }
 
 export function processReadingViewInlineButtons(plugin: VaultQueryPluginContext, element: HTMLElement, sourcePath: string): void {
-  if (!plugin.settings.enableInlineButtons || !plugin.settings.allowWriteOperations) {
+  if (!sourcePath || !plugin.settings.enableInlineButtons || !plugin.settings.allowWriteOperations) {
     return;
   }
 

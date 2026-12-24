@@ -205,7 +205,7 @@
   position: relative;
 }
 .slick-row-docked {
-  background-color: var(--slick-bg-color,var(--slick-canvas-bg-color,#fff));
+  background-color: var(--slick-bg-color,var(--slick-canvas-bg-color,#ffffff));
   box-sizing: border-box;
   display: grid;
   grid-template-columns: auto minmax(0,1fr) auto;

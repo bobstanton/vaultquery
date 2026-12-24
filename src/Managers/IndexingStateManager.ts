@@ -1,5 +1,6 @@
 import { isDataFilePath } from '../Tabular/TabularTableOwnership';
 import { App, TFile, TFolder, Vault, normalizePath } from 'obsidian';
+import type { NoteChange } from '../Services/IndexingService';
 import type { TAbstractFile } from 'obsidian';
 import { QueryRefreshRegistry } from '../Renderers/QueryRefreshRegistry';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
@@ -22,6 +23,14 @@ function isVaultFile(file: TAbstractFile): file is TFile {
 }
 
 export class IndexingStateManager {
+  private changes = new Map<string, NoteChange>();
+  private queuedCharacters = 0;
+
+  private forgetChange(path: string): void {
+    this.queuedCharacters -= this.changes.get(path)?.data.length ?? 0;
+    this.changes.delete(path);
+  }
+
   private indexingQueue: Set<string> = new Set();
   private removalQueue: Set<string> = new Set();
   private indexingTimeout: number | null = null;
@@ -65,6 +74,7 @@ export class IndexingStateManager {
   public queueRemoval(filePath: string): void {
     if (this.disposed) return;
     this.invalidateSource(filePath);
+    this.forgetChange(filePath);
     this.removalQueue.add(filePath);
     this.indexingQueue.delete(filePath);
     this.scheduleQueueProcessing();
@@ -120,6 +130,10 @@ export class IndexingStateManager {
 
       const filesToIndex = Array.from(this.indexingQueue);
 
+      const changes = this.changes;
+
+      this.changes = new Map();
+      this.queuedCharacters = 0;
       this.indexingQueue.clear();
 
       const candidateFiles: TFile[] = [];
@@ -137,7 +151,7 @@ export class IndexingStateManager {
 
       try {
         const candidates = new Set(candidateFiles.map(file => file.path));
-        const result = await this.plugin.api?.processRealtimeIndexBatch(pathsToRemove.filter(path => !candidates.has(path)), candidateFiles, true);
+        const result = await this.plugin.api?.processRealtimeIndexBatch(pathsToRemove.filter(path => !candidates.has(path)), candidateFiles, true, changes);
 
         if (this.disposed) return;
         filesIndexed = result?.filesIndexed ?? 0;
@@ -286,6 +300,7 @@ export class IndexingStateManager {
 
     this.plugin.registerEvent(this.app.vault.on('modify', file => {
       if (this.disposed) return;
+      this.forgetChange(file.path);
       if (this.realtime && isVaultFile(file) && file.extension !== 'md' && this.shouldProcessFile(file)) this.queueIndexing(file.path);
       else if (this.realtime) this.invalidateSource(file.path);
       else this.plugin.api?.invalidateFileSnapshots(file.path);
@@ -305,8 +320,16 @@ export class IndexingStateManager {
       else if (file instanceof TFolder) this.handleFolderRename(file, oldPath);
     }));
 
-    this.plugin.registerEvent(this.app.metadataCache.on('changed', file => {
-      if (this.realtime) this.handleFileChanged(file);
+    this.plugin.registerEvent(this.app.metadataCache.on('changed', (file, data, cache) => {
+      if (!this.realtime || !this.shouldProcessFile(file)) return;
+      this.forgetChange(file.path);
+
+      if (typeof data === 'string' && cache && this.changes.size < 256 && this.queuedCharacters + data.length <= 4_000_000) {
+        this.changes.set(file.path, { file, data, cache, modified: file.stat.mtime });
+        this.queuedCharacters += data.length;
+      }
+
+      this.queueIndexing(file.path);
     }));
     this.plugin.registerEvent(this.app.metadataCache.on('resolved', () => {
       if (this.realtime) this.queueNewlyResolvableSources();
@@ -511,6 +534,8 @@ export class IndexingStateManager {
 
     this.clearStartupIndexingTimeout();
 
+    this.changes.clear();
+    this.queuedCharacters = 0;
     this.indexingQueue.clear();
     this.removalQueue.clear();
 

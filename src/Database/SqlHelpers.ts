@@ -8,7 +8,7 @@ export interface SqlStatement {
 }
 
 interface SqlRunner {
-  run(sql: string, params?: SqlParam[]): Promise<number>;
+  run(sql: string, params?: SqlParam[], reuseStatement?: boolean): Promise<number>;
 }
 
 interface SqlReader {
@@ -26,15 +26,15 @@ export async function insertRowsChunked(
   buildInsertSql: (placeholders: string) => string,
   paramRows: Iterable<readonly SqlParam[]>,
   columnCount: number,
-  options: { maxRows?: number; maxBytes?: number } = {},
+  options: { maxRows?: number; maxBytes?: number; placeholder?: string } = {},
 ): Promise<void> {
-  const rowPlaceholder = `(${Array.from({ length: columnCount }, () => '?').join(', ')})`;
+  const rowPlaceholder = options.placeholder ?? `(${Array.from({ length: columnCount }, () => '?').join(', ')})`;
   const maxRows = sqlInsertBatchSize(columnCount, options.maxRows), maxBytes = options.maxBytes ?? 1024 * 1024;
   let params: SqlParam[] = [], rows = 0, bytes = 0;
 
   const flush = async () => {
     if (!rows) return;
-    await database.run(buildInsertSql(Array(rows).fill(rowPlaceholder).join(', ')), params);
+    await database.run(buildInsertSql(Array(rows).fill(rowPlaceholder).join(', ')), params, rows === maxRows);
     params = []; rows = 0; bytes = 0;
   };
 

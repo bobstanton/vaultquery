@@ -1,3 +1,5 @@
+import { isValidIsoDate } from '../utils/DateDisplay';
+import { setTooltip } from 'obsidian';
 import { INFO_MESSAGES } from '../utils/ErrorMessages';
 import type { Calendar, CalendarOptions, EventClickArg, EventInput, EventMountArg, PluginDef } from '@fullcalendar/core';
 import type { RenderContext } from './BaseRenderer';
@@ -52,8 +54,6 @@ interface CalendarInstance {
   resizeObserver?: ResizeObserver;
   intersectionObserver?: IntersectionObserver;
   animationFrames: number[];
-  retryTimeout?: number;
-  sizeRetryCount: number;
   responsiveConfig: ResponsiveCalendarConfig;
   isMobileLayout: boolean | null;
   lastDesktopView: string | null;
@@ -111,7 +111,6 @@ export class CalendarRenderer {
   private static readonly MOBILE_TIME_GRID_WEEK_VIEW = 'vaultqueryMobileTimeGridWeek';
   private static readonly MOBILE_TIME_GRID_DAY_VIEW = 'vaultqueryMobileTimeGridDay';
   private static readonly MOBILE_BREAKPOINT_PX = 720;
-  private static readonly MAX_HIDDEN_SIZE_RETRIES = 20;
 
   static parseConfig(options?: Record<string, unknown>): CalendarConfig {
     const config: CalendarConfig = {};
@@ -197,8 +196,6 @@ export class CalendarRenderer {
     const instance: CalendarInstance = {
       calendar,
       animationFrames: [],
-      retryTimeout: undefined,
-      sizeRetryCount: 0,
       responsiveConfig,
       isMobileLayout: null,
       lastDesktopView: null,
@@ -277,7 +274,7 @@ export class CalendarRenderer {
     return events;
   }
 
-  private static createCalendarOptions(events: CalendarEvent[], config: CalendarConfig, openFile: (path: string) => void, root: HTMLElement, calendarRef: CalendarReference, plugins: PluginDef[]): { options: CalendarOptions; responsiveConfig: ResponsiveCalendarConfig } {
+  private static createCalendarOptions(events: CalendarEvent[], config: CalendarConfig, openFile: RenderContext['openFile'], root: Pick<HTMLElement, 'dataset'>, calendarRef: CalendarReference, plugins: PluginDef[]): { options: CalendarOptions; responsiveConfig: ResponsiveCalendarConfig } {
     const initialDate = this.resolveInitialDate(config.initialDate, events);
     const desktopMonthViewName = config.visibleWeeks ? this.VISIBLE_WEEKS_VIEW : 'dayGridMonth';
 
@@ -407,16 +404,15 @@ export class CalendarRenderer {
       eventOrder: events.some((e) => e.sortOrder !== undefined)
         ? 'order,start,-duration,allDay,title'
         : 'start,-duration,allDay,title',
-      dayMaxEvents: config.dayMaxEvents ?? true,
+      dayMaxEvents: config.dayMaxEvents ?? (config.dayMaxEventRows === undefined),
       moreLinkClick: 'popover',
       navLinks: false,
-      height: config.height ?? 'auto',
+      height: config.height ?? (config.contentHeight || config.aspectRatio ? undefined : 'auto'),
       fixedWeekCount: false,
       showNonCurrentDates: true,
       displayEventTime: hasTimedEvents,
       eventClick: (info) => this.handleEventClick(info, openFile),
-      eventDidMount: (info) => this.handleEventDidMount(info),
-      eventWillUnmount: (info) => this.hideTooltip(info.el),
+      eventDidMount: (info) => this.handleEventDidMount(info, openFile),
       viewDidMount: ({ view }) => {
         root.dataset.vaultqueryCalendarView = view.type;
       },
@@ -469,26 +465,7 @@ export class CalendarRenderer {
       this.applyResponsiveLayout(root, instance);
       instance.calendar.updateSize();
 
-      if (root.offsetWidth === 0) {
-        if (instance.sizeRetryCount >= this.MAX_HIDDEN_SIZE_RETRIES) {
-          return;
-        }
-
-        instance.sizeRetryCount++;
-
-        instance.retryTimeout = win.setTimeout(() => {
-          instance.retryTimeout = undefined;
-
-          if (root.isConnected && this.instances.get(container) === instance) {
-            this.scheduleCalendarSizeUpdate(container, root, instance);
-          }
-        }, 500);
-
-        return;
-      }
-
-      instance.sizeRetryCount = 0;
-      root.removeClass('vaultquery-calendar-initializing');
+      if (root.offsetWidth > 0) root.removeClass('vaultquery-calendar-initializing');
     };
 
     const rafId = win.requestAnimationFrame(update);
@@ -504,11 +481,6 @@ export class CalendarRenderer {
     }
 
     instance.animationFrames = [];
-
-    if (instance.retryTimeout !== undefined) {
-      win.clearTimeout(instance.retryTimeout);
-      instance.retryTimeout = undefined;
-    }
   }
 
   private static parseInitialView(value: string): CalendarConfig['initialView'] {
@@ -717,7 +689,7 @@ export class CalendarRenderer {
     return eventInput;
   }
 
-  private static handleEventClick(info: EventClickArg, openFile: (path: string) => void): void {
+  private static handleEventClick(info: EventClickArg, openFile: RenderContext['openFile']): void {
     info.jsEvent.preventDefault();
 
     const path = typeof info.event.extendedProps.path === 'string'
@@ -728,10 +700,10 @@ export class CalendarRenderer {
       return;
     }
 
-    openFile(path);
+    openFile(path, info.jsEvent);
   }
 
-  private static handleEventDidMount(info: EventMountArg): void {
+  private static handleEventDidMount(info: EventMountArg, openFile: RenderContext['openFile']): void {
     const textColor = typeof info.event.extendedProps.textColor === 'string'
       ? info.event.extendedProps.textColor
       : null;
@@ -750,91 +722,10 @@ export class CalendarRenderer {
 
     info.el.removeAttribute('title');
     info.el.setAttribute('aria-label', tooltip);
-    info.el.dataset.vaultqueryCalendarTooltip = tooltip;
+    setTooltip(info.el, tooltip);
+    const path: unknown = info.event.extendedProps.path;
 
-    const win = info.el.ownerDocument.defaultView ?? activeWindow;
-    let showTimeout: number | null = null;
-
-    const show = () => {
-      if (showTimeout) {
-        win.clearTimeout(showTimeout);
-      }
-
-      showTimeout = win.setTimeout(() => {
-        this.showTooltip(info.el, tooltip);
-      }, 80);
-    };
-
-    const hide = () => {
-      if (showTimeout) {
-        win.clearTimeout(showTimeout);
-        showTimeout = null;
-      }
-
-      this.hideTooltip(info.el);
-    };
-
-    const reposition = () => {
-      this.positionTooltip(info.el);
-    };
-
-    info.el.addEventListener('mouseenter', show);
-    info.el.addEventListener('mouseleave', hide);
-    info.el.addEventListener('focus', show);
-    info.el.addEventListener('blur', hide);
-    info.el.addEventListener('mousemove', reposition);
-  }
-
-  private static showTooltip(anchor: HTMLElement, text: string): void {
-    const doc = anchor.ownerDocument;
-    const existing = doc.querySelector<HTMLElement>('.vaultquery-calendar-tooltip');
-
-    existing?.remove();
-
-    const tooltip = doc.body.createDiv();
-
-    tooltip.className = 'vaultquery-calendar-tooltip';
-    tooltip.textContent = text;
-    tooltip.setAttribute('role', 'tooltip');
-    doc.body.appendChild(tooltip);
-    anchor.dataset.vaultqueryCalendarTooltipVisible = 'true';
-    this.positionTooltip(anchor, tooltip);
-  }
-
-  private static hideTooltip(anchor: HTMLElement): void {
-    delete anchor.dataset.vaultqueryCalendarTooltipVisible;
-    anchor.ownerDocument.querySelector('.vaultquery-calendar-tooltip')?.remove();
-  }
-
-  private static positionTooltip(anchor: HTMLElement, tooltip?: HTMLElement | null): void {
-    if (anchor.dataset.vaultqueryCalendarTooltipVisible !== 'true') {
-      return;
-    }
-
-    const doc = anchor.ownerDocument;
-    const tooltipEl = tooltip ?? doc.querySelector<HTMLElement>('.vaultquery-calendar-tooltip');
-    const win = doc.defaultView;
-
-    if (!tooltipEl || !win) {
-      return;
-    }
-
-    const rect = anchor.getBoundingClientRect();
-    const tooltipRect = tooltipEl.getBoundingClientRect();
-    const gap = 8;
-    const margin = 8;
-    const maxLeft = win.innerWidth - tooltipRect.width - margin;
-
-    const top = rect.top >= tooltipRect.height + gap + margin
-      ? rect.top - tooltipRect.height - gap
-      : rect.bottom + gap;
-
-    const left = Math.min(Math.max(rect.left, margin), Math.max(margin, maxLeft));
-
-    tooltipEl.setCssProps({
-      '--vaultquery-calendar-tooltip-left': `${left}px`,
-      '--vaultquery-calendar-tooltip-top': `${Math.min(Math.max(top, margin), win.innerHeight - tooltipRect.height - margin)}px`,
-    });
+    if (typeof path === 'string' && path) info.el.addEventListener('mouseenter', event => openFile.hover?.(path, event, info.el));
   }
 
   private static resolveFieldName(availableColumns: string[], defaultNames: readonly string[]): string | undefined {
@@ -895,7 +786,7 @@ export class CalendarRenderer {
     }
 
     if (/^\d{4}-\d{2}-\d{2}$/.test(stringValue)) {
-      return this.isValidIsoDate(stringValue)
+      return isValidIsoDate(stringValue)
         ? { value: stringValue, date: stringValue, hasTime: false }
         : null;
     }
@@ -906,7 +797,7 @@ export class CalendarRenderer {
 
     const isoDateTimeMatch = stringValue.match(/^(\d{4}-\d{2}-\d{2})([T\s]\d{2}:\d{2}(?::\d{2})?)?/);
 
-    if (isoDateTimeMatch && this.isValidIsoDate(isoDateTimeMatch[1])) {
+    if (isoDateTimeMatch && isValidIsoDate(isoDateTimeMatch[1])) {
       const parsedIso = new Date(stringValue);
 
       if (!Number.isNaN(parsedIso.getTime())) {
@@ -968,13 +859,6 @@ export class CalendarRenderer {
     date.setDate(date.getDate() + days);
 
     return this.formatDate(date);
-  }
-
-  private static isValidIsoDate(value: string): boolean {
-    const [year, month, day] = value.split('-').map(Number);
-    const date = new Date(year, month - 1, day);
-
-    return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
   }
 
   private static toDisplayString(value: unknown, fallback: string): string {
@@ -1115,7 +999,6 @@ export class CalendarRenderer {
     existing.resizeObserver?.disconnect();
     existing.intersectionObserver?.disconnect();
     this.clearScheduledCalendarSizeUpdates(container, existing);
-    container.ownerDocument.querySelector('.vaultquery-calendar-tooltip')?.remove();
 
     this.instances.delete(container);
   }

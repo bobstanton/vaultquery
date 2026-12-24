@@ -1,3 +1,4 @@
+import { EARTH_RADIUS_KM, KM_PER_MILE, radiusKm, validPoint } from './GeoRadius';
 import type { Database } from 'sql.js';
 import { processEscapeSequences } from '../utils/StringUtils';
 import { convertDistance, parseNumber } from '../utils/MeasurementUtils';
@@ -252,9 +253,8 @@ export class SharedSQLFunctions {
     }
 
     // Calculate day of year
-    const startOfYear = new Date(year, 0, 1);
-    const diffMs = date.getTime() - startOfYear.getTime();
-    const dayOfYear = Math.floor(diffMs / (1000 * 60 * 60 * 24)) + 1;
+    const diffMs = Date.UTC(year, month - 1, day) - Date.UTC(year, 0, 1);
+    const dayOfYear = diffMs / 86_400_000 + 1;
 
     // Escape literal %% to a private-use sentinel so the directive replacements
     // below don't see it, then restore it to a single % at the end. (A
@@ -293,11 +293,30 @@ export class SharedSQLFunctions {
       return coords ? coords.lng : null;
     });
 
+    for (const name of ['geo_within_radius_km', 'geo_within_radius_mi', 'geo_within_radius']) {
+      const unit = name.endsWith('_mi') ? 'mi' : 'km';
+      let lastRadius: string | undefined;
+      let lastKm: number | null = null;
+
+      db.create_function(name, (lat: number, lng: number, centerLat: number, centerLng: number, radius: unknown) => {
+        const km = typeof radius === 'string' && radius === lastRadius ? lastKm : radiusKm(radius, unit);
+
+        if (typeof radius === 'string' && radius !== lastRadius) {
+          lastRadius = radius;
+          lastKm = km;
+        }
+
+        if (km === null || !validPoint(lat, lng) || !validPoint(centerLat, centerLng)) return 0;
+
+        return this.haversineDistance(lat, lng, centerLat, centerLng) <= km ? 1 : 0;
+      });
+    }
+
     db.create_function('geo_distance_mi', (lat1: number, lng1: number, lat2: number, lng2: number) => {
       if (lat1 == null || lng1 == null || lat2 == null || lng2 == null) return null;
       const km = this.haversineDistance(lat1, lng1, lat2, lng2);
 
-      return km * 0.621371; // Convert km to miles
+      return km / KM_PER_MILE;
     });
 
     db.create_function('geo_distance_km', (lat1: number, lng1: number, lat2: number, lng2: number) => {
@@ -332,7 +351,6 @@ export class SharedSQLFunctions {
   }
 
   protected static haversineDistance(lat1: number, lng1: number, lat2: number, lng2: number): number {
-    const R = 6371; // Earth's radius in kilometers
     const dLat = (lat2 - lat1) * Math.PI / 180;
     const dLng = (lng2 - lng1) * Math.PI / 180;
 
@@ -341,8 +359,8 @@ export class SharedSQLFunctions {
       Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
       Math.sin(dLng / 2) * Math.sin(dLng / 2);
 
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
 
-    return R * c;
+    return EARTH_RADIUS_KM * c;
   }
 }

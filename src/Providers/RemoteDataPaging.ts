@@ -1,6 +1,6 @@
 import { appendAll } from '../utils/ArrayUtils';
 import { parseCsv, serializeCsv } from '../Tabular/CsvCodec';
-import { pagedJsonDocument, readJsonRows, type JsonValue } from '../Tabular/JsonCodec';
+import { jsonProperty, pagedJsonDocument, readJsonRows, type JsonValue } from '../Tabular/JsonCodec';
 import { decodeDataFileText } from '../Tabular/TabularByteDecoder';
 import { checkDataFileSize, dataFileUtf8ByteLength } from '../Tabular/TabularLimits';
 import type { CsvFormat, DataFileFormat, TabularDocument, TabularParseLimits, TabularParseOptions, TabularValue } from '../Tabular/TabularTypes';
@@ -54,12 +54,8 @@ export function withQueryParameter(url: string, name: string, value: string): st
   return parsed.href;
 }
 
-function nextCursor(root: unknown, path: string): string | undefined {
-  let value: unknown = root;
-
-  for (const key of path.split('.')) {
-    value = value !== null && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, key) ? Reflect.get(value, key) : undefined;
-  }
+function nextCursor(root: JsonValue, path: string): string | undefined {
+  const value = jsonProperty(root, path);
 
   if (value === undefined || value === null || value === '' || value === false) return undefined;
   if (typeof value !== 'string' && typeof value !== 'number') throw new Error(`Remote paging next property ${path} must hold text or a number.`);
@@ -69,7 +65,7 @@ function nextCursor(root: unknown, path: string): string | undefined {
 
 interface PageRows {
   count: number;
-  root?: unknown;
+  root?: JsonValue;
 }
 
 function pageCollector(format: DataFileFormat, table: string, limits: TabularParseLimits, options: TabularParseOptions) {
@@ -134,7 +130,7 @@ export async function downloadRemotePages(url: string, paging: RemotePaging, for
     rows += count;
 
     if (paging.kind === 'cursor') {
-      const next = nextCursor(root, paging.next);
+      const next = nextCursor(root ?? null, paging.next);
 
       if (next === undefined) break;
       if (cursors.has(next)) throw new Error('Remote paging returned the same cursor twice.');

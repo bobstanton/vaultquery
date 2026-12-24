@@ -1,9 +1,7 @@
 import { ContentLocationService } from '../Services/ContentLocationService';
-import { TASK_PRIORITY_EMOJIS, TASK_DATE_REGEXES, TASK_RECURRENCE_TERMINATORS, TASK_ON_COMPLETION_REGEX, TASK_ID_REGEX, TASK_DEPENDS_ON_REGEX, TASK_TAGS_REGEX } from '../utils/TaskMetadataParser';
+import { extractTaskMetadata, TASK_PRIORITY_EMOJIS, TASK_DATE_REGEXES, TASK_RECURRENCE_TERMINATORS, TASK_ON_COMPLETION_REGEX, TASK_ID_REGEX, TASK_DEPENDS_ON_REGEX, TASK_TAGS_REGEX } from '../utils/TaskMetadataParser';
 import type { TaskRow, EntityPlanResult, EntityPlannerContext } from './types';
 import { getBlockIdSuffix, planLineEntityEdits } from './types';
-
-interface TaskStyle { bullet: "-" | "*" | "+"; indent: string; }
 
 function globalStrip(re: RegExp): RegExp {
   return new RegExp(re.source, `g${re.flags}`);
@@ -41,12 +39,6 @@ export class TaskEditPlanner {
     });
   }
 
-  private parseTaskStyle(existing: string): TaskStyle {
-    const parsed = ContentLocationService.parseTaskLine(existing);
-
-    return { indent: parsed?.indent ?? "", bullet: parsed?.bullet ?? "-" };
-  }
-
   public static getTaskCheckbox(status: TaskRow['status'], completed: boolean): string {
     const requested = status ? ContentLocationService.statusToCheckbox(status) : completed ? 'x' : ' ';
 
@@ -56,12 +48,29 @@ export class TaskEditPlanner {
   }
 
   public emitTaskLine(base: TaskRow, completed: boolean, existing?: string): string {
-    const style = existing ? this.parseTaskStyle(existing) : { indent: "", bullet: "-" as const };
-    const blockIdSuffix = getBlockIdSuffix(base.block_id, existing);
+    const style = existing && ContentLocationService.parseTaskLine(existing);
+    const prefix = style ? style.indent + style.bullet + style.markerSpacing : '- ';
+    const spacing = style && style.spacing ? style.spacing : ' ';
 
     const checkbox = TaskEditPlanner.getTaskCheckbox(base.status, completed);
     const box = `[${checkbox}]`;
 
+    return `${prefix}${box}${spacing}${TaskEditPlanner.taskBody(base, checkbox, existing)}`;
+  }
+
+  public static replaceTaskText(existing: string, task_text: string, checkbox: string): string {
+    const metadata = extractTaskMetadata(existing.replace(/\s+\^[\w-]+\s*$/, ''));
+
+    return this.taskBody({
+      task_text, priority: metadata.priority, tags: metadata.tags, recurrence: metadata.recurrence,
+      created_date: metadata.createdDate, scheduled_date: metadata.scheduledDate, start_date: metadata.startDate,
+      due_date: metadata.dueDate, done_date: metadata.doneDate, cancelled_date: metadata.canceledDate,
+      on_completion: metadata.onCompletion, task_id: metadata.taskId, depends_on: metadata.dependsOn,
+    }, checkbox.toLowerCase(), existing);
+  }
+
+  private static taskBody(base: Partial<TaskRow>, checkbox: string, existing?: string): string {
+    const blockIdSuffix = getBlockIdSuffix(base.block_id, existing);
     let text = base.task_text ?? "";
 
     for (const pattern of TASK_TEXT_STRIP_PATTERNS) {
@@ -106,6 +115,6 @@ export class TaskEditPlanner {
 
     const fullText = parts.filter(p => p).join(' ');
 
-    return `${style.indent}${style.bullet} ${box} ${fullText}${blockIdSuffix}`;
+    return fullText + blockIdSuffix;
   }
 }

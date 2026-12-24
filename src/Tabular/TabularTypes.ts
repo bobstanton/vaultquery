@@ -7,7 +7,16 @@ export interface CsvFormat {
   readonly terminalNewline: boolean;
 }
 
+export interface JsonArrayView {
+  readonly steps: string[][];
+  readonly wrapper?: boolean;
+  readonly suffix?: number;
+  readonly fields: string[];
+}
+
 export interface JsonFormat {
+  readonly arrays?: JsonArrayView[];
+  readonly single?: boolean;
   readonly kind: 'json';
   readonly bom: boolean;
   readonly indent: string;
@@ -39,7 +48,11 @@ export function isTabularFormat(value: unknown): value is TabularFormat {
   if (!isObject(value) || typeof value.bom !== 'boolean' || typeof value.terminalNewline !== 'boolean' || (value.newline !== '\n' && value.newline !== '\r\n')) return false;
   if (value.kind === 'csv') return true;
 
-  return value.kind === 'json' && typeof value.indent === 'string' && (value.root === null || typeof value.root === 'string') && typeof value.scalarRows === 'boolean' && typeof value.unsafeIntegers === 'boolean';
+  const strings = (keys: unknown): boolean => Array.isArray(keys) && keys.every(key => typeof key === 'string' && !key.includes('\0'));
+
+  return value.kind === 'json' && (value.arrays === undefined || (Array.isArray(value.arrays) && value.arrays.every(view =>
+    isObject(view) && (view.suffix === undefined || Number.isSafeInteger(view.suffix)) && strings(view.fields) && Array.isArray(view.steps) && view.steps.length && view.steps.every(strings) && Array.isArray(view.steps[0]) && view.steps[0].length)))
+    && typeof value.indent === 'string' && (value.root === null || typeof value.root === 'string') && typeof value.scalarRows === 'boolean' && typeof value.unsafeIntegers === 'boolean';
 }
 
 export type TabularValue = string | number | null;
@@ -54,6 +67,7 @@ export interface TabularDocument<Format extends TabularFormat = TabularFormat> {
   readonly format: Format;
   readonly source: string;
   readonly sourceBytes: number;
+  readonly wrapper?: string;
 }
 
 export interface TabularParseLimits {

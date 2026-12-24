@@ -1,4 +1,4 @@
-import { App, PluginSettingTab } from 'obsidian';
+import { App, Notice, PluginSettingTab } from 'obsidian';
 import type { Setting, SettingDefinitionItem, SettingDefinitionPage, SettingGroupItem } from 'obsidian';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import { IndexingStatsModal } from '../Modals/IndexingStatsModal';
@@ -75,7 +75,7 @@ function rootControl<K extends keyof ExternalRoot>(field: K, fallback: unknown, 
   };
 }
 
-function integerControl(key: 'maxFileSizeKB' | 'inlineButtonDebounceMs' | 'viewPreviewLimit', min: number): ControlAccessor {
+function integerControl(key: 'maxFileSizeKB' | 'providerStorageLimitMiB' | 'inlineButtonDebounceMs' | 'viewPreviewLimit', min: number): ControlAccessor {
   return {
     get: settings => settings[key],
     set: (settings, value) => { settings[key] = Math.trunc(Number(value)); },
@@ -108,7 +108,7 @@ const PREFIX_CONTROLS: [string, ControlAccessor][] = [
   [EXTERNAL_ROOT_MINUTES_PREFIX, rootControl('refreshMinutes', DEFAULT_REFRESH_MINUTES, normalizeRefreshMinutes)],
 ];
 
-const TOGGLE_KEYS: readonly BooleanSettingKey[] = ['allowDeleteNotes', 'allowWriteOperations', 'autoRefreshOnIndexChange', 'backgroundIndexing', 'checkForUpdates', 'enableCli', 'enableCliWriteOperations', 'enableDataFileReads', 'enableDynamicTableViews', 'enableInlineButtons', 'enableJavaScriptFunctions', 'enableJavaScriptRendering', 'enableRemoteDataReads', 'enableThirdPartyProviderTables', 'enableTriggers', 'indexImageMetadata', 'workerQueries'];
+const TOGGLE_KEYS: readonly BooleanSettingKey[] = ['allowDeleteNotes', 'allowAttachedDatabaseWrites', 'allowWriteOperations', 'autoRefreshOnIndexChange', 'backgroundIndexing', 'checkForUpdates', 'enableCli', 'enableCliWriteOperations', 'csvViewer', 'jsonViewer', 'sqliteViewer', 'enableDataFileReads', 'enableDynamicTableViews', 'enableInlineButtons', 'enableJavaScriptFunctions', 'enableJavaScriptRendering', 'enableAttachedDatabases', 'enableRemoteDataReads', 'enableThirdPartyProviderTables', 'enableTriggers', 'indexImageMetadata', 'enableExifKit', 'workerQueries'];
 
 const KEY_CONTROLS: Record<string, ControlAccessor> = {
   ...Object.fromEntries(TOGGLE_KEYS.map(key => [key, toggleControl(key)])),
@@ -116,6 +116,7 @@ const KEY_CONTROLS: Record<string, ControlAccessor> = {
     get: settings => settings.otherFileContentExtensions.join(', '),
     set: (settings, value) => { settings.otherFileContentExtensions = normalizeFileExtensions(String(value).split(',')); },
   },
+  providerStorageLimitMiB: integerControl('providerStorageLimitMiB', 1),
   maxFileSizeKB: integerControl('maxFileSizeKB', 1),
   inlineButtonDebounceMs: integerControl('inlineButtonDebounceMs', 0),
   viewPreviewLimit: integerControl('viewPreviewLimit', 0),
@@ -143,8 +144,8 @@ function resolveControl(key: string): { control: ControlAccessor; id: string } {
   return { control, id: key };
 }
 
-const REINDEX_KEYS = new Set(['maxFileSizeKB', 'enableDynamicTableViews', 'enableJavaScriptFunctions', 'enableThirdPartyProviderTables', 'enableRemoteDataReads']);
-const UPDATE_KEYS = new Set(['indexingInterval', 'feature:indexContent', 'feature:indexTables', 'allowWriteOperations', 'enableDataFileReads', 'enableInlineButtons', 'enableCli', 'enableCliWriteOperations', 'wasmSource', 'llmEnabled', 'llmAllowWriteOperations']);
+const REINDEX_KEYS = new Set(['maxFileSizeKB', 'enableDynamicTableViews', 'enableJavaScriptFunctions', 'enableThirdPartyProviderTables', 'enableAttachedDatabases', 'enableRemoteDataReads']);
+const UPDATE_KEYS = new Set(['indexingInterval', 'feature:indexContent', 'feature:indexTables', 'allowWriteOperations', 'allowAttachedDatabaseWrites', 'enableDataFileReads', 'enableInlineButtons', 'enableCli', 'enableCliWriteOperations', 'wasmSource', 'llmEnabled', 'llmAllowWriteOperations']);
 
 interface SettingsUiState {
   settings: VaultQuerySettings;
@@ -205,26 +206,63 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           items: [
             {
               name: 'Indexing mode',
-              desc: 'Choose when to index notes. Real-time keeps the index always up-to-date, startup indexes once when the app starts, and manual requires clicking the "Rebuild index" button below.',
+              desc: 'When to update the note index.',
               control: {
                 type: 'dropdown',
                 key: 'indexingInterval',
-                options: { realtime: 'Real-time', startup: 'On startup only', manual: 'Manual only' },
+                options: { realtime: 'Real-time (as notes change)', startup: 'On startup only', manual: 'Manual (Rebuild index)' },
               },
             },
             {
               name: 'Maximum file size (KB)',
               aliases: ['Maximum file size'],
-              desc: 'Maximum file size for Markdown and other-file content indexing. Default is 1000 KB.',
+              desc: 'Size limit for indexing the contents of notes and other files.',
               control: { type: 'number', key: 'maxFileSizeKB', placeholder: '1000', min: 1 },
             },
             {
               name: 'Database storage',
-              desc: 'Disk storage saves the index between sessions. Memory storage rebuilds the index on startup.',
+              desc: 'Where to keep the vault index.',
               control: {
                 type: 'dropdown',
                 key: 'databaseStorage',
-                options: { disk: 'Disk storage (persistent)', memory: 'Memory storage (faster)' },
+                options: { disk: 'Disk (keep across restarts)', memory: 'Memory (rebuild on startup)' },
+              },
+            },
+            {
+              name: 'Maximum provider database size on disk (MiB)',
+              desc: 'The limit applies to each attached SQLite file and each provider database stored on disk, including indexes. Queries load the full database into memory.',
+              control: { type: 'number', key: 'providerStorageLimitMiB', min: 1 },
+            },
+            {
+              name: 'Provider disk storage',
+              desc: 'Deletes separately stored provider databases. Keeps the vault index. Queries or refreshes can recreate the files.',
+              render: setting => {
+                let confirmUntil = 0;
+
+                setting.addButton(button => button.setButtonText('Clear disk storage').onClick(async () => {
+                  if (Date.now() > confirmUntil) {
+                    confirmUntil = Date.now() + 5000;
+                    button.setButtonText('Confirm deletion');
+                    window.setTimeout(() => {
+                      button.setButtonText('Clear disk storage');
+                    }, 5000);
+
+                    return;
+                  }
+
+                  confirmUntil = 0;
+                  button.setDisabled(true);
+
+                  try {
+                    if (!this.plugin.api) throw new Error('Could not access the VaultQuery API.');
+                    await this.plugin.api.clearProviderDiskStorage();
+                    new Notice('Cleared provider disk storage for this vault.');
+                  } catch (error) {
+                    new Notice('Could not clear provider disk storage. ' + String(error));
+                  } finally {
+                    button.setButtonText('Clear disk storage').setDisabled(false);
+                  }
+                }));
               },
             },
             {
@@ -238,7 +276,7 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           type: 'group',
           heading: 'Metadata-only indexing',
           items: [
-            { name: '', desc: 'These features use Obsidian\'s metadata cache without loading the entire file.' },
+            { name: '', desc: 'These features use cached metadata without loading the entire file.' },
             {
               name: 'Index frontmatter',
               desc: 'Index frontmatter properties. Also creates a notes_with_properties view where each property key becomes a column.',
@@ -256,7 +294,7 @@ export class VaultQuerySettingTab extends PluginSettingTab {
             },
             {
               name: 'Index unresolved links',
-              desc: 'Index links Obsidian cannot resolve to a note.',
+              desc: 'Index links that do not resolve to a note.',
               control: { type: 'toggle', key: 'feature:indexUnresolvedLinks' },
             },
             {
@@ -266,12 +304,12 @@ export class VaultQuerySettingTab extends PluginSettingTab {
             },
             {
               name: 'Index blocks',
-              desc: 'Index Obsidian block IDs as queryable rows.',
+              desc: 'Index block IDs as queryable rows.',
               control: { type: 'toggle', key: 'feature:indexBlocks' },
             },
             {
               name: 'Index tags',
-              desc: 'Index hashtags found in notes.',
+              desc: 'Index frontmatter and inline tags. Use note_tags to count each note once per tag.',
               control: { type: 'toggle', key: 'feature:indexTags' },
             },
             {
@@ -314,9 +352,29 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           heading: 'Other files',
           items: [
             {
+              name: 'Open CSV files in VaultQuery',
+              desc: 'Requires a plugin reload.',
+              control: { type: 'toggle', key: 'csvViewer' },
+            },
+            {
+              name: 'Open JSON files in VaultQuery',
+              desc: 'Browse the tree or edit the source. Requires a plugin reload.',
+              control: { type: 'toggle', key: 'jsonViewer' },
+            },
+            {
+              name: 'Open SQLite files in VaultQuery',
+              desc: 'Inspect .sqlite, .sqlite3 and .db files read-only without attaching them. Requires a plugin reload.',
+              control: { type: 'toggle', key: 'sqliteViewer' },
+            },
+            {
               name: 'Index CSV and JSON files',
               desc: `Load CSV and JSON contents into tables for files sized up to ${settings.dataFileMaxSizeMiB} MiB`,
               control: { type: 'toggle', key: 'enableDataFileReads' },
+            },
+            {
+              name: 'Other databases',
+              desc: 'Allow notes and plugins to query any accessible SQLite file, including files outside the vault. External folder settings do not restrict access.',
+              control: { type: 'toggle', key: 'enableAttachedDatabases' },
             },
             {
               name: 'Remote CSV and JSON',
@@ -327,6 +385,11 @@ export class VaultQuerySettingTab extends PluginSettingTab {
               name: 'Index image metadata',
               desc: 'Index camera, date, and location details from images',
               control: { type: 'toggle', key: 'indexImageMetadata' },
+            },
+            {
+              name: 'Enable exifkit',
+              desc: 'Read Canon CR3 files and allow image metadata edits. Downloads exifkit on first use unless WASM source is set to Local only.',
+              control: { type: 'toggle', key: 'enableExifKit' },
             },
             {
               name: 'Index other file content',
@@ -363,20 +426,22 @@ export class VaultQuerySettingTab extends PluginSettingTab {
               },
               {
                 name: 'File types',
-                desc: 'Comma-separated file extensions, or * for all supported types',
-                control: { type: 'text', key: `${EXTERNAL_ROOT_EXTENSIONS_PREFIX}${index}`, placeholder: 'jpg, heic, csv or *' },
+                desc: 'File extensions to index, separated by commas',
+                control: { type: 'text', key: `${EXTERNAL_ROOT_EXTENSIONS_PREFIX}${index}`, placeholder: 'jpg, heic, csv or * for all supported types' },
               },
               {
                 name: 'Check for changes',
-                desc: this.external.watch
-                  ? 'When files change uses file notifications. On a schedule rescans at the configured interval.'
-                  : 'This device uses scheduled rescans for the When files change mode',
-                control: { type: 'dropdown', key: `${EXTERNAL_ROOT_REFRESH_PREFIX}${index}`, options: REFRESH_MODE_LABELS },
+                desc: 'When to rescan this folder.',
+                control: {
+                  type: 'dropdown',
+                  key: `${EXTERNAL_ROOT_REFRESH_PREFIX}${index}`,
+                  options: this.external.watch ? REFRESH_MODE_LABELS : { ...REFRESH_MODE_LABELS, watch: 'When files change (scheduled on this device)' },
+                },
               },
               {
                 name: 'Minutes between checks',
-                desc: 'Default: 15 minutes',
-                control: { type: 'number', key: `${EXTERNAL_ROOT_MINUTES_PREFIX}${index}`, min: 1, max: 1440,
+                desc: 'Interval between scheduled folder scans (1-1440 minutes).',
+                control: { type: 'number', key: `${EXTERNAL_ROOT_MINUTES_PREFIX}${index}`, placeholder: '15', min: 1, max: 1440,
                   disabled: () => this.scheduledRefresh(index) !== 'interval' },
               },
               {
@@ -415,10 +480,11 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           },
           items: [...settings.excludePatterns.keys()].map((index): SettingGroupItem => ({
             name: `Pattern ${index + 1}`,
-            desc: 'Files and folders matching these patterns will not be indexed. Use regular expressions like \\.tmp$ or ^temp/ or archive/',
+            desc: 'Regular expression matching files and folders to exclude from indexing.',
             control: {
               type: 'text',
               key: `${EXCLUDE_PATTERN_KEY_PREFIX}${index}`,
+              placeholder: '^temp/',
               validate: (value) => (this.isValidRegex(value) ? undefined : 'Invalid regular expression'),
             },
           })),
@@ -478,13 +544,13 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           items: [
             {
               name: 'Auto-refresh query results',
-              desc: 'Automatically refresh query results when indexed files change. Defaults to off; individual query blocks can override this with `config: autoRefresh: true` or `config: autoRefresh: false`.',
+              desc: 'Refresh results when indexed files change. Individual query blocks can override this setting.',
               control: { type: 'toggle', key: 'autoRefreshOnIndexChange' },
             },
             {
               name: 'View preview limit',
-              desc: 'Number of rows to show in vaultquery-view block previews. Set to 0 to disable previews.',
-              control: { type: 'number', key: 'viewPreviewLimit', placeholder: '10', min: 0 },
+              desc: 'Maximum rows shown in a view preview.',
+              control: { type: 'number', key: 'viewPreviewLimit', placeholder: '10 (0 disables previews)', min: 0 },
             },
             {
               name: 'Export folder',
@@ -518,7 +584,7 @@ export class VaultQuerySettingTab extends PluginSettingTab {
             },
             {
               name: 'Show generated query',
-              desc: 'Display the generated SQL and output configuration above its results or change preview. A block can override this with `config: showSql: true` or `config: showSql: false`.',
+              desc: 'Show generated SQL and output settings above results or change previews. Individual blocks can override this setting.',
               control: { type: 'toggle', key: 'llmShowSql' },
             },
             {
@@ -575,6 +641,11 @@ export class VaultQuerySettingTab extends PluginSettingTab {
               control: { type: 'toggle', key: 'allowWriteOperations', disabled: !isRealtimeIndexing },
             },
             {
+              name: 'Allow writes to attached databases',
+              desc: 'Allow INSERT, UPDATE and DELETE on attached SQLite files inside or outside the vault. Use standalone files with no other writers. Applying a preview replaces the whole database.',
+              control: { type: 'toggle', key: 'allowAttachedDatabaseWrites', disabled: !isRealtimeIndexing || !writeEnabled },
+            },
+            {
               name: 'Allow file deletion',
               aliases: ['File deletion'],
               desc: 'Allow DELETE FROM notes to delete files from the vault. This is a destructive operation. Files are moved to trash, not permanently deleted.',
@@ -589,12 +660,12 @@ export class VaultQuerySettingTab extends PluginSettingTab {
             {
               name: 'Enable inline buttons',
               aliases: ['Inline buttons'],
-              desc: 'Allow inline SQL buttons using the syntax `vq[Label]{SQL}`. Buttons execute SQL immediately without preview. SELECT queries copy results to clipboard. Requires "Enable write operations" to be on.',
+              desc: 'SQL buttons copy SELECT results or apply writes immediately. Insert and edit forms save on confirmation. Requires write operations.',
               control: { type: 'toggle', key: 'enableInlineButtons', disabled: !isRealtimeIndexing || !writeEnabled },
             },
             {
               name: 'Inline button debounce',
-              desc: 'Minimum time between button clicks in milliseconds. Increase if edits are being lost due to rapid button clicks. Default is 500ms.',
+              desc: 'Minimum time between button clicks in milliseconds.',
               control: { type: 'number', key: 'inlineButtonDebounceMs', placeholder: '500', min: 0, disabled: !isRealtimeIndexing || !writeEnabled || !settings.enableInlineButtons },
             },
           ],
@@ -638,13 +709,13 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           items: [
             {
               name: 'Enable CLI',
-              desc: 'Allow Obsidian CLI commands for VaultQuery. Enables `vaultquery:query` for read-only SQL queries.',
+              desc: 'Allow read-only SQL queries from the command line.',
               control: { type: 'toggle', key: 'enableCli' },
             },
             {
               name: 'Enable CLI write operations',
               aliases: ['CLI write operations'],
-              desc: 'Allow `vaultquery:query` to run INSERT, UPDATE, and DELETE statements from the Obsidian CLI. Requires CLI and write operations to be enabled.',
+              desc: 'Allow SQL changes from the command line. Requires command-line access and write operations.',
               control: { type: 'toggle', key: 'enableCliWriteOperations', disabled: !settings.enableCli || !isRealtimeIndexing || !writeEnabled },
             },
           ],
@@ -671,28 +742,28 @@ export class VaultQuerySettingTab extends PluginSettingTab {
       items: [
         {
           type: 'group',
-          heading: 'SQLite runtime',
+          heading: 'WebAssembly runtimes',
           items: [
             {
-              name: 'SQL.js WASM source',
-              desc: 'Auto uses a versioned local cache, then downloads the exact sql.js version used by this build from jsDelivr. Local only uses sql-wasm.wasm or a custom path without network access.',
+              name: 'WASM source',
+              desc: 'Load sql.js and exifkit from the plugin folder or download them when needed.',
               control: {
                 type: 'dropdown',
                 key: 'wasmSource',
-                options: { auto: 'Auto (local, then CDN)', local: 'Local only', cdn: 'CDN only' },
+                options: { auto: 'Auto (local cache, then download)', local: 'Local only (offline)', cdn: 'CDN only (download)' },
               },
             },
             {
               name: 'Cache WASM locally',
-              desc: 'After successful initialization, saves the downloaded binary under a filename containing its sql.js version.',
+              desc: 'Save a versioned copy of each downloaded runtime in the plugin folder.',
               visible: settings.wasm.source !== 'local',
               control: { type: 'toggle', key: 'wasmCacheLocally' },
             },
             {
-              name: 'Custom WASM path',
-              desc: 'Optional path to a WASM file matching this build. Empty uses the plugin folder. Absolute paths and vault-relative paths are supported.',
+              name: 'Custom sql.js WASM path',
+              desc: 'Absolute or vault-relative path to the sql.js WASM file.',
               visible: settings.wasm.source !== 'cdn',
-              control: { type: 'text', key: 'wasmCustomPath', placeholder: 'Leave empty for default' },
+              control: { type: 'text', key: 'wasmCustomPath', placeholder: 'Leave empty to use the plugin folder' },
             },
           ],
         },
@@ -702,7 +773,7 @@ export class VaultQuerySettingTab extends PluginSettingTab {
           items: [
             {
               name: 'Console log level',
-              desc: 'Controls which VaultQuery logs are written to the developer console. The copied debug log always includes all captured entries.',
+              desc: 'Which messages appear in the developer console. The copied debug log includes all captured entries.',
               control: {
                 type: 'dropdown',
                 key: 'consoleLogLevel',

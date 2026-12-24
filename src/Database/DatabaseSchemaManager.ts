@@ -1,6 +1,7 @@
 import type { Database } from 'sql.js';
 import { textValue } from './QueryValues';
-import { generateDynamicPropertiesView, generateNotePropertiesView, generateDynamicTableViews } from './DatabaseSchema';
+import { generateDynamicPropertiesView, generateNotePropertiesView, generateDynamicTableViews, MAX_PROPERTY_COLUMNS } from './DatabaseSchema';
+import { selectPropertyViewKeys } from '../utils/PropertyViewUtils';
 import { SQL_QUERIES, getViewColumnsPragma, processTableStructureResults } from './SchemaQueries';
 import { hashString } from '../utils/StringUtils';
 import type { TableStructure } from './DatabaseSchema';
@@ -44,23 +45,35 @@ export class DatabaseSchemaManager {
   }
 
   rebuildPropertiesView(): void {
+    const { keys, omittedColumns } = selectPropertyViewKeys(this.getPropertyKeyUsage(), MAX_PROPERTY_COLUMNS);
+
+    if (omittedColumns > 0) {
+      logger.warn(`Property views include the ${MAX_PROPERTY_COLUMNS} most-used property columns; ${omittedColumns} more are available through the properties table`);
+    }
+
+    this.beforeSchemaChange();
+    this.db.exec('SAVEPOINT vq_rebuild_properties_view');
+
     try {
-      const propertyKeys = this.getAllPropertyKeys();
-      const viewSQL = generateDynamicPropertiesView(propertyKeys);
-
-      this.beforeSchemaChange();
-      this.db.exec(viewSQL);
-      const notePropertiesSQL = generateNotePropertiesView(propertyKeys);
-
-      this.db.exec(notePropertiesSQL);
-      this.onPropertiesViewRebuilt?.();
+      this.db.exec(generateDynamicPropertiesView(keys));
+      this.db.exec(generateNotePropertiesView(keys));
+      this.db.exec('RELEASE vq_rebuild_properties_view');
     }
 
     catch (error) {
+      this.db.exec('ROLLBACK TO vq_rebuild_properties_view; RELEASE vq_rebuild_properties_view');
       logger.error('Error rebuilding properties view', error);
 
       throw error;
     }
+
+    this.onPropertiesViewRebuilt?.();
+  }
+
+  private getPropertyKeyUsage(): Array<{ key: string; notes: number }> {
+    const result = this.db.exec(SQL_QUERIES.GET_PROPERTY_KEY_USAGE);
+
+    return (result[0]?.values ?? []).map(row => ({ key: textValue(row[0]), notes: Number(row[1]) }));
   }
 
   discoverTableStructures(): TableStructure[] {

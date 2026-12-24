@@ -1,4 +1,9 @@
-import { MarkdownPostProcessorContext, MarkdownView, Plugin, debounce, loadPrism, Notice } from 'obsidian';
+import { Prec } from '@codemirror/state';
+import { registerFileView } from 'obsidian-file-view/pane';
+import { JsonFileView } from './Tabular/JsonFileView';
+import { SQLiteFileView } from './Database/SQLiteFileView';
+import { CsvFileView } from './Tabular/CsvFileView';
+import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Plugin, debounce, loadPrism, Notice } from 'obsidian';
 import { elapsedMs, moduleEvaluationStartedAt } from './utils/LoadTiming';
 import { checkForRelease } from 'obsidian-update-notice';
 import { subscribeAutocompleteSchemaChanges } from './utils/AutocompleteSchemaUtils';
@@ -27,8 +32,9 @@ import { ExamplesCodeBlockProcessor } from './CodeBlockProcessors/ExamplesCodeBl
 import { ApiGuideCodeBlockProcessor } from './CodeBlockProcessors/ApiGuideCodeBlockProcessor';
 import { TriggerCodeBlockProcessor } from './CodeBlockProcessors/TriggerCodeBlockProcessor';
 import { TriggerHelpCodeBlockProcessor } from './CodeBlockProcessors/TriggerHelpCodeBlockProcessor';
-import { sqlHighlightPlugin, disableAutoPairInVaultquery, vaultQueryEditorAttributesExtension } from './Editor/SqlHighlightExtension';
+import { sqlHighlightPlugin, disableAutoPairInVaultquery } from './Editor/SqlHighlightExtension';
 import { registerProviderDefinitionLanguage } from './Constants/EditorConstants';
+import { REMOTE_DATA_LANGUAGES } from './Constants/RemoteDataLanguages';
 import { createInlineButtonExtension, processReadingViewInlineButtons } from './Editor/InlineButtonExtension';
 import { createInlineQueryExtension, processReadingViewInlineQueries } from './Editor/InlineQueryExtension';
 import { createVaultQueryCompletionExtension } from './Editor/VaultQueryCompletionExtension';
@@ -40,6 +46,7 @@ import { isRecord } from './utils/TypeGuards';
 import * as chartHelp from './generated-help/vaultquery-chart-help.generated';
 import * as calendarHelp from './generated-help/vaultquery-calendar-help.generated';
 
+import 'obsidian-file-view/styles.css';
 import './styles.css';
 import './slickgrid-obsidian-theme.css';
 
@@ -99,8 +106,14 @@ export default class VaultQueryPlugin extends Plugin {
 
   public readonly indexingReadiness: IndexingReadiness = new IndexingReadiness(this);
   private registeredProviderBlockLanguages = new Set<string>();
-  private pendingProviderDefinitionBlocks: Array<{ language: string; source: string; el: HTMLElement; ctx: MarkdownPostProcessorContext }> = [];
-  private rerenderPreviewsAfterLanguageRegistration = debounce(() => this.rerenderMarkdownPreviews(), 100, true);
+  private readonly pendingProviderDefinitionBlocks = new Map<HTMLElement, { language: string; source: string; ctx: MarkdownPostProcessorContext }>();
+  private pendingPreviewLanguages = new Set<string>();
+  private rerenderPreviewsAfterLanguageRegistration = debounce(() => {
+    const languages = this.pendingPreviewLanguages;
+
+    this.pendingPreviewLanguages = new Set();
+    this.rerenderMarkdownPreviews(languages);
+  }, 100, true);
   private schemaEventRefs: EventRef[] = [];
   private loadedAt = 0;
   private settingsStatusRef?: EventRef;
@@ -121,6 +134,7 @@ export default class VaultQueryPlugin extends Plugin {
     normalizeSettings(this.settings);
     rootLogger.configure(this.settings.debugConsoleLogLevel);
 
+    await this.api?.updateTriggerSettings();
     const csvUpdate = this.api?.updateCsvSettings()
       .catch(error => rootLogger.error('CSV settings could not be applied', error));
 
@@ -269,15 +283,27 @@ export default class VaultQueryPlugin extends Plugin {
       const onloadStartedAt = performance.now();
 
       await this.loadSettings();
+
+      for (const [enabled, View, extensions] of [
+        [this.settings.csvViewer, CsvFileView, ['csv']],
+        [this.settings.jsonViewer, JsonFileView, ['json']],
+        [this.settings.sqliteViewer, SQLiteFileView, SQLiteFileView.extensions],
+      ] as const) {
+        if (!enabled) continue;
+        registerFileView(this, View.type, extensions, (leaf, accepts) => new View(leaf, this.settings, accepts), (extension, error) => {
+          logger.lifecycle.warn('Could not register viewer for .' + extension, error);
+          new Notice('VaultQuery could not register .' + extension + ' files.');
+        });
+      }
+
       const settingsLoadedAt = performance.now();
 
       this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.parameters.store.rename(oldPath, file.path)));
       this.registerEvent(this.app.vault.on('delete', file => this.parameters.store.delete(file.path)));
+      this.registerHoverLinkSource('vaultquery', { display: 'VaultQuery', defaultMod: true });
       this.registerEditorExtension(sqlHighlightPlugin);
-      this.registerEditorExtension(vaultQueryEditorAttributesExtension);
       this.registerEditorExtension(disableAutoPairInVaultquery);
-      this.registerEditorExtension(createInlineButtonExtension(this));
-      this.registerEditorExtension(createInlineQueryExtension(this));
+      this.registerEditorExtension(Prec.high([createInlineButtonExtension(this), createInlineQueryExtension(this)]));
       registerVaultQueryCliHandlers(this);
       const completion = createVaultQueryCompletionExtension(this);
 
@@ -319,12 +345,16 @@ export default class VaultQueryPlugin extends Plugin {
 
       this.registerCodeBlockProcessors();
 
-      for (const language of getDeclaredProviderBlockLanguages()) {
-        this.registerProviderDefinitionBlockLanguage(language);
+      this.declareProviderDefinitionBlockLanguages(['vaultquery-sqlite']);
+
+      if (this.settings.enableRemoteDataReads) {
+        this.declareProviderDefinitionBlockLanguages([...REMOTE_DATA_LANGUAGES]);
       }
 
+      this.declareProviderDefinitionBlockLanguages([...getDeclaredProviderBlockLanguages()]);
+
       this.registerMarkdownPostProcessor((element, context) => {
-        processReadingViewInlineQueries(this, element, context.sourcePath);
+        processReadingViewInlineQueries(this, element, context);
         processReadingViewInlineButtons(this, element, context.sourcePath);
       });
 
@@ -344,7 +374,7 @@ export default class VaultQueryPlugin extends Plugin {
 
     catch (error) {
       logger.lifecycle.error('Failed to load VaultQuery plugin', error);
-      new Notice('VaultQuery failed to load — see console', 8000);
+      new Notice('VaultQuery failed to load. See console.', 8000);
 
       throw error;
     }
@@ -430,7 +460,7 @@ export default class VaultQueryPlugin extends Plugin {
 
     catch (error) {
       logger.lifecycle.error('Failed to initialize plugin', error);
-      new Notice('VaultQuery failed to initialize — see console', 8000);
+      new Notice('VaultQuery failed to initialize. See console.', 8000);
     }
   }
 
@@ -448,10 +478,15 @@ export default class VaultQueryPlugin extends Plugin {
     void this.registerProviderDefinitionPrismLanguage(language);
 
     this.registerMarkdownCodeBlockProcessor(language, (source, el, ctx) => {
-      logger.provider.debug(`Provider definition code block processor fired: language=${language}, sourcePath=${ctx.sourcePath}, sourceLength=${source.length}`);
-
       if (!this.api) {
-        this.pendingProviderDefinitionBlocks.push({ language, source, el, ctx });
+        const block = { language, source, ctx };
+        const owner = new MarkdownRenderChild(el);
+
+        this.pendingProviderDefinitionBlocks.set(el, block);
+        owner.register(() => {
+          if (this.pendingProviderDefinitionBlocks.get(el) === block) this.pendingProviderDefinitionBlocks.delete(el);
+        });
+        ctx.addChild(owner);
 
         return;
       }
@@ -460,6 +495,7 @@ export default class VaultQueryPlugin extends Plugin {
     });
 
     if (this.app.workspace.layoutReady) {
+      this.pendingPreviewLanguages.add(language.toLowerCase());
       this.rerenderPreviewsAfterLanguageRegistration();
     }
   }
@@ -470,17 +506,25 @@ export default class VaultQueryPlugin extends Plugin {
     }
   }
 
-  private rerenderMarkdownPreviews(): void {
+  private rerenderMarkdownPreviews(languages?: ReadonlySet<string>): void {
     let rerendered = 0;
 
     for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
       if (leaf.view instanceof MarkdownView && leaf.view.getMode() === 'preview') {
+        if (languages) {
+          const view = leaf.view;
+          const fences = view.getViewData().matchAll(/(?:```+|~~~+)[ \t]*([^\s`~]+)/g);
+
+          if (![...fences].some(match => languages.has(match[1].toLowerCase()))
+            && ![...languages].some(language => view.containerEl.getElementsByClassName('language-' + language).length)) continue;
+        }
+
         leaf.view.previewMode.rerender(true);
         rerendered++;
       }
     }
 
-    logger.provider.debug(`Rerendered ${rerendered} markdown preview(s) after provider language registration`);
+    logger.provider.debug(`Rerendered ${rerendered} markdown preview(s)`);
   }
 
   private setupVisibilityHandler(): void {
@@ -492,6 +536,8 @@ export default class VaultQueryPlugin extends Plugin {
   }
 
   public onunload() {
+    this.pendingProviderDefinitionBlocks.clear();
+
     try {
       this.settingsReindexDebouncer.cancel();
       this.indexingReadiness.dispose();
@@ -539,6 +585,7 @@ export default class VaultQueryPlugin extends Plugin {
     this.schemaEventRefs.forEach(ref => this.api?.off(ref));
 
     this.schemaEventRefs = subscribeAutocompleteSchemaChanges(this.api, () => this.invalidateCompletionSchemaCache?.());
+    this.schemaEventRefs.push(this.api.on('database-changed', () => this.invalidateCompletionSchemaCache?.()));
   }
 
   private attachProviderIntegrationHooks(): void {
@@ -555,13 +602,14 @@ export default class VaultQueryPlugin extends Plugin {
     this.setupAutocompleteSchemaInvalidation();
     this.setupSettingsStatusUpdates();
 
-    const pendingBlocks = this.pendingProviderDefinitionBlocks;
+    if (this.pendingProviderDefinitionBlocks.size) {
+      logger.provider.debug('Rendering queued provider blocks', { count: this.pendingProviderDefinitionBlocks.size });
 
-    this.pendingProviderDefinitionBlocks = [];
+      for (const [el, block] of this.pendingProviderDefinitionBlocks) {
+        void this.api.renderTableProviderDefinitionBlock(block.language, block.source, el, block.ctx);
+      }
 
-    for (const block of pendingBlocks) {
-      logger.provider.debug(`Rendering provider definition block queued before API attach: language=${block.language}, sourcePath=${block.ctx.sourcePath}`);
-      void this.api.renderTableProviderDefinitionBlock(block.language, block.source, block.el, block.ctx);
+      this.pendingProviderDefinitionBlocks.clear();
     }
 
     this.providerTablesEnabled = this.settings.enableThirdPartyProviderTables;

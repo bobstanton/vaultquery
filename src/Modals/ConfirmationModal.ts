@@ -1,4 +1,5 @@
 import { App, Modal } from 'obsidian';
+import { modalButtons } from './ModalButtons';
 
 export class ConfirmationModal extends Modal {
   private message: string;
@@ -17,24 +18,10 @@ export class ConfirmationModal extends Modal {
 
     contentEl.createEl('p', { text: this.message });
 
-    const buttonContainer = contentEl.createDiv({ cls: 'vaultquery-confirmation-buttons' });
-
-    const confirmButton = buttonContainer.createEl('button', {
-      cls: 'mod-cta',
-      text: 'Confirm'
-    });
+    const confirmButton = modalButtons(this, 'Confirm');
 
     confirmButton.addEventListener('click', () => {
       this.resolvePromise(true);
-      this.close();
-    });
-
-    const cancelButton = buttonContainer.createEl('button', {
-      text: 'Cancel'
-    });
-
-    cancelButton.addEventListener('click', () => {
-      this.resolvePromise(false);
       this.close();
     });
 

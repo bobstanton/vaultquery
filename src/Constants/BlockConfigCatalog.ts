@@ -66,6 +66,12 @@ const CSS_SIZE_HINTS: ConfigValueSuggestion[] = [
   sampleValue('400', 'Pixels'),
 ];
 
+const RENDERER_VALUES: ConfigValueSuggestion[] = CHART_RENDERERS.map(label => ({
+  label,
+  type: 'enum',
+  detail: label === 'chartjs' ? 'Built-in chart library (default)' : 'Native charts in app version 1.15 or later',
+}));
+
 const SHARED_CONFIG_KEYS: ConfigKeyDefinition[] = [
   {
     key: 'autoRefresh',
@@ -74,13 +80,19 @@ const SHARED_CONFIG_KEYS: ConfigKeyDefinition[] = [
   },
   {
     key: 'queryParametersLayout',
-    detail: 'Defaults to horizontal',
-    values: enumValues('horizontal', 'vertical'),
+    detail: 'Arrangement of parameter controls',
+    values: [
+      { label: 'horizontal', detail: 'Arrange in a row (default)', type: 'enum' },
+      { label: 'vertical', detail: 'Stack one per line', type: 'enum' },
+    ],
   },
   {
     key: 'queryParametersCollapsed',
-    detail: 'Adds a collapse toggle to the parameter controls; true starts collapsed',
-    values: BOOLEAN_VALUES,
+    detail: 'Initial visibility of collapsible parameter controls',
+    values: [
+      { label: 'true', detail: 'Start collapsed', type: 'constant' },
+      { label: 'false', detail: 'Start expanded', type: 'constant' },
+    ],
   },
 ];
 
@@ -88,42 +100,66 @@ const MARKDOWN_COLUMNS_KEY: ConfigKeyDefinition = {
   key: 'markdown',
   detail: 'Columns to render as Markdown',
   values: [
-    { label: 'all', type: 'enum' },
+    { label: 'all', detail: 'Render every text column as Markdown', type: 'enum' },
   ],
+};
+
+const ALIGNMENT_KEY: ConfigKeyDefinition = {
+  key: 'alignment',
+  detail: 'Comma-separated alignments in displayed column order',
+  values: enumValues('left', 'center', 'right'),
 };
 
 const TABLE_CONFIG_KEYS: ConfigKeyDefinition[] = [
   MARKDOWN_COLUMNS_KEY,
-  { key: 'height', detail: 'Pixels or CSS size', values: CSS_SIZE_HINTS },
-  { key: 'minHeight', detail: 'Pixels or CSS size; applies to grids', values: CSS_SIZE_HINTS },
-  { key: 'maxHeight', detail: 'Pixels or CSS size; applies to grids', values: CSS_SIZE_HINTS },
+  ALIGNMENT_KEY,
+  { key: 'height', detail: 'Grid height in pixels or CSS units', values: CSS_SIZE_HINTS },
+  { key: 'minHeight', detail: 'Minimum grid height in pixels or CSS units', values: CSS_SIZE_HINTS },
+  { key: 'maxHeight', detail: 'Maximum grid height in pixels or CSS units', values: CSS_SIZE_HINTS },
   { key: 'group', detail: 'Group by these columns, outermost first' },
-  { key: 'tree', detail: 'Tree data: id column, then parent column' },
-  { key: 'totals', detail: 'Totals rows: count, sum, avg, min or max of a column, as sum(column)', values: [{ label: 'count', detail: 'Number of rows', type: 'function' }] },
+  { key: 'tree', detail: 'Row ID column followed by the parent ID column' },
+  {
+    key: 'totals',
+    detail: 'Calculations for group totals and the table footer',
+    values: [
+      { label: 'count', detail: 'Number of rows', type: 'function' },
+      { label: 'sum(column)', detail: 'Sum of numeric values', type: 'function' },
+      { label: 'avg(column)', detail: 'Mean of numeric values', type: 'function' },
+      { label: 'min(column)', detail: 'Smallest value', type: 'function' },
+      { label: 'max(column)', detail: 'Largest value', type: 'function' },
+    ],
+  },
+  { key: 'defaults', detail: 'Initial values for new rows' },
+  { key: 'fields', detail: 'Field types and choices. Append * to require a value.' },
   { key: 'pin', detail: 'Pin these columns to the left edge' },
   { key: 'widths', detail: 'Column widths in pixels, as column=pixels' },
+  {
+    key: 'editingMode',
+    detail: 'Whether cells are editable and when edits are saved',
+    values: [
+      { label: 'none', detail: 'Read-only (default)', type: 'enum' },
+      { label: 'apply', detail: 'Select Apply changes to save pending edits', type: 'enum' },
+      { label: 'realtime', detail: 'Save each edit when leaving the cell', type: 'enum' },
+    ],
+  },
   { key: 'filters', detail: 'Filter row under the column headers', values: BOOLEAN_VALUES },
 ];
 
 const MARKDOWN_CONFIG_KEYS: ConfigKeyDefinition[] = [
   MARKDOWN_COLUMNS_KEY,
+  ALIGNMENT_KEY,
   {
     key: 'columns',
     detail: 'Comma-separated column list, to reorder or limit the output columns',
     values: [sampleValue('title, path')],
-  },
-  {
-    key: 'alignment',
-    detail: 'Comma-separated column alignments, one per column',
-    values: enumValues('left', 'center', 'right'),
   },
 ];
 
 const CHART_CONFIG_KEYS: ConfigKeyDefinition[] = [
   {
     key: 'renderer',
-    detail: 'Chart.js by default; Pele requires Obsidian 1.15 or later and uses native chart features',
-    values: enumValues(...CHART_RENDERERS),
+    detail: 'How to draw the chart',
+    values: RENDERER_VALUES,
   },
   {
     key: 'type',
@@ -152,7 +188,7 @@ const CHART_CONFIG_KEYS: ConfigKeyDefinition[] = [
 const CALENDAR_CONFIG_KEYS: ConfigKeyDefinition[] = [
   {
     key: 'initialView',
-    detail: 'Defaults to month',
+    detail: 'Calendar view when the block opens',
     values: [
       { label: 'dayGridMonth', detail: 'Month (default)', type: 'enum' },
       { label: 'timeGridWeek', detail: 'Week', type: 'enum' },
@@ -164,11 +200,11 @@ const CALENDAR_CONFIG_KEYS: ConfigKeyDefinition[] = [
   },
   {
     key: 'initialDate',
-    detail: 'Defaults to the earliest event date',
+    detail: 'Date to display when the calendar opens',
     values: [
       { label: 'first', detail: 'Earliest event date (default)', type: 'enum' },
       { label: 'last', detail: 'The latest event date', type: 'enum' },
-      sampleValue('2026-01-01'),
+      sampleValue('2005-09-20'),
     ],
   },
   {
@@ -185,13 +221,20 @@ const CALENDAR_CONFIG_KEYS: ConfigKeyDefinition[] = [
   { key: 'expandRows', detail: 'Expand rows to fill the available height', values: BOOLEAN_VALUES },
   {
     key: 'firstDay',
-    detail: 'Week start day, 0 = Sunday through 6 = Saturday',
+    detail: 'First day of the week (0-6)',
     values: boundedIntegerValues('firstDay', (value) => WEEKDAY_NAMES[value]),
   },
-  { key: 'weekNumbers', detail: 'Hidden by default', values: BOOLEAN_VALUES },
+  {
+    key: 'weekNumbers',
+    detail: 'Show the week number beside each row',
+    values: [
+      { label: 'true', detail: 'Show week numbers', type: 'constant' },
+      { label: 'false', detail: 'Hide week numbers (default)', type: 'constant' },
+    ],
+  },
   {
     key: 'visibleWeeks',
-    detail: 'Weeks in the Month view (1-6); omit to show calendar months',
+    detail: 'Weeks shown in the month view (1-6)',
     values: boundedIntegerValues('visibleWeeks'),
   },
   {
@@ -206,7 +249,7 @@ const CALENDAR_CONFIG_KEYS: ConfigKeyDefinition[] = [
   },
   {
     key: 'dayMaxEvents',
-    detail: 'Maximum events per month cell; additional events appear in a popover',
+    detail: 'Maximum events per month cell before overflow into a popover',
     values: [
       { label: 'true', detail: 'Fit as many as the cell height allows', type: 'constant' },
       sampleValue('3'),
@@ -214,7 +257,7 @@ const CALENDAR_CONFIG_KEYS: ConfigKeyDefinition[] = [
   },
   {
     key: 'dayMaxEventRows',
-    detail: 'Maximum event rows per day-grid cell; additional events appear in a popover',
+    detail: 'Maximum event rows per day cell before overflow into a popover',
     values: [
       { label: 'true', detail: 'Fit as many as the cell height allows', type: 'constant' },
       sampleValue('4'),
@@ -250,9 +293,9 @@ const CALENDAR_CONFIG_KEYS: ConfigKeyDefinition[] = [
 const NATURAL_LANGUAGE_CONFIG_KEYS: ConfigKeyDefinition[] = [
   {
     key: 'output',
-    detail: 'auto selects the output from the request (default)',
+    detail: 'How to display query results',
     values: [
-      { label: 'auto', detail: 'Default', type: 'enum' },
+      { label: 'auto', detail: 'Choose from the request (default)', type: 'enum' },
       { label: 'table', detail: 'Interactive grid', type: 'enum' },
       { label: 'markdown', detail: 'Markdown table', type: 'enum' },
       ...enumValues('chart', 'calendar'),
@@ -264,27 +307,27 @@ const NATURAL_LANGUAGE_CONFIG_KEYS: ConfigKeyDefinition[] = [
     values: BOOLEAN_VALUES,
   },
   { key: 'type', detail: 'Applies to chart output', values: enumValues(...CHART_TYPES) },
-  { key: 'renderer', detail: 'Chart renderer; defaults to chartjs', values: enumValues(...CHART_RENDERERS) },
+  { key: 'renderer', detail: 'How to draw the chart', values: RENDERER_VALUES },
   { key: 'title', detail: 'Shown above chart output', values: [sampleValue('Tasks by status')] },
   { key: 'datasetLabel', detail: 'Shown in the chart legend', values: [sampleValue('Tasks')] },
   { key: 'xLabel', detail: 'Applies to bar, line, and scatter charts', values: [sampleValue('Date')] },
   { key: 'yLabel', detail: 'Applies to bar, line, and scatter charts', values: [sampleValue('Count')] },
-  { key: 'initialView', detail: 'Defaults to month', values: [{ label: 'month', detail: 'Default', type: 'enum' }, { label: 'week', type: 'enum' }, { label: 'day', type: 'enum' }] },
+  { key: 'initialView', detail: 'Calendar view when the block opens', values: [{ label: 'month', detail: 'Default', type: 'enum' }, { label: 'week', type: 'enum' }, { label: 'day', type: 'enum' }] },
   {
     key: 'initialDate',
-    detail: 'Defaults to the earliest event date',
+    detail: 'Date to display when the calendar opens',
     values: [
       { label: 'first', detail: 'Earliest event date (default)', type: 'enum' },
       { label: 'last', detail: 'The latest event date', type: 'enum' },
-      sampleValue('2026-01-01'),
+      sampleValue('2005-09-20'),
     ],
   },
   MARKDOWN_COLUMNS_KEY,
-  { key: 'columns', detail: 'Comma-separated names; limits and reorders Markdown columns', values: [sampleValue('title, path')] },
-  { key: 'alignment', detail: 'Comma-separated alignments, one per Markdown column', values: enumValues('left', 'center', 'right') },
-  { key: 'height', detail: 'Pixels or CSS size; applies to grids and calendars', values: CSS_SIZE_HINTS },
-  { key: 'minHeight', detail: 'Pixels or CSS size; applies to grids', values: CSS_SIZE_HINTS },
-  { key: 'maxHeight', detail: 'Pixels or CSS size; applies to grids', values: CSS_SIZE_HINTS },
+  ALIGNMENT_KEY,
+  { key: 'columns', detail: 'Displayed Markdown columns in order, separated by commas', values: [sampleValue('title, path')] },
+  { key: 'height', detail: 'Grid or calendar height in pixels or CSS units', values: CSS_SIZE_HINTS },
+  { key: 'minHeight', detail: 'Minimum grid height in pixels or CSS units', values: CSS_SIZE_HINTS },
+  { key: 'maxHeight', detail: 'Maximum grid height in pixels or CSS units', values: CSS_SIZE_HINTS },
 ];
 
 const CONFIG_KEYS_BY_LANGUAGE: Record<string, ConfigKeyDefinition[]> = {

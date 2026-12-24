@@ -18,14 +18,14 @@ export function queryStatementValues(stmt: Statement, params: StatementParam[] =
   }
 }
 
-export function collectStatementRows(stmt: Statement): StatementRow[] {
+export function collectStatementRows(stmt: Statement, transfers?: Set<ArrayBuffer>): StatementRow[] {
   const results: StatementRow[] = [];
 
   if (!stmt.step()) return results;
   const columnNames = stmt.getColumnNames();
 
   do {
-    results.push(rowFromStatementValues(columnNames, stmt.get()));
+    results.push(rowFromStatementValues(columnNames, stmt.get(), transfers));
   } while (stmt.step());
 
   return results;
@@ -35,8 +35,8 @@ export function runPreparedStatement(stmt: Statement, params: StatementParam[] =
   withPreparedStatement(stmt, params, () => { stmt.step(); });
 }
 
-export function queryStatementRows(stmt: Statement, params: StatementParam[] = []): StatementRow[] {
-  return withPreparedStatement(stmt, params, () => collectStatementRows(stmt));
+export function queryStatementRows(stmt: Statement, params: StatementParam[] = [], transfers?: Set<ArrayBuffer>): StatementRow[] {
+  return withPreparedStatement(stmt, params, () => collectStatementRows(stmt, transfers));
 }
 
 function withPreparedStatement<T>(stmt: Statement, params: StatementParam[], work: () => T): T {
@@ -80,17 +80,20 @@ export function runMultiRowInsertBatches(cache: Map<string, string>, baseSQL: st
   }
 }
 
-export function rowFromStatementValues(columnNames: string[], values: readonly QueryValue[]): StatementRow {
+export function rowFromStatementValues(columnNames: string[], values: readonly QueryValue[], transfers?: Set<ArrayBuffer>): StatementRow {
   const row: StatementRow = {};
 
   for (let i = 0; i < columnNames.length; i++) {
     const colName = columnNames[i];
 
     if (!Object.prototype.hasOwnProperty.call(row, colName)) {
+      const value = values[i];
+
+      if (transfers && value instanceof Uint8Array && value.buffer instanceof ArrayBuffer) transfers.add(value.buffer);
       if (colName === '__proto__') {
-        Object.defineProperty(row, colName, { value: values[i], enumerable: true, writable: true, configurable: true });
+        Object.defineProperty(row, colName, { value, enumerable: true, writable: true, configurable: true });
       }
-      else row[colName] = values[i];
+      else row[colName] = value;
     }
   }
 

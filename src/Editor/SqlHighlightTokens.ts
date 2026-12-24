@@ -1,4 +1,4 @@
-import { SQL_FUNCTION_TOKENS, SQL_KEYWORD_TOKENS, SQL_TYPE_TOKENS } from '../Constants/SqlCatalog';
+import { VAULTQUERY_FUNCTION_SIGNATURES, SQL_FUNCTION_TOKENS, SQL_KEYWORD_TOKENS, SQL_TYPE_TOKENS } from '../Constants/SqlCatalog';
 import { tokenizeSqlStatement } from '../utils/SQLParsingUtils';
 
 export type SqlHighlightKind = 'comment' | 'string' | 'number' | 'keyword' | 'function' | 'type' | 'name' | 'operator';
@@ -9,13 +9,14 @@ export interface SqlHighlightToken {
   readonly kind: SqlHighlightKind;
 }
 
+const QUERY_FUNCTIONS = new Set(VAULTQUERY_FUNCTION_SIGNATURES.map(signature => signature.name));
 const SQL_OPERATORS = new Set(['=', '<>', '!=', '<', '>', '<=', '>=', '||', '+', '-', '*', '/', '%']);
 
 function wordKind(word: string): SqlHighlightKind {
   const lowerWord = word.toLowerCase();
 
   if (SQL_KEYWORD_TOKENS.has(lowerWord)) return 'keyword';
-  if (SQL_FUNCTION_TOKENS.has(lowerWord)) return 'function';
+  if (SQL_FUNCTION_TOKENS.has(lowerWord) || QUERY_FUNCTIONS.has(lowerWord)) return 'function';
   if (SQL_TYPE_TOKENS.has(lowerWord)) return 'type';
 
   return 'name';

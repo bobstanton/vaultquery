@@ -11,41 +11,51 @@ export interface FenceLine {
   language: string;
 }
 
-export function parseFenceLine(line: string): FenceLine | undefined {
-  const [, marker, language] = /^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`~]*)/.exec(line) ?? [];
+const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)/m;
 
-  return marker === undefined ? undefined : { marker, language };
+function fenceLanguage(info: string): string {
+  return info.trim().split(/\s+/, 1)[0];
 }
 
-export function closesFence(opening: FenceLine, line: string): boolean {
-  const closing = parseFenceLine(line);
+export function parseFenceLine(line: string): FenceLine | undefined {
+  const match = FENCE_LINE.exec(line);
 
-  return closing !== undefined && !closing.language && closing.marker[0] === opening.marker[0] && closing.marker.length >= opening.marker.length;
+  return match ? { marker: match[1], language: fenceLanguage(match[2]) } : undefined;
+}
+
+interface OpeningFence extends FenceLine {
+  start: number;
+  bodyStart: number;
+}
+
+export function* markdownFences(content: string, includeUnclosed = false) {
+  const regex = new RegExp(FENCE_LINE.source, 'gm');
+  let opening: OpeningFence | undefined;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(content)) !== null) {
+    const [, marker, info] = match;
+
+    if (!opening) {
+      opening = { marker, language: fenceLanguage(info), start: match.index, bodyStart: regex.lastIndex };
+      continue;
+    }
+
+    if (marker[0] !== opening.marker[0] || marker.length < opening.marker.length || info.trim()) continue;
+
+    yield { ...opening, bodyEnd: match.index, end: regex.lastIndex };
+    opening = undefined;
+  }
+
+  if (opening && includeUnclosed) yield { ...opening, bodyEnd: content.length, end: undefined };
 }
 
 export function scanMarkdownCodeFences(content: string): MarkdownCodeFence[] {
   const blocks: MarkdownCodeFence[] = [];
-  const regex = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)(?=\r?$)/gm;
-  let opening: RegExpExecArray | null = null;
-  let match: RegExpExecArray | null;
 
-  while ((match = regex.exec(content)) !== null) {
-    if (!opening) {
-      opening = match;
-      continue;
-    }
-
-    if (match[1][0] !== opening[1][0] || match[1].length < opening[1].length || match[2].trim()) continue;
-
-    blocks.push({
-      language: opening[2].trim().split(/\s+/, 1)[0],
-      source: content.slice(opening.index + opening[0].length, match.index).trim(),
-      blockIndex: blocks.length,
-      start: opening.index,
-      end: match.index + match[0].length,
-    });
-
-    opening = null;
+  for (const { language, start, bodyStart, bodyEnd, end } of markdownFences(content)) {
+    if (end === undefined) continue;
+    blocks.push({ language, source: content.slice(bodyStart, bodyEnd).trim(), blockIndex: blocks.length, start, end });
   }
 
   return blocks;

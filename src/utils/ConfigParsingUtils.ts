@@ -46,6 +46,12 @@ export function parseEnumOption<T extends string>(value: unknown, choices: reado
   return typeof value === 'string' ? choices.find(choice => choice === value.trim().toLowerCase()) : undefined;
 }
 
+export function parseColumnAlignments(value: unknown) {
+  if (typeof value !== 'string' || !value.trim()) return;
+
+  return value.split(',').map(entry => parseEnumOption(entry, ['left', 'center', 'right'] as const));
+}
+
 export function parseCssDimension(value: unknown, keywords: readonly string[] = []): string | undefined {
   const text = typeof value === 'number' || typeof value === 'string' ? String(value).trim() : '';
 

@@ -19,19 +19,13 @@ export class HeadingEditPlanner {
     });
   }
 
-  private preserveFenceAndId(existing: string): { fence: string; suffix: string } {
-    const m = existing.match(/^(#+)\s+.*?(\s+#+\s*)?(\s+\{#.*\})?\s*$/);
-
-    return { fence: (m?.[1] ?? "##"), suffix: ((m?.[2] ?? "") + (m?.[3] ?? "")) };
-  }
-
   public emitHeadingLine(row: HeadingRow, existing?: string): string {
-    const { fence, suffix } = existing
-      ? this.preserveFenceAndId(existing)
-      : { fence: "#".repeat(row.level || 1), suffix: "" };
+    const fence = '#'.repeat(Math.max(1, Math.min(6, row.level || 1)));
+    const stripId = (text: string) => text.replace(/\s+\^[\w-]+\s*$/, '');
+    const suffix = stripId(existing ?? '').match(/(\s+#+)?(\s+\{#.*\})?\s*$/)?.[0] ?? '';
+    const text = stripId(row.heading_text);
+    const blockIdSuffix = getBlockIdSuffix(row.block_id, existing ?? row.heading_text);
 
-    const blockIdSuffix = getBlockIdSuffix(row.block_id, existing);
-
-    return `${fence} ${row.heading_text}${suffix}${blockIdSuffix}`.trimEnd();
+    return `${fence} ${text}${text.endsWith(suffix) ? '' : suffix}${blockIdSuffix}`.trimEnd();
   }
 }

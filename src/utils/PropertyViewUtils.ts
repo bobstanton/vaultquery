@@ -26,3 +26,21 @@ export function propertyViewKey(columns: PropertyColumn[], columnName: string): 
 
   return keys[0];
 }
+
+export function selectPropertyViewKeys(usage: Array<{ key: string; notes: number }>, maxColumns: number): { keys: string[]; omittedColumns: number } {
+  const keys = usage.map(({ key }) => key);
+  const columns = getPropertyColumns(keys);
+
+  if (columns.length <= maxColumns) {
+    return { keys, omittedColumns: 0 };
+  }
+
+  const notesByKey = new Map(usage.map(({ key, notes }) => [key, notes]));
+  const columnNotes = (column: PropertyColumn) => column.keys.reduce((sum, key) => sum + (notesByKey.get(key) ?? 0), 0);
+  const kept = [...columns]
+    .sort((a, b) => columnNotes(b) - columnNotes(a) || a.columnName.localeCompare(b.columnName))
+    .slice(0, maxColumns);
+  const keptKeys = new Set(kept.flatMap(column => column.keys));
+
+  return { keys: keys.filter(key => keptKeys.has(key)), omittedColumns: columns.length - maxColumns };
+}

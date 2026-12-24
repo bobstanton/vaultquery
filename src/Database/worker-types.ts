@@ -1,3 +1,4 @@
+import type { ProviderImage } from '../Providers/ProviderStorage';
 import type { IndexBatchMode } from './IndexingOperations';
 import type { QueryRow, SqlParameter } from './QueryValues';
 import type { QueryBatch } from './QueryIteration';
@@ -9,11 +10,12 @@ import type { SqlStatement } from './SqlHelpers';
 
 export type WorkerRequest =
   | { type: 'init'; id: number; wasmBinary: ArrayBuffer }
-  | { type: 'query'; id: number; sql: string; params: SqlParameter[]; readOnly?: boolean }
-  | { type: 'queryOpen'; id: number; sql: string; params: SqlParameter[] }
+  | { type: 'syntaxError'; id: number; sql: string }
+  | { type: 'query'; images?: Omit<ProviderImage, 'file'>[]; id: number; sql: string; params: SqlParameter[]; readOnly?: boolean; measure?: boolean }
+  | { type: 'queryOpen'; images?: Omit<ProviderImage, 'file'>[]; id: number; sql: string; params: SqlParameter[] }
   | { type: 'queryNext'; id: number; cursor: number }
   | { type: 'queryClose'; id: number; cursor: number }
-  | { type: 'run'; id: number; sql: string; params: SqlParameter[] }
+  | { type: 'run'; id: number; sql: string; params: SqlParameter[]; reuseStatement?: boolean }
   | { type: 'runBatch'; id: number; statements: SqlStatement[] }
   | { type: 'indexNote'; id: number; data: IndexNoteData }
   | { type: 'indexNotesBatch'; id: number; notesData: IndexNoteData[]; mode: IndexBatchMode }
@@ -21,7 +23,7 @@ export type WorkerRequest =
   | { type: 'registerFunction'; id: number; name: string; source: string }
   | { type: 'close'; id: number }
   | { type: 'export'; id: number }
-  | { type: 'import'; id: number; data: ArrayBuffer }
+  | { type: 'import'; id: number; data: ArrayBuffer; fromDisk?: boolean }
   | { type: 'rebuildPropertiesView'; id: number }
   | { type: 'rebuildTableViews'; id: number; enableDynamicTableViews: boolean }
   | { type: 'getAllPropertyKeys'; id: number }
@@ -30,6 +32,7 @@ export type WorkerRequest =
   | { type: 'getAllUserViews'; id: number }
   | { type: 'getAllUserFunctions'; id: number }
   | { type: 'getAllUserTriggers'; id: number }
+  | { type: 'registerNoteView'; id: number; path: string; name: string; sql: string }
   | { type: 'registerTrigger'; id: number; triggerName: string; triggerSql: string; sourcePath?: string }
   | { type: 'health'; id: number };
 
@@ -43,6 +46,7 @@ export type WorkerMessage<T extends WorkerRequestType> = Extract<WorkerRequestBo
 
 export interface WorkerResults {
   init: undefined;
+  syntaxError: string | null;
   query: QueryRow[];
   queryOpen: number;
   queryNext: QueryBatch;
@@ -64,13 +68,29 @@ export interface WorkerResults {
   getAllUserViews: UserViewRow[];
   getAllUserFunctions: UserFunctionRow[];
   getAllUserTriggers: UserTriggerRow[];
+  registerNoteView: boolean;
   registerTrigger: undefined;
   health: DatabaseHealth;
 }
 
 export type WorkerCall = <T extends WorkerRequestType>(message: WorkerMessage<T>) => Promise<WorkerResults[T]>;
 
+export interface WorkerQueryTimings {
+  workerQueueMs: number;
+  workerSqlMs: number;
+}
+
+export type WorkerEvent = WorkerResponse | { type: 'readProviderImage'; id: number; imageId: string; port: MessagePort };
+
+export interface WorkerSuccess<T extends WorkerRequestType = WorkerRequestType> {
+  type: 'success';
+  id: number;
+  requestType: T;
+  result: WorkerResults[T];
+  timings?: WorkerQueryTimings;
+}
+
 export type WorkerResponse =
-  | { type: 'success'; id: number; result: WorkerResults[WorkerRequestType] }
+  | WorkerSuccess
   | { type: 'error'; id: number; error: string; name?: string }
   | { type: 'ready' };

@@ -3,7 +3,7 @@ import type { IndexingProgress } from '../types';
 export const VAULTQUERY_DATABASE_PREPARING_MESSAGE = 'Preparing VaultQuery database...';
 
 export function createLoadingIndicator(container: HTMLElement, initialText: string = 'Loading...'): { setText: (text: string) => void; remove: () => void; } {
-  const loadingContainer = container.createDiv({ cls: 'vaultquery-loading' });
+  const loadingContainer = container.createDiv({ cls: 'vaultquery-loading', attr: { role: 'status' } });
 
   const loadingText = loadingContainer.createDiv({
     text: initialText,

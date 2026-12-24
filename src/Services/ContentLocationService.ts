@@ -2,7 +2,6 @@ import { App, TFile, MetadataCache, normalizePath } from 'obsidian';
 import { escapeRegex } from '../utils/StringUtils';
 import { computeAnchorHash, computeContextKey } from '../utils/AnchorHash';
 import type { TaskMetadataFields } from '../types';
-import { isOneOf } from '../Database/QueryValues';
 
 export type Range = { start: number; end: number };
 
@@ -39,6 +38,7 @@ export interface HeadingRow {
   level: number;
   line_number?: number | null;
   heading_text: string;
+  original?: { level: number; heading_text: string };
   block_id?: string | null;
   start_offset?: number | null;
   end_offset?: number | null;
@@ -84,8 +84,7 @@ const STATUS_CHECKBOX_MAP: ReadonlyMap<string, string> = new Map([
   [DEFAULT_TASK_STATUS_ENTRY.status, DEFAULT_STATUS_CHECKBOX],
 ]);
 
-const TASK_LINE = /^(\s*)([-*+])(\s+)\[([^\]])\](\s+)(.*)$/;
-const TASK_BULLETS = ['-', '*', '+'] as const;
+const TASK_LINE = /^([ \t]*(?:>[ \t]*)*)([-*+]|\d{1,9}[.)])([ \t]+)\[([^\]])\]([ \t]*)(.*)$/;
 
 export class ContentLocationService {
   public constructor(private app: App, private metadataCache: MetadataCache) {}
@@ -146,7 +145,7 @@ export class ContentLocationService {
     const nextNewline = content.indexOf('\n', start);
     const end = nextNewline === -1 ? content.length : nextNewline;
 
-    return { start, end };
+    return { start, end: end > start && content[end - 1] === '\r' ? end - 1 : end };
   }
 
   public rangeFromBlockId(path: string, blockId: string): Range | null {
@@ -188,17 +187,16 @@ export class ContentLocationService {
       return { kind: "ok", range: stableRange };
     }
 
-    const level = Math.max(1, Math.min(6, row.level || 1));
-    const escapedText = escapeRegex(row.heading_text);
-    const re = new RegExp(`(^|\\n)(#{${level}})\\s+${escapedText}(\\s+#+\\s*)?(\\s+\\{#.*\\})?\\s*$`, "m");
-    const m = content.match(re);
+    const original = row.original ?? row;
+    const level = Math.max(1, Math.min(6, original.level || 1));
+    const escapedText = escapeRegex(original.heading_text);
+    const re = new RegExp(`^#{${level}}[ \\t]+${escapedText}(?:[ \\t]+#+)?(?:[ \\t]+\\{#.*\\})?[ \\t]*$`, "gm");
+    const match = re.exec(content);
 
-    if (m && m.index != null) {
-      const lineStart = content.lastIndexOf("\n", m.index) + 1;
-      const lineEnd = content.indexOf("\n", m.index);
-      const end = (lineEnd === -1 ? content.length : lineEnd);
+    if (match) {
+      if (re.test(content)) return { kind: "miss", reason: "Multiple headings match" };
 
-      return { kind: "ok", range: { start: lineStart, end } };
+      return { kind: "ok", range: { start: match.index, end: match.index + match[0].length } };
     }
 
     return { kind: "miss", reason: "Unable to locate heading" };
@@ -255,11 +253,11 @@ export class ContentLocationService {
     return true;
   }
 
-  public static parseTaskLine(line: string): { indent: string; bullet: typeof TASK_BULLETS[number]; markerSpacing: string; checkbox: string; spacing: string; text: string } | null {
+  public static parseTaskLine(line: string): { indent: string; bullet: string; markerSpacing: string; checkbox: string; spacing: string; text: string } | null {
     const match = line.match(TASK_LINE);
     const bullet = match?.[2];
 
-    return match && isOneOf(TASK_BULLETS, bullet) ? { indent: match[1], bullet, markerSpacing: match[3], checkbox: match[4], spacing: match[5], text: match[6] } : null;
+    return match && bullet ? { indent: match[1], bullet, markerSpacing: match[3], checkbox: match[4], spacing: match[5], text: match[6] } : null;
   }
 
   public static looksLikeTask(this: void, slice: string): boolean {
@@ -290,21 +288,17 @@ export class ContentLocationService {
 
   private fuzzyTaskInSection(content: string, row: TaskRow): Range | null {
     const normalized = ContentLocationService.normalizeText(row.task_text ?? "");
-    const re = /^(\s*)([-*+])\s+\[[ xX]\]\s+(.*)$/gm;
     let best: { start: number; end: number; score: number } | null = null;
-    let m: RegExpExecArray | null;
 
-    while ((m = re.exec(content)) !== null) {
-      const raw = m[3] ?? "";
-      const score = ContentLocationService.jaccardWordSetSimilarity(ContentLocationService.normalizeText(raw), normalized);
+    for (const match of content.matchAll(/[^\r\n]+/g)) {
+      const task = ContentLocationService.parseTaskLine(match[0]);
+
+      if (!task) continue;
+
+      const score = ContentLocationService.jaccardWordSetSimilarity(ContentLocationService.normalizeText(task.text), normalized);
 
       if (score > (best?.score ?? 0)) {
-        const lastNewline = content.lastIndexOf("\n", m.index);
-        const start = lastNewline === -1 ? 0 : lastNewline + 1;
-        const lineEnd = content.indexOf("\n", m.index + 1);
-        const end = lineEnd === -1 ? content.length : lineEnd;
-
-        best = { start, end, score };
+        best = { start: match.index, end: match.index + match[0].length, score };
       }
     }
 
@@ -352,13 +346,15 @@ export class ContentLocationService {
   public static expandRangeToIncludeNewline(content: string, range: Range): Range {
     // If the character after the range is a newline, include it in the deletion
     // to avoid leaving blank lines behind.
+    if (content.startsWith('\r\n', range.end)) return { start: range.start, end: range.end + 2 };
+
     if (range.end < content.length && content[range.end] === '\n') {
       return { start: range.start, end: range.end + 1 };
     }
 
     // If deleting at end of file, check if there's a leading newline we should remove instead
     if (range.start > 0 && content[range.start - 1] === '\n') {
-      return { start: range.start - 1, end: range.end };
+      return { start: range.start - (content[range.start - 2] === '\r' ? 2 : 1), end: range.end };
     }
 
     return range;
