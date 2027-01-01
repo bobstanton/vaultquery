@@ -1,5 +1,4 @@
 import { changedNames, coerceWith, parseParameterDefinitions, sameValue } from './ParameterDefinitions';
-import { isParameterValue } from './ParameterBuiltins';
 import { referencesAny, referencesRoot, resolveParameterOptions, sqlParameterValues } from './ParameterOptions';
 import type { ParameterBindings, RunParameterQuery } from './ParameterOptions';
 import type { ParameterRegistry } from './ParameterRegistry';
@@ -109,22 +108,7 @@ export class VaultQueryParameterScope implements ParameterScope {
   }
 
   values(names?: Iterable<string>): Record<string, ParameterValue> {
-    const wanted = names instanceof Set ? names : names ? new Set(names) : undefined;
-    const values = new Map<string, ParameterValue>();
-
-    for (const definition of this.definitions) {
-      if (wanted && !wanted.has(definition.name)) continue;
-      values.set(definition.name, coerceWith(this.services.registry, definition, this.storedValue(definition.name)) ?? definition.defaultValue);
-    }
-
-    for (const name of this.note.publishedNames()) {
-      if (values.has(name) || (wanted && !wanted.has(name))) continue;
-      const value = this.note.values.get(name);
-
-      if (isParameterValue(value)) values.set(name, value);
-    }
-
-    return Object.fromEntries(values);
+    return this.note.effectiveValues(this.registry, this.definitions, name => this.storedValue(name), names);
   }
 
   sqlValues(names?: Iterable<string>): Record<string, unknown> {

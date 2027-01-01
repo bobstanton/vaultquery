@@ -1,15 +1,61 @@
 import { localDateTime } from 'placeholder-resolver/core';
 import type { Column, EditorArguments, GridOption } from 'slickgrid';
 import type { FieldEditor } from '../WriteSync/EditableFields';
-import { formatUnknownValue } from '../utils/ResultFormatUtils';
+import { formatIsoDateString, formatUnknownValue } from '../utils/ResultFormatUtils';
 import { formattedDate, isValidIsoDate, isValidIsoDateTime } from '../utils/DateDisplay';
-import { isChecked, tagNames } from './GridFields';
+import { checkboxText, isChecked, tagNames } from './GridFields';
 
 export type Suggestions = (field: string, kind: FieldEditor) => Promise<string[]>;
+
+export function fieldSuggestions(values: string[], query: string, initial: string, field: string, kind: FieldEditor) {
+  const multiple = kind === 'tag-list' || kind === 'tags' && field === 'tags';
+  const prefix = multiple ? query.match(/^.*[\s,]/)?.[0] ?? '' : '';
+  const current = query.slice(prefix.length);
+  const needle = !multiple && query === initial ? '' : current.toLowerCase().replace(/^#/, '');
+  const options: string[] = [];
+
+  for (const name of values) {
+    if (name.toLowerCase().includes(needle)) options.push(name);
+    if (options.length === 50) break;
+  }
+
+  const selected = (value: string) => prefix + (current.startsWith('#') && !value.startsWith('#') ? '#' : '') + value;
+
+  return { options, selected };
+}
 
 function dateInputText(value: string): string {
   return /(?:Z|[+-]\d\d:\d\d)$/.test(value) && isValidIsoDateTime(value)
     ? localDateTime(new Date(value), 'millisecond') : value;
+}
+
+export function fieldPresentation(parent: HTMLElement, kind: FieldEditor | undefined, value: unknown) {
+  if (value == null || !kind || typeof kind !== 'string' || kind === 'text' || kind === 'multiline' || kind === 'checkbox') return;
+  const text = formatUnknownValue(value);
+
+  if (!text) return;
+  if (kind === 'number') return { text };
+
+  if (kind === 'date' || kind === 'datetime-local') {
+    if (kind === 'date' ? !isValidIsoDate(text) : !isValidIsoDateTime(text)) return;
+
+    if (kind === 'date') return { text: formatIsoDateString(text) };
+
+    return { text: formattedDate(dateInputText(text).slice(0, 19), parent) || text };
+  }
+
+  if (kind === 'tags' || kind === 'tag-list') {
+    const tags = tagNames(text).map(tag => '#' + tag);
+
+    return { text: tags.join(' '), tags };
+  }
+
+  if (kind === 'links') {
+    const link = text.startsWith('[[') && text.endsWith(']]') ? text.slice(2, -2) : text;
+    const [target, label] = link.split('|');
+
+    if (target) return { text: label || target, target };
+  }
 }
 
 export function fieldDisplay(parent: HTMLElement, field: string, kind: FieldEditor | undefined, value: unknown) {
@@ -25,27 +71,17 @@ export function fieldDisplay(parent: HTMLElement, field: string, kind: FieldEdit
     return input;
   }
 
-  if (value == null || !kind || typeof kind !== 'string' || kind === 'text' || kind === 'multiline') return;
-  const text = formatUnknownValue(value);
+  const display = fieldPresentation(parent, kind, value);
 
-  if (!text) return;
+  if (!display) return;
   const span = win.createSpan();
 
-  if (kind === 'number') {
-    span.className = 'vaultquery-grid-number';
-    span.textContent = text;
-  } else if (kind === 'date' || kind === 'datetime-local') {
-    if (kind === 'date' ? !isValidIsoDate(text) : !isValidIsoDateTime(text)) return;
-    span.textContent = formattedDate(dateInputText(text).slice(0, 19), parent) || text;
-  } else if (kind === 'tags' || kind === 'tag-list') {
-    for (const tag of tagNames(text)) span.createSpan({ cls: 'vaultquery-grid-tag', text: '#' + tag });
-  } else if (kind === 'links') {
-    const link = text.startsWith('[[') && text.endsWith(']]') ? text.slice(2, -2) : text;
-    const [target, label] = link.split('|');
-
-    if (!target) return;
-    span.createEl('a', { cls: 'internal-link slick-path-link', text: label || target, attr: { 'data-path': target, href: '#' } });
-  }
+  if (kind === 'number') span.className = 'vaultquery-grid-number';
+  if (display.tags) {
+    for (const text of display.tags) span.createSpan({ cls: 'vaultquery-grid-tag', text });
+  } else if (display.target) {
+    span.createEl('a', { cls: 'internal-link slick-path-link', text: display.text, attr: { 'data-path': display.target, href: '#' } });
+  } else span.textContent = display.text;
 
   return span;
 }
@@ -83,15 +119,10 @@ export function fieldControl(parent: HTMLElement, field: string, kind: FieldEdit
         input.setAttribute('list', list.id);
 
         const update = () => {
-          const prefix = kind === 'tag-list' || kind === 'tags' && field === 'tags' ? input.value.match(/^.*[\s,]/)?.[0] ?? '' : '';
-          const filter = input.value.slice(prefix.length).toLowerCase();
+          const { options, selected } = fieldSuggestions(values, input.value, text, field, kind);
 
           list?.empty();
-
-          for (const name of values) {
-            if (name.toLowerCase().includes(filter)) list?.createEl('option', { value: prefix + name });
-            if (list && list.childElementCount >= 50) break;
-          }
+          for (const name of options) list?.createEl('option', { value: selected(name) });
         };
 
         input.addEventListener('input', update);
@@ -101,7 +132,7 @@ export function fieldControl(parent: HTMLElement, field: string, kind: FieldEdit
   }
 
   const read = () => {
-    if ('checked' in input && kind === 'checkbox') return String(input.checked);
+    if ('checked' in input && kind === 'checkbox') return checkboxText(value, input.checked);
     if (kind === 'tag-list') return JSON.stringify(tagNames(input.value));
     if (zoned && input.value && Number.isFinite(Date.parse(input.value))) return new Date(input.value).toISOString();
 

@@ -1,6 +1,7 @@
+import { parseYaml } from 'obsidian';
 import type { GeneratedVaultQuery, LlmReadOutputKind } from './LlmTypes';
 import { outputFenceLanguage, READ_OUTPUT_KINDS } from './LlmTypes';
-import { parseQueryBlock, splitQuerySections } from '../utils/QueryParsingUtils';
+import { parseQueryBlock, splitQuerySections, textOptions } from '../utils/QueryParsingUtils';
 import { detectSqlOperation, isWriteOnly, splitSqlStatements, stripTrailingSemicolon, tokenizeSqlStatement } from '../utils/SQLParsingUtils';
 import { scanMarkdownCodeFences } from '../utils/MarkdownFenceUtils';
 
@@ -39,10 +40,6 @@ const SQL_FENCE_LANGUAGES = new Set(['sql', 'sqlite']);
 
 const OUTPUT_KIND_BY_FENCE = new Map<string, LlmReadOutputKind>([...READ_OUTPUT_KINDS].map(kind => [outputFenceLanguage(kind), kind]));
 
-function textOptions(options: Record<string, unknown> | undefined): Record<string, string> | undefined {
-  return options && Object.fromEntries(Object.entries(options).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
-}
-
 export function extractGeneratedVaultQuery(response: string): GeneratedVaultQuery {
   const fences = scanMarkdownCodeFences(response).map(fence => ({ ...fence, language: fence.language.toLowerCase() }));
   const supported = fences.find(fence => fence.language === 'vaultquery-write' || OUTPUT_KIND_BY_FENCE.has(fence.language) || SQL_FENCE_LANGUAGES.has(fence.language));
@@ -67,7 +64,7 @@ export function extractGeneratedVaultQuery(response: string): GeneratedVaultQuer
     return plainSqlQuery(tidy(supported.source));
   }
 
-  const parsed = parseQueryBlock(supported.source, supported.language, { forceOutputKind: outputKind });
+  const parsed = parseQueryBlock(supported.source, supported.language, parseYaml, { forceOutputKind: outputKind });
 
   return {
     sql: tidy(parsed.query),

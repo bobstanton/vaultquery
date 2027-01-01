@@ -1,3 +1,7 @@
+export function publicDataColumns(names: string[]): string[] {
+  return names.filter(name => !/^_vq_/i.test(name));
+}
+
 export function csvVisibleColumns(row: Record<string, unknown>, allowlist?: readonly string[]): string[] {
   return allowlist ? allowlist.filter(key => Object.prototype.hasOwnProperty.call(row, key))
     : Object.keys(row).filter(key => !key.startsWith('_'));

@@ -165,7 +165,7 @@ New properties follow the same type rules as `notes_with_properties` writes.
 | `vq_add_task(path, text, after_line)`           | Insert an unchecked task                                       |
 | `vq_delete_task(path, line_number)`             | Delete the task line                                           |
 
-Status changes affect only the checkbox. Completion dates stay unchanged.
+Changing status preserves the task text, links and metadata. Leaving `DONE` removes the completion date. Leaving `CANCELLED` removes the cancellation date.
 
 ### Heading functions
 

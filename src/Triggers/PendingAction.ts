@@ -14,10 +14,10 @@ export interface DeleteHeadingParams { path: string; lineNumber: number }
 export interface UpdateListItemParams { path: string; lineNumber: number; itemText: string }
 export interface AddListItemParams { path: string; text: string; afterLine: number }
 export interface DeleteListItemParams { path: string; lineNumber: number }
-export interface AddTableRowParams { path: string; tableIndex: number; values: Record<string, string> }
-export interface UpdateTableRowParams { path: string; tableIndex: number; rowIndex: number; values: Record<string, string> }
-export interface SetTableCellParams { path: string; tableIndex: number; rowIndex: number; columnName: string; value: string }
-export interface DeleteTableRowParams { path: string; tableIndex: number; rowIndex: number }
+interface AddTableRowParams { path: string; tableIndex: number; rowIndex?: number; values: Record<string, string> }
+interface UpdateTableRowParams { path: string; tableIndex: number; rowIndex: number; values: Record<string, string> }
+interface SetTableCellParams { path: string; tableIndex: number; rowIndex: number; columnName: string; value: string }
+interface DeleteTableRowParams { path: string; tableIndex: number; rowIndex: number }
 export interface CreateNoteParams { path: string; content: string }
 
 export type PendingAction =

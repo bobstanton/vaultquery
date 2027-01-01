@@ -648,7 +648,7 @@ export class VaultQuerySettingTab extends PluginSettingTab {
             {
               name: 'Allow file deletion',
               aliases: ['File deletion'],
-              desc: 'Allow DELETE FROM notes to delete files from the vault. This is a destructive operation. Files are moved to trash, not permanently deleted.',
+              desc: 'Allow DELETE FROM notes and DELETE FROM other_files to move vault files to the trash.',
               control: { type: 'toggle', key: 'allowDeleteNotes', disabled: !isRealtimeIndexing || !writeEnabled },
             },
           ],
@@ -975,7 +975,7 @@ export class VaultQuerySettingTab extends PluginSettingTab {
         const api = this.plugin.api;
 
         if (!api) {
-          button.setButtonText('VaultQuery not ready');
+          button.setButtonText('Index unavailable');
 
           window.setTimeout(() => {
             button.setButtonText('Rebuild index');

@@ -4,7 +4,7 @@ import { INFO_MESSAGES } from '../utils/ErrorMessages';
 import type { Calendar, CalendarOptions, EventClickArg, EventInput, EventMountArg, PluginDef } from '@fullcalendar/core';
 import type { RenderContext } from './BaseRenderer';
 import { parseBooleanOptionOrNull, parseCssDimension } from '../utils/ConfigParsingUtils';
-import { epochMilliseconds, formatUnknownValue, toFiniteNumber } from '../utils/ResultFormatUtils';
+import { checkedValue, epochMilliseconds, formatUnknownValue, toFiniteNumber } from '../utils/ResultFormatUtils';
 import { CALENDAR_OPTION_BOUNDS } from '../Constants/BlockConfigCatalog';
 import { isOneOf } from '../Database/QueryValues';
 
@@ -791,7 +791,7 @@ export class CalendarRenderer {
         : null;
     }
 
-    if (/^\d{10}$/.test(stringValue) || /^\d{13}$/.test(stringValue)) {
+    if (/^\d{10,13}$/.test(stringValue)) {
       return this.normalizeTimestamp(Number(stringValue));
     }
 
@@ -882,11 +882,7 @@ export class CalendarRenderer {
   }
 
   private static toBoolean(value: unknown): boolean {
-    if (typeof value === 'number') {
-      return value !== 0;
-    }
-
-    return parseBooleanOptionOrNull(value) ?? false;
+    return checkedValue(value);
   }
 
   private static parseIntegerOption(value: unknown): number | null {

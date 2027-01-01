@@ -1,11 +1,13 @@
+import { referencesAny, referencesRoot } from '../Parameters/ParameterOptions';
 import { MarkdownRenderChild } from 'obsidian';
 import type { MarkdownPostProcessorContext } from 'obsidian';
+import { ProviderSnapshotUnavailableError } from '../Providers/ProviderSnapshotUnavailableError';
 import { QueryRefreshRegistry } from '../Renderers/QueryRefreshRegistry';
 import { EditorView, WidgetType } from '@codemirror/view';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import { isSelectOnly } from '../utils/SQLParsingUtils';
 import { logger as rootLogger } from '../utils/logger';
-import { scalarFromResults } from '../utils/ResultFormatUtils';
+import { formatDisplayValue } from '../utils/ResultFormatUtils';
 import { processReadingViewInlineCode } from './InlineMarkdownUtils';
 import { createInlineDecorationExtension } from './InlineDecorationUtils';
 import type { InlineSyntax } from './InlineDecorationUtils';
@@ -38,7 +40,21 @@ async function resolveInlineQuery(plugin: VaultQueryPluginContext, sql: string, 
   const api = await waitForInlineVaultQueryReady(plugin);
   const results = await api.query(sql, sourcePath);
 
-  return scalarFromResults(results);
+  if (!results.length) return '';
+  const column = Object.keys(results[0])[0];
+
+  if (column === undefined) return '';
+  const dataColumns = await api.getDataFileColumnNames?.(results);
+
+  return formatDisplayValue(results[0][column], column, dataColumns?.includes(column));
+}
+
+const removeListeners = new WeakMap<HTMLElement, () => void>();
+
+function releaseInlineQuery(span: HTMLElement) {
+  removeListeners.get(span)?.();
+  removeListeners.delete(span);
+  QueryRefreshRegistry.unregister(span);
 }
 
 function createInlineQueryElement(owner: Document, plugin: VaultQueryPluginContext, sql: string, sourcePath: string, errorLabel: string): HTMLElement {
@@ -46,23 +62,38 @@ function createInlineQueryElement(owner: Document, plugin: VaultQueryPluginConte
 
   let version = 0;
 
-  const refresh = async () => {
+  async function refresh(): Promise<void> {
     const current = ++version;
 
     try {
       const value = await resolveInlineQuery(plugin, sql, sourcePath);
 
       if (current !== version) return;
+      entry.autoRefresh = plugin.settings.autoRefreshOnIndexChange;
       setInlineSpanValue(span, INLINE_QUERY_CLASS, value);
     }
     catch (error) {
       if (current !== version) return;
+      entry.autoRefresh = error instanceof ProviderSnapshotUnavailableError || plugin.settings.autoRefreshOnIndexChange;
       logger.error('Inline query failed', error);
       setInlineSpanError(span, INLINE_QUERY_CLASS, error, errorLabel);
     }
-  };
+  }
 
-  QueryRefreshRegistry.register(span, { sql, onRefresh: refresh, autoRefresh: plugin.settings.autoRefreshOnIndexChange, smallResult: true, visibleOnly: true });
+  const entry = { sql, onRefresh: refresh, autoRefresh: plugin.settings.autoRefreshOnIndexChange, smallResult: true, visibleOnly: true };
+
+  if (referencesRoot(sql, 'parameter')) {
+    const note = plugin.parameters.store.note(sourcePath);
+    const changed = (names: ReadonlySet<string>) => {
+      if (referencesAny(sql, 'parameter', names)) void refresh();
+    };
+    const offValues = note.values.subscribe(change => changed(change.names));
+    const offDeclarations = note.onDeclarationsChange(changed);
+
+    removeListeners.set(span, () => { offValues(); offDeclarations(); });
+  }
+
+  QueryRefreshRegistry.register(span, entry);
   void refresh();
 
   return span;
@@ -78,7 +109,7 @@ class InlineQueryWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
-    QueryRefreshRegistry.unregister(dom);
+    releaseInlineQuery(dom);
   }
 
   eq(other: InlineQueryWidget): boolean {
@@ -102,7 +133,7 @@ export function processReadingViewInlineQueries(plugin: VaultQueryPluginContext,
     const span = createInlineQueryElement(element.ownerDocument, plugin, sql, context.sourcePath, 'Query error');
     const child = new MarkdownRenderChild(span);
 
-    child.register(() => QueryRefreshRegistry.unregister(span));
+    child.register(() => releaseInlineQuery(span));
     context.addChild(child);
 
     return span;

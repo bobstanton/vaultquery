@@ -1,9 +1,12 @@
+import { bodyBytes, propertyBytes, checkNoteWrite } from '../Services/NoteEligibility';
+import type { VaultQuerySettings } from '../Settings/Settings';
 import { moveCompletedTasks } from './MoveCompletedTasks';
 import { replaceNoteBody } from '../WriteSync/FileWriteOperations';
+import { assertNotePath, renamedNotePath } from '../WriteSync/NoteFileEdits';
 import { applyPropertyMutations, type PropertyMutation } from '../WriteSync/PropertyMutations';
-import { App, TFile, Notice, normalizePath } from 'obsidian';
+import { App, TFile, Notice } from 'obsidian';
 import { assertNever } from './TriggerFunctions';
-import type { TriggerFunctions, PendingAction, RenameNoteParams, SetContentParams, ReplaceContentParams, UpdateTaskParams, CompleteTaskParams, AddTaskParams, DeleteTaskParams, UpdateHeadingParams, AddHeadingParams, DeleteHeadingParams, UpdateListItemParams, AddListItemParams, DeleteListItemParams, AddTableRowParams, UpdateTableRowParams, SetTableCellParams, DeleteTableRowParams, CreateNoteParams } from './TriggerFunctions';
+import type { TriggerFunctions, PendingAction, RenameNoteParams, SetContentParams, ReplaceContentParams, UpdateTaskParams, CompleteTaskParams, AddTaskParams, DeleteTaskParams, UpdateHeadingParams, AddHeadingParams, DeleteHeadingParams, UpdateListItemParams, AddListItemParams, DeleteListItemParams, CreateNoteParams } from './TriggerFunctions';
 import { logger as rootLogger } from '../utils/logger';
 import { createFileWithFolders, resolveVaultFile } from '../utils/VaultUtils';
 import { MarkdownTableUtils } from '../utils/MarkdownTableUtils';
@@ -16,6 +19,7 @@ const logger = rootLogger.scope('Triggers');
 
 interface TriggerServiceDependencies {
   app: App;
+  settings?: VaultQuerySettings;
   triggerFunctions: TriggerFunctions;
   reindexFile: (path: string) => Promise<void>;
   assertAccess: () => void;
@@ -36,21 +40,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-interface ParsedTaskLine {
-  prefix: string;
-  checkbox: string;
-  spacing: string;
-  text: string;
-}
-
-function parseTaskLine(line: string): ParsedTaskLine | null {
-  const parsed = ContentLocationService.parseTaskLine(line);
-
-  return parsed ? { prefix: `${parsed.indent}${parsed.bullet}${parsed.markerSpacing}[`, checkbox: parsed.checkbox,
-    spacing: parsed.spacing, text: parsed.text } : null;
-}
-
 type PropertyAction = Extract<PendingAction, { type: 'set_property' | 'remove_property' }>;
+
+type TableAction = Extract<PendingAction, { params: { tableIndex: number } }>;
+
+function isTableAction(action: PendingAction): action is TableAction {
+  return 'tableIndex' in action.params;
+}
 
 function isPropertyAction(action: PendingAction): action is PropertyAction {
   return action.type === 'set_property' || action.type === 'remove_property';
@@ -129,7 +125,11 @@ export class TriggerService {
     await this.app.vault.process(file, (content) => {
       this.deps.assertAccess();
 
-      return transform(content) ?? content;
+      const next = transform(content) ?? content;
+
+      checkNoteWrite(this.deps.settings, file.path, next);
+
+      return next;
     });
   }
 
@@ -181,6 +181,23 @@ export class TriggerService {
 
               await this.applyProperties(action.params.path, group);
               affectedPaths.add(action.params.path);
+              continue;
+            }
+
+            if (isTableAction(action)) {
+              const { path, tableIndex } = action.params;
+              const group = [action];
+
+              while (index + 1 < actions.length) {
+                const next = actions[index + 1];
+
+                if (!isTableAction(next) || next.params.path !== path || next.params.tableIndex !== tableIndex) break;
+                group.push(next);
+                index++;
+              }
+
+              await this.applyTableActions(path, tableIndex, group);
+              affectedPaths.add(path);
               continue;
             }
 
@@ -246,7 +263,7 @@ export class TriggerService {
     if (throwOnError && issues.length > 0) throw new Error(`Trigger actions failed: ${issues.join('; ')}`);
   }
 
-  private async executeAction(action: Exclude<PendingAction, PropertyAction | { type: 'move_completed_tasks' }>): Promise<{ affectedPath?: string }> {
+  private async executeAction(action: Exclude<PendingAction, PropertyAction | TableAction | { type: 'move_completed_tasks' }>): Promise<{ affectedPath?: string }> {
     switch (action.type) {
       case 'notify':
         new Notice(action.params.message);
@@ -319,26 +336,6 @@ export class TriggerService {
 
         return { affectedPath: action.params.path };
 
-      case 'add_table_row':
-        await this.addTableRow(action.params);
-
-        return { affectedPath: action.params.path };
-
-      case 'update_table_row':
-        await this.updateTableRow(action.params);
-
-        return { affectedPath: action.params.path };
-
-      case 'set_table_cell':
-        await this.setTableCell(action.params);
-
-        return { affectedPath: action.params.path };
-
-      case 'delete_table_row':
-        await this.deleteTableRow(action.params);
-
-        return { affectedPath: action.params.path };
-
       case 'create_note':
         await this.createNote(action.params);
 
@@ -357,9 +354,12 @@ export class TriggerService {
       ? { type: 'setProperty', ...action.params, valueType: null }
       : { type: 'deleteProperty', ...action.params });
 
+    const size = this.deps.settings ? bodyBytes(await this.app.vault.read(file)) : 0;
+
     await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
       this.deps.assertAccess();
       applyPropertyMutations(frontmatter, edits);
+      if (this.deps.settings) checkNoteWrite(this.deps.settings, path, size + propertyBytes(frontmatter));
     });
   }
 
@@ -367,10 +367,9 @@ export class TriggerService {
     const file = this.getFile(path, 'rename_note');
 
     if (!file) return null;
-    const folder = file.parent?.path || '';
-    const extension = file.extension;
-    const newPath = folder ? `${folder}/${newName}.${extension}` : `${newName}.${extension}`;
+    const newPath = renamedNotePath(file.path, newName);
 
+    checkNoteWrite(this.deps.settings, newPath, file.stat.size);
     await this.app.fileManager.renameFile(file, newPath);
 
     return newPath;
@@ -444,6 +443,18 @@ export class TriggerService {
         return null;
       }
 
+      if (action === 'delete_list_item') {
+        const item = this.app.metadataCache.getFileCache(file)?.listItems?.find(entry => entry.position.start.line === lineNumber - 1);
+
+        if (!item || item.task !== undefined || item.position.start.offset - item.position.start.col !== located.range.start ||
+          item.position.end.offset < located.range.end || item.position.end.offset > content.length ||
+          !/^(?:\r?\n|$)/.test(content.slice(item.position.end.offset))) {
+          throw new Error('List changed. Reindex before deleting.');
+        }
+
+        located.range.end = ContentLocationService.listItemEnd(content, located.range.start, item.position.end.offset);
+      }
+
       const range = ContentLocationService.expandRangeToIncludeNewline(content, located.range);
 
       return content.slice(0, range.start) + content.slice(range.end);
@@ -465,20 +476,16 @@ export class TriggerService {
   }
 
   private async updateTask({ path, lineNumber, status, taskText }: UpdateTaskParams): Promise<void> {
-    await this.rewriteTask(path, lineNumber, 'update_task', status, (parsed, checkbox) => {
-      const text = taskText === null ? parsed.text : TaskEditPlanner.replaceTaskText(parsed.text, taskText, checkbox);
-
-      return `${parsed.prefix}${checkbox}]${parsed.spacing || ' '}${text}`;
-    });
+    await this.rewriteTask(path, lineNumber, 'update_task', status, taskText);
   }
 
   private async setTaskStatus({ path, lineNumber, status }: CompleteTaskParams): Promise<void> {
-    await this.rewriteTask(path, lineNumber, 'complete_task', status, (parsed, checkbox) => `${parsed.prefix}${checkbox}]${parsed.spacing}${parsed.text}`);
+    await this.rewriteTask(path, lineNumber, 'complete_task', status, null);
   }
 
-  private async rewriteTask(path: string, lineNumber: number, action: string, status: string | null, render: (parsed: ParsedTaskLine, checkbox: string) => string): Promise<void> {
+  private async rewriteTask(path: string, lineNumber: number, action: string, status: string | null, taskText: string | null): Promise<void> {
     await this.rewriteLine(path, lineNumber, action, (line) => {
-      const parsed = parseTaskLine(line);
+      const parsed = ContentLocationService.parseTaskLine(line);
 
       if (!parsed) {
         this.reportIssue(action, `line ${lineNumber} is not a task`, line);
@@ -494,12 +501,12 @@ export class TriggerService {
         return null;
       }
 
-      return render(parsed, checkbox);
+      return TaskEditPlanner.updateLine(parsed, checkbox, taskText);
     });
   }
 
   private async addTask({ path, text, afterLine }: AddTaskParams): Promise<void> {
-    await this.insertLineAfter(path, 'add_task', afterLine, `- [${TODO_CHECKBOX}] ${text}`);
+    await this.insertLineAfter(path, 'add_task', afterLine, TaskEditPlanner.renderLine(null, TODO_CHECKBOX, { task_text: text }));
   }
 
   private async deleteTask({ path, lineNumber }: DeleteTaskParams): Promise<void> {
@@ -558,94 +565,62 @@ export class TriggerService {
     await this.deleteEntityLine(path, lineNumber, 'delete_list_item', ContentLocationService.looksLikeListItem, 'list item');
   }
 
-  private async transformMarkdownTable(path: string, tableIndex: number, action: string, buildRows: (header: string[], rows: string[][]) => string[][] | null): Promise<void> {
-    const file = this.getFile(path, action);
+  private async applyTableActions(path: string, tableIndex: number, actions: TableAction[]): Promise<void> {
+    const file = this.getFile(path, actions[0].type);
 
     if (!file) return;
 
-    await this.transformFile(file, (content) => {
+    await this.transformFile(file, content => {
       const range = MarkdownTableUtils.findTableByIndex(content, tableIndex, this.app.metadataCache.getFileCache(file)?.sections);
+      const parsed = range && MarkdownTableUtils.parseMarkdownTable(content.slice(range.start, range.end));
 
-      if (!range) {
-        this.reportIssue(action, `table ${tableIndex} not found in ${path}`);
-
-        return null;
-      }
-
-      const parsed = MarkdownTableUtils.parseMarkdownTable(content.slice(range.start, range.end));
-
-      if (!parsed) {
-        this.reportIssue(action, `could not parse table ${tableIndex} in ${path}`);
+      if (!range || !parsed) {
+        this.reportIssue(actions[0].type, `could not read table ${tableIndex} in ${path}`);
 
         return null;
       }
 
-      const nextRows = buildRows(parsed.header, parsed.rows);
+      MarkdownTableUtils.assertUniqueHeaders(parsed.header, path);
+      const header = new Set(parsed.header);
+      const rows = parsed.rows.map(cells => Object.fromEntries(parsed.header.map((column, index) => [column, cells[index]])));
 
-      if (nextRows === null) return null;
+      for (const action of actions) {
+        const rowIndex = action.params.rowIndex ?? rows.length;
 
-      const records = nextRows.map(cells => Object.fromEntries(parsed.header.map((column, index) => [column, cells[index] ?? ''])));
-      const rebuilt = this.tablePlanner.buildMarkdownTable(parsed.header, records);
+        if (!Number.isInteger(rowIndex) || rowIndex < 0 || (action.type !== 'add_table_row' && rowIndex >= rows.length)) {
+          this.reportIssue(action.type, `invalid row index ${rowIndex}`);
+
+          return null;
+        }
+
+        if (action.type === 'delete_table_row') rows.splice(rowIndex, 1);
+        else if (action.type === 'set_table_cell') {
+          const { columnName, value } = action.params;
+
+          if (!header.has(columnName)) {
+            this.reportIssue(action.type, `column "${columnName}" not found`);
+
+            return null;
+          }
+
+          rows[rowIndex][columnName] = value;
+        } else {
+          for (const column of Object.keys(action.params.values)) header.add(column);
+          rows.splice(rowIndex, action.type === 'add_table_row' ? 0 : 1, action.params.values);
+        }
+      }
+
+      const rebuilt = this.tablePlanner.buildMarkdownTable([...header], rows);
 
       return content.slice(0, range.start) + rebuilt + '\n' + content.slice(range.end);
     });
   }
 
-  private async addTableRow({ path, tableIndex, values }: AddTableRowParams): Promise<void> {
-    await this.transformMarkdownTable(path, tableIndex, 'add_table_row', (header, rows) => [...rows, header.map(column => values[column] || '')]);
-  }
-
-  private async updateTableRow({ path, tableIndex, rowIndex, values }: UpdateTableRowParams): Promise<void> {
-    await this.transformMarkdownTable(path, tableIndex, 'update_table_row', (header, rows) => {
-      if (rowIndex < 0 || rowIndex >= rows.length) {
-        this.reportIssue('update_table_row', `invalid row index ${rowIndex}`);
-
-        return null;
-      }
-
-      return rows.map((row, index) => index === rowIndex ? header.map(column => values[column] ?? '') : row);
-    });
-  }
-
-  private async setTableCell({ path, tableIndex, rowIndex, columnName, value }: SetTableCellParams): Promise<void> {
-    await this.transformMarkdownTable(path, tableIndex, 'set_table_cell', (header, rows) => {
-      const columnIndex = header.indexOf(columnName);
-
-      if (columnIndex === -1) {
-        this.reportIssue('set_table_cell', `column "${columnName}" not found`);
-
-        return null;
-      }
-
-      if (rowIndex < 0 || rowIndex >= rows.length) {
-        this.reportIssue('set_table_cell', `invalid row index ${rowIndex}`);
-
-        return null;
-      }
-
-      const next = rows.map(row => [...row]);
-
-      next[rowIndex][columnIndex] = value;
-
-      return next;
-    });
-  }
-
-  private async deleteTableRow({ path, tableIndex, rowIndex }: DeleteTableRowParams): Promise<void> {
-    await this.transformMarkdownTable(path, tableIndex, 'delete_table_row', (_header, rows) => {
-      if (rowIndex < 0 || rowIndex >= rows.length) {
-        this.reportIssue('delete_table_row', `invalid row index ${rowIndex}`);
-
-        return null;
-      }
-
-      return rows.filter((_, index) => index !== rowIndex);
-    });
-  }
-
   private async createNote({ path, content }: CreateNoteParams): Promise<void> {
     this.deps.assertAccess();
-    const existing = this.app.vault.getAbstractFileByPath(normalizePath(path));
+    assertNotePath(path);
+    checkNoteWrite(this.deps.settings, path, content);
+    const existing = this.app.vault.getAbstractFileByPath(path);
 
     if (existing) {
       logger.warn('Trigger: file already exists for createNote', path);

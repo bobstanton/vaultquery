@@ -1,9 +1,10 @@
+import { showPluginNotice } from './utils/PluginNotice';
 import { Prec } from '@codemirror/state';
 import { registerFileView } from 'obsidian-file-view/pane';
 import { JsonFileView } from './Tabular/JsonFileView';
 import { SQLiteFileView } from './Database/SQLiteFileView';
 import { CsvFileView } from './Tabular/CsvFileView';
-import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Plugin, debounce, loadPrism, Notice } from 'obsidian';
+import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Plugin, debounce, loadPrism } from 'obsidian';
 import { elapsedMs, moduleEvaluationStartedAt } from './utils/LoadTiming';
 import { checkForRelease } from 'obsidian-update-notice';
 import { subscribeAutocompleteSchemaChanges } from './utils/AutocompleteSchemaUtils';
@@ -195,16 +196,16 @@ export default class VaultQueryPlugin extends Plugin {
     }
 
     this.settingsReindexPending = false;
-    new Notice('VaultQuery: Rebuilding index for settings changes...', 4000);
+    showPluginNotice('Rebuilding the index after settings changed…', 4000);
 
     try {
       await this.api.forceReindexVault();
-      new Notice('VaultQuery: Settings rebuild complete', 3000);
+      showPluginNotice('Index rebuilt', 3000);
     }
     catch (error) {
-      logger.lifecycle.error('Failed to rebuild index after settings change', error);
+      logger.lifecycle.error('Failed to rebuild the index after settings changed', error);
       this.settingsReindexPending = true;
-      new Notice('VaultQuery: Failed to rebuild index after settings change', 6000);
+      showPluginNotice('Failed to rebuild the index after settings changed', 6000);
     }
   }
 
@@ -272,7 +273,7 @@ export default class VaultQueryPlugin extends Plugin {
       property: /^[ \t]*[^:\n]+(?=\s*:)/m,
       punctuation: /:/,
       color: /rgba?\([^)]+\)|#[0-9a-fA-F]{3,8}/,
-      boolean: /\b(true|false|yes|no)\b/i,
+      boolean: /\b(true|false)\b/i,
       number: /\b\d+(\.\d+)?\b/,
       string: /.+/
     };
@@ -292,7 +293,7 @@ export default class VaultQueryPlugin extends Plugin {
         if (!enabled) continue;
         registerFileView(this, View.type, extensions, (leaf, accepts) => new View(leaf, this.settings, accepts), (extension, error) => {
           logger.lifecycle.warn('Could not register viewer for .' + extension, error);
-          new Notice('VaultQuery could not register .' + extension + ' files.');
+          showPluginNotice('Could not register .' + extension + ' files.');
         });
       }
 
@@ -318,11 +319,11 @@ export default class VaultQueryPlugin extends Plugin {
           try {
             const entryCount = await rootLogger.copyToClipboard();
 
-            new Notice(`VaultQuery: Debug log copied (${entryCount} entries)`, 3000);
+            showPluginNotice(`Debug log copied (${entryCount} entries)`, 3000);
           }
           catch (error) {
-            rootLogger.scope('DebugLog').error('Failed to copy debug log', error);
-            new Notice('VaultQuery: Failed to copy debug log', 5000);
+            rootLogger.scope('DebugLog').error('Failed to copy the debug log', error);
+            showPluginNotice('Failed to copy the debug log', 5000);
           }
         },
       });
@@ -374,7 +375,7 @@ export default class VaultQueryPlugin extends Plugin {
 
     catch (error) {
       logger.lifecycle.error('Failed to load VaultQuery plugin', error);
-      new Notice('VaultQuery failed to load. See console.', 8000);
+      showPluginNotice('Failed to load the plugin. See the console for details.', 8000);
 
       throw error;
     }
@@ -460,7 +461,7 @@ export default class VaultQueryPlugin extends Plugin {
 
     catch (error) {
       logger.lifecycle.error('Failed to initialize plugin', error);
-      new Notice('VaultQuery failed to initialize. See console.', 8000);
+      showPluginNotice('Failed to initialize the plugin. See the console for details.', 8000);
     }
   }
 

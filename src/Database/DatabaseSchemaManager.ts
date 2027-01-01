@@ -16,7 +16,7 @@ export class DatabaseSchemaManager {
 
   public constructor(private db: Database, private beforeSchemaChange: () => void = () => {}) {}
 
-  private queryStrings(sql: string, columnIndex: number = 0): string[] {
+  private queryStrings(sql: string, { columnIndex = 0, allowMissingTable = false } = {}): string[] {
     try {
       const result = this.db.exec(sql);
 
@@ -26,6 +26,8 @@ export class DatabaseSchemaManager {
 
       return result[0].values.map(row => textValue(row[columnIndex]));
     } catch (error) {
+      if (allowMissingTable && error instanceof Error && /^no such table:/i.test(error.message)) return [];
+
       logger.error('Database schema query failed', { sql, columnIndex }, error);
 
       throw error;
@@ -41,7 +43,7 @@ export class DatabaseSchemaManager {
   }
 
   getViewColumns(viewName: string): string[] {
-    return this.queryStrings(getViewColumnsPragma(viewName), 1);
+    return this.queryStrings(getViewColumnsPragma(viewName), { columnIndex: 1, allowMissingTable: true });
   }
 
   rebuildPropertiesView(): void {

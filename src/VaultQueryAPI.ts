@@ -1,10 +1,12 @@
+import { INDEXING_SQL, userFunctionToParams, userTriggerToParams } from './Database/IndexingQueries';
 import { needsNotePropertiesRebuild, NOTE_PROPERTIES_VIEW_SQL } from './Database/DatabaseSchema';
 import { appendAll } from './utils/ArrayUtils';
+import { publicDataColumns } from './Tabular/TabularPresentation';
 import { jsonSourceName } from './Tabular/JsonViews';
 import { isDataFilePath } from './Tabular/TabularTableOwnership';
 import { highlightSql } from './Editor/SqlHighlightTokens';
 import type { SqlHighlightToken } from './Editor/SqlHighlightTokens';
-import { pathExtension } from './utils/PathUtils';
+import { isMarkdownPath, pathExtension } from './utils/PathUtils';
 import type { QueryRow, QueryValue } from './Database/QueryValues';
 import { numberValue, readRecord } from './Database/QueryValues';
 import { toSqlParameters } from './utils/TypeGuards';
@@ -47,6 +49,7 @@ import { USER_TRIGGER_FILTER, USER_TRIGGER_PREFIX } from './Database/TriggerActi
 import { TriggerFunctions, TriggerService, TRIGGER_FUNCTION_NAMES } from './Triggers';
 import { resolveQueryTemplate } from './Services/QueryTemplate';
 import type { ParameterService } from './Parameters/ParameterService';
+import { referencesRoot } from './Parameters/ParameterOptions';
 import type { ParameterScope, VaultQueryParameterAPI } from './Parameters/ParameterTypes';
 import { ObsidianContextProvider } from 'placeholder-resolver/obsidian';
 import { getErrorMessage, ERROR_MESSAGES } from './utils/ErrorMessages';
@@ -55,7 +58,7 @@ import { classifySqlBatch, detectSqlOperation, disallowedSqlStatement, extractSq
 import type { SqlRelationReferences } from './utils/SQLParsingUtils';
 import type { IndexingStats, IndexingStatus, NoteSource } from './types';
 import type { PreviewResult } from './Services/PreviewService';
-import { copyPreviewForApply } from './Services/PreviewService';
+import { copyPreviewForApply, isMarkdownTableTarget } from './Services/PreviewService';
 import { TableProviderService } from './Providers/TableProviderService';
 import { watchQuery, type QuerySubscription, type WatchQueryOptions } from './Services/QuerySubscription';
 import { getVaultQueryAPI } from './helpers';
@@ -68,7 +71,6 @@ import { schemaTables, disabledSchemaTables, CachedSchemaViews } from './Databas
 import type { SchemaViews } from './Database/SchemaMarkdown';
 import type { AutocompleteSchemaColumnInfo, AutocompleteSchemaRelationInfo, AutocompleteSchemaShape } from './utils/AutocompleteSchemaUtils';
 import { insertRowsChunked } from './Database/SqlHelpers';
-import { CustomSQLFunctions } from './Database/CustomSQLFunctions';
 import { EventBus } from './utils/EventBus';
 import { OTHER_FILE_SCHEMA } from './OtherFiles/OtherFileSchema';
 import { OtherFileIndexingService } from './OtherFiles/OtherFileIndexingService';
@@ -175,7 +177,7 @@ const TABLE_FEATURE_CONFIG: Record<string, {
   'list_items_view': { setting: 'indexListItems', featureName: 'List item indexing', settingLabel: 'Index list items' }
 };
 
-const NOTE_TABLES = ['notes', ...Object.keys(TABLE_FEATURE_CONFIG)];
+const NOTE_TABLES = ['notes', '_vq_props_mat', ...Object.keys(TABLE_FEATURE_CONFIG)];
 
 export interface QueryResult {
   [key: string]: QueryValue;
@@ -493,7 +495,6 @@ export class VaultQueryAPI implements IVaultQueryAPI {
   private sqlAnalysisCache = new Map<string, { relations: SqlRelationReferences; referencedTables: Set<string>; exactReferences: Set<string>; mutationTargets?: string[] }>();
   private readonly csvDependencies: CsvQueryDependencies;
   private readonly dataFileColumns = new WeakMap<readonly Record<string, unknown>[], readonly string[] | undefined>();
-  private customViewKeys?: ReadonlySet<string>;
   private schemaViews?: { database: VaultDatabase | WorkerDatabase; version: string; views: CachedSchemaViews };
 
   private constructor(app: App, private settings: VaultQuerySettings, database: VaultDatabase | WorkerDatabase, indexingService: IndexingService, writeSyncService: WriteSyncService, triggerFunctions: TriggerFunctions, private readonly parameterService: ParameterService, eventBus?: EventBus<VaultQueryEvents>) {
@@ -658,7 +659,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       if (!this.providerRefreshWave && (tables.length || relocations.length)) {
         const changed = [...tables, ...relocations.flatMap(relocation => [relocation.previous.table, relocation.current.table])];
 
-        window.setTimeout(() => { void QueryRefreshRegistry.refreshAll({ tables: changed }); }, 0);
+        QueryRefreshRegistry.scheduleAutoRefresh(changed);
       }
     });
 
@@ -687,6 +688,8 @@ export class VaultQueryAPI implements IVaultQueryAPI {
         this.processTriggerActions();
       },
       onBeforeNotesRemoved: paths => this.removeDefinitions(paths),
+      onViewsRebuilt: kind => this.mirrorDefinition(mirror => kind === 'properties'
+        ? mirror.schema.rebuildPropertiesView() : mirror.schema.rebuildTableViews(true)),
       emitFileRemoved: (path: string) => {
         this.emit('file-removed', { path });
       },
@@ -994,7 +997,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     }
 
     api.triggerService = new TriggerService({
-      app,
+      app, settings,
       triggerFunctions,
       reindexFile: (path: string) => api.reindexNote(path),
       assertAccess: () => {
@@ -1048,6 +1051,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     this.otherFileWriteService = undefined;
     this.csvWriteService = undefined;
     this.database = mainThreadDb;
+    this.registerUserFunctions();
     this.preparedWrites.updateAccess();
     await this.tableProviderService.setDatabase(mainThreadDb);
     this.indexingService.setDatabase(mainThreadDb);
@@ -1088,7 +1092,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
         await worker.schema.rebuildPropertiesView();
       }
 
-      await this.registerMirrorTriggerFunctions(mainThreadDb, worker);
+      await this.registerMirrorFunctions(mainThreadDb, worker);
 
       this.queryMirror = worker;
       this.queryMirrorDisabledReason = null;
@@ -1108,7 +1112,9 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     await mirror.close(false).catch(() => undefined);
   }
 
-  private async registerMirrorTriggerFunctions(main: VaultDatabase, mirror: WorkerDatabase): Promise<void> {
+  private async registerMirrorFunctions(main: VaultDatabase, mirror: WorkerDatabase): Promise<void> {
+    for (const [name, { source }] of main.getRegisteredFunctions()) await mirror.registerCustomFunction(name, source);
+
     if (!this.settings.enableTriggers) return;
     const functions = await main.all('SELECT name, narg FROM pragma_function_list WHERE builtin = 0');
 
@@ -1158,7 +1164,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
           const snapshot = await main.createQueryMirrorSnapshot();
 
           await candidate.importDatabase(snapshot.data);
-          await this.registerMirrorTriggerFunctions(main, candidate);
+          await this.registerMirrorFunctions(main, candidate);
 
           const published = await main.publishQueryMirrorSnapshot(snapshot, () => {
             if (this.closing || !this.settings.workerQueries || this.database !== main || this.pendingMirrorWrites) return false;
@@ -1216,9 +1222,8 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       try {
         const result = await execute();
 
-        if (write.kind !== 'run') {
-          const forwarded = forward(mirror => write.kind === 'indexNote'
-            ? mirror.indexNote(write.data) : mirror.indexNotesBatch(write.data, write.mode, true));
+        if (write.kind === 'indexBatch') {
+          const forwarded = forward(mirror => mirror.indexNotesBatch(write.data, write.mode, true));
 
           if (forwarded) await forwarded().then(() => this.queueMirrorTriggerSync());
 
@@ -1456,7 +1461,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
   }
 
   public async indexNote(file: TFile, content?: string): Promise<void> {
-    if (file.extension !== 'md') {
+    if (!isMarkdownPath(file.path)) {
       await this.processRealtimeIndexBatch([], [file]);
 
       return;
@@ -1473,8 +1478,8 @@ export class VaultQueryAPI implements IVaultQueryAPI {
   }
 
   public async processRealtimeIndexBatch(filePathsToRemove: readonly string[], filesToIndex: readonly TFile[], force = false, changes?: ReadonlyMap<string, NoteChange>) {
-    const markdownRemovals = filePathsToRemove.filter(path => /\.md$/.test(path));
-    const markdownFiles = filesToIndex.filter(file => file.extension === 'md');
+    const markdownRemovals = filePathsToRemove.filter(isMarkdownPath);
+    const markdownFiles = filesToIndex.filter(file => isMarkdownPath(file.path));
     const providerRevisions = new Map(markdownFiles.map(file => [file.path, this.providerSnapshots.pathRevision(file.path)]));
 
     const result = markdownRemovals.length || markdownFiles.length
@@ -1491,7 +1496,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
 
         if (names.length) {
           await this.tableProviderService.rerenderProviderBlocksForPath(file.path);
-          window.setTimeout(() => { void QueryRefreshRegistry.refreshAll(); }, 0);
+          QueryRefreshRegistry.scheduleAutoRefresh(names);
         }
       }
     }
@@ -1639,61 +1644,67 @@ export class VaultQueryAPI implements IVaultQueryAPI {
 
     const notesReady = this.indexingService.getIndexingStatus().isIndexing ? this.indexingService.waitForIndexing() : Promise.resolve();
 
-    this.fileSweep = notesReady.then(() => this.externalRoots.exclusive(async () => {
-      if (this.closing) return;
+    this.fileSweep = notesReady.then(() => this.externalRoots.exclusive(() => this.reconcileFiles(force, true)))
+      .catch((error: unknown) => logger.error('File indexing failed', error));
+  }
 
-      if (this.externalRoots.configured) {
-        try {
-          await this.externalRoots.refresh();
-          if (this.closing) return;
-          this.externalRoots.startWatching();
-          this.syncExternalSchedules();
-        }
-        catch (error) {
-          logger.error('External folders are unavailable', error);
-        }
-      }
+  private async reconcileFiles(force: boolean, startup: boolean): Promise<void> {
+    if (this.closing) return;
 
-      if (this.closing) return;
-
+    if (this.externalRoots.configured || !startup) {
       try {
-        await this.getCsvIndexingService().reconcile(force);
+        await this.externalRoots.refresh();
+        if (this.closing) return;
+        this.externalRoots.startWatching();
+        this.syncExternalSchedules();
+      }
+      catch (error) {
+        if (!startup) throw error;
+        logger.error('External folders are unavailable', error);
+      }
+    }
+
+    if (this.closing) return;
+
+    if (startup || this.settings.enableDataFileReads) {
+      try {
+        const result = await this.getCsvIndexingService().reconcile(force);
+
         this.csvStartupError = undefined;
+        this.recordExternalFailures([result], this.getDataFileSources());
       }
       catch (error) {
         this.csvStartupError = error;
+        if (!startup) throw error;
         logger.error('CSV indexing is unavailable; Markdown indexing can continue', error);
       }
-
-      await this.runIndexSweep('other_files', this.otherFileIndex.reconcile());
-      await this.database.saveToDisk();
-      this.startImageSweep(force);
-    })).catch((error: unknown) => logger.error('File indexing failed', error));
-  }
-
-  private startImageSweep(force = false): void {
-    if (this.closing) return;
-
-    if (!this.imageIndex.enabled) {
-      logger.debug('Image metadata indexing is off; no image is indexed, in the vault or an external folder');
-
-      return;
     }
 
-    this.imageSweep = this.runImageSweep(force);
+    if (this.closing) return;
+    const other = await this.runIndexSweep('other_files', this.otherFileIndex.reconcile(true, force));
+
+    this.recordExternalFailures([other]);
+    if (this.closing) return;
+    if (startup || !this.imageIndex.enabled) await this.database.saveToDisk();
+
+    if (this.imageIndex.enabled && !this.closing) {
+      this.imageSweep = this.runImageSweep(force);
+      if (startup) {
+        this.imageSweep = this.imageSweep.catch((error: unknown) => logger.error('Image metadata indexing failed', error));
+      } else await this.imageSweep;
+    }
+
+    if (!this.closing) this.reportUnindexedExternalFiles();
   }
 
-  private runImageSweep(force: boolean): Promise<void> {
+  private async runImageSweep(force: boolean): Promise<void> {
     const started = performance.now();
+    const result = await this.runIndexSweep('image_files', this.imageIndex.reconcile(true, force));
 
-    return this.runIndexSweep('image_files', this.imageIndex.reconcile(true, force))
-      .then(async result => {
-        logger.debug('Image sweep complete', { force, indexed: result.filesIndexed, removed: result.filesRemoved,
-          failed: result.failedPaths.length, ms: Math.round(performance.now() - started) });
-
-        if (!this.closing) await this.database.saveToDisk();
-      })
-      .catch((error: unknown) => logger.error('Image metadata indexing failed', error));
+    this.recordExternalFailures([result]);
+    logger.debug('Image sweep complete', { force, indexed: result.filesIndexed, removed: result.filesRemoved,
+      failed: result.failedPaths.length, ms: Math.round(performance.now() - started) });
+    if (!this.closing) await this.database.saveToDisk();
   }
 
   private reportUnindexedExternalFiles(): void {
@@ -1835,8 +1846,9 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       .catch((error: unknown) => logger.error('External folder status could not be published', error));
   }
 
-  private recordExternalFailures(results: readonly { failedPaths: readonly string[]; unavailablePaths?: readonly string[] }[]): void {
-    const failures: ExternalRootFailure[] = [];
+  private recordExternalFailures(results: readonly { failedPaths: readonly string[]; unavailablePaths?: readonly string[] }[], sources: readonly IndexedDataFile[] = []): void {
+    const failures: ExternalRootFailure[] = sources.flatMap(source => source.status !== 'ready' && source.error
+      ? [{ path: source.path, reason: source.error }] : []);
 
     for (const result of results) {
       for (const path of result.failedPaths) {
@@ -1857,59 +1869,47 @@ export class VaultQueryAPI implements IVaultQueryAPI {
 
   private async runExternalRefresh(scopes?: ExternalRefreshScope[]): Promise<void> {
     if (this.closing) return;
+
+    if (!scopes) {
+      await this.reconcileFiles(false, false);
+      QueryRefreshRegistry.scheduleAutoRefresh();
+
+      return;
+    }
+
     const candidates = new Set<string>();
     const removals = new Set<string>();
 
-    if (!scopes) {
-      await this.externalRoots.refresh();
-      this.externalRoots.startWatching();
-      this.syncExternalSchedules();
-    } else {
-      for (const scope of scopes) {
-        const diff = await this.externalRoots.refresh(scope);
+    for (const scope of scopes) {
+      const diff = await this.externalRoots.refresh(scope);
 
-        if (scope.file) this.invalidateFileSnapshots(scope.file);
-
-        for (const path of [...diff.added, ...diff.changed]) {
-          candidates.add(path);
-        }
-
-        for (const path of diff.removed) {
-          removals.add(path);
-        }
-      }
-
-      this.externalRoots.startWatching();
-      this.syncExternalSchedules();
-
-      for (const [index] of this.snapshotIndexes) {
-        for (const path of index.retryPaths()) {
-          if (this.externalRoots.has(path) && this.externalRoots.selects(path)
-            && scopes.some(scope => externalScopeContains(scope, path))) candidates.add(path);
-        }
-      }
-
-      if (!candidates.size && !removals.size) return;
+      if (scope.file) this.invalidateFileSnapshots(scope.file);
+      for (const path of [...diff.added, ...diff.changed]) candidates.add(path);
+      for (const path of diff.removed) removals.add(path);
     }
 
+    this.externalRoots.startWatching();
+    this.syncExternalSchedules();
+    const retries = this.snapshotIndexes.flatMap(([index]) => index.retryPaths());
+
+    for (const source of this.getDataFileSources()) {
+      if (source.status !== 'ready') retries.push(source.path);
+    }
+
+    for (const path of retries) {
+      if (this.externalRoots.has(path) && this.externalRoots.selects(path)
+        && scopes.some(scope => externalScopeContains(scope, path))) candidates.add(path);
+    }
+
+    if (!candidates.size && !removals.size) return;
     const changed = [...candidates], removed = [...removals];
+    const results = [await this.otherFileIndex.processBatch(removed, changed)];
 
-    const refresh = (index: ImageIndexingService | OtherFileIndexingService) => scopes
-      ? index.processBatch(removed, changed) : index.reconcile(true);
-
-    const results = [await refresh(this.otherFileIndex)];
-
-    if (this.settings.enableDataFileReads) {
-      const csv = this.getCsvIndexingService();
-
-      results.push(await (scopes ? csv.processBatch(removed, changed) : csv.reconcile(false)));
-    }
-
-    if (this.imageIndex.enabled) results.push(await refresh(this.imageIndex));
-    this.recordExternalFailures(results);
-    if (!scopes) this.reportUnindexedExternalFiles();
+    if (this.settings.enableDataFileReads) results.push(await this.getCsvIndexingService().processBatch(removed, changed));
+    if (this.imageIndex.enabled) results.push(await this.imageIndex.processBatch(removed, changed));
+    this.recordExternalFailures(results, this.getDataFileSources().filter(source => candidates.has(source.path)));
     if (!this.closing) await this.database.saveToDisk();
-    QueryRefreshRegistry.scheduleAutoRefresh(scopes ? ['other_files', 'image_files', ...[...changed, ...removed].filter(isDataFilePath)] : undefined);
+    QueryRefreshRegistry.scheduleAutoRefresh(['other_files', 'image_files', ...[...changed, ...removed].filter(isDataFilePath)]);
   }
 
   private externalConfigurationKey(): string {
@@ -1926,12 +1926,12 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     const key = this.externalConfigurationKey();
 
     if (key === this.externalSettingsKey) return;
-    this.externalSettingsKey = key;
     if (this.closing) return;
 
     this.externalRefresh = this.externalRoots.exclusive(() => this.runExternalRefresh());
 
     await this.externalRefresh;
+    this.externalSettingsKey = key;
   }
 
   public getExternalRootStatus(): readonly ExternalRootStatus[] {
@@ -2007,13 +2007,13 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     const key = this.imageConfigurationKey();
 
     if (key === this.imageSettingsKey) return;
-    this.imageSettingsKey = key;
     this.imageIndex.updateSelection();
     if (this.closing) return;
 
     this.imageSweep = this.runImageSweep(false);
 
     await this.imageSweep;
+    this.imageSettingsKey = key;
   }
 
   private otherFileConfigurationKey(): string {
@@ -2040,8 +2040,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     this.preparedWrites.updateAccess();
     const readsChanged = this.tabularFileReadsEnabled !== this.settings.enableDataFileReads;
 
-    this.tabularFileReadsEnabled = this.settings.enableDataFileReads;
-    if (!readsChanged) return;
+    if (!readsChanged && !this.csvStartupError) return;
 
     try {
       if (this.csvIndexingService) await this.csvIndexingService.updateSettings();
@@ -2052,17 +2051,14 @@ export class VaultQueryAPI implements IVaultQueryAPI {
         await this.getCsvIndexingService().updateSettings();
       }
 
-      this.csvStartupError = undefined;
-
       await this.database.saveToDisk();
+      this.tabularFileReadsEnabled = this.settings.enableDataFileReads;
+      this.csvStartupError = undefined;
     }
     catch (error) {
       this.csvStartupError = error;
 
- throw error;
-    }
-    finally {
-      window.setTimeout(() => { void QueryRefreshRegistry.refreshAll(); }, 0);
+      throw error;
     }
   }
 
@@ -2073,7 +2069,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       const destination = currentPath + path.slice(previousPath.length);
       const file = this.app.vault.getAbstractFileByPath(destination);
 
-      if (file instanceof TFile && file.extension === 'md' && this.shouldIndexFile(file)) {
+      if (file instanceof TFile && isMarkdownPath(file.path) && this.shouldIndexFile(file)) {
         this.providerSnapshots.renamePath(path, destination);
       }
     }
@@ -2165,7 +2161,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       if (!this.providerSnapshots.ready(name) && !this.csvIndexingService?.hasReadyRelation(name)) return undefined;
     }
 
-    return Object.freeze(Object.keys(results[0]).filter(column => !/^_vq_/i.test(column)));
+    return Object.freeze(publicDataColumns(Object.keys(results[0])));
   }
 
   private getOtherFileWriteService(): OtherFileWriteService {
@@ -2254,7 +2250,10 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       else if (publication.kind === 'unavailable') this.emitIndexed([publication.source.path], true, 'csv', [publication.source.path, '_vq_data_files']);
       else if (publication.kind === 'remove') this.emit('file-removed', { path: publication.path });
 
-      if (publication.kind === 'reset') QueryRefreshRegistry.scheduleAutoRefresh();
+      if (publication.kind === 'reset') {
+        this.emit('files-indexed', { paths: [], isUpdate: true, source: 'csv' });
+        QueryRefreshRegistry.scheduleAutoRefresh();
+      }
       else QueryRefreshRegistry.scheduleAutoRefresh([csvPublicationPath(publication), '_vq_data_files']);
     }, async () => {
       await this.database.saveToDisk();
@@ -2269,16 +2268,27 @@ export class VaultQueryAPI implements IVaultQueryAPI {
   }
 
   public async rebuildTableViews(): Promise<void> {
-    await this.database.schema.rebuildTableViews(this.settings.enableDynamicTableViews);
+    await this.indexingService.rebuildTableViews();
   }
 
   public async execute(sql: string, params: unknown[] = [], noteSource?: NoteSource): Promise<number> {
-    if (noteSource) sql = await resolveQueryTemplate(sql, this.app, noteSource);
+    const bindings = this.templateBindings(sql, noteSource);
+
+    if (bindings) sql = await resolveQueryTemplate(sql, this.app, noteSource, bindings);
+    else if (noteSource) sql = await resolveQueryTemplate(sql, this.app, noteSource);
     this.assertProviderSnapshotWriteAllowed(sql);
 
     const unsupported = findDisallowedStatement(sql, true);
 
     if (unsupported) return this.rejectStatement(unsupported.statement, unsupported.keyword);
+
+    const targets = this.getSqlMutationTargets(sql).map(sqliteIdentifierKey);
+
+    if (targets.length) {
+      const warning = this.checkForUnindexedData(sql, targets);
+
+      if (warning) throw new Error(warning);
+    }
 
     const { selects, actions, fileActions } = classifySqlBatch(sql);
     const assertWriteAccess = () => {
@@ -2306,17 +2316,16 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       for (const statement of splitSqlStatements(sql)) {
         const operation = detectSqlOperation(statement);
 
-        if (operation) {
-          const dependencies = await this.csvDependencies.resolve(statement);
-
-          await this.tableProviderService.prepareLazyTablesForRead(dependencies.relations);
-        }
-
         // SELECT must be consumed completely so an action runs for every matching row.
         if (operation === 'select') {
-          await this.database.all(statement, toSqlParameters(params));
+          const images = await this.prepareWriteDependencies(statement);
+
+          if (fileActions) assertWriteAccess();
+
+          await this.database.all(statement, toSqlParameters(params), images);
         }
         else {
+          if (operation) await this.tableProviderService.prepareLazyTablesForRead((await this.csvDependencies.resolve(statement)).relations);
           rowsModified += await this.database.run(statement, toSqlParameters(params));
           this.registerCustomView(statement);
         }
@@ -2342,9 +2351,8 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     const created = parseSQLObjectName(statement, 'VIEW');
     const dropped = parseDroppedSQLObjectName(statement, 'VIEW');
 
-    if (created) this.registeredCustomViews.set(created, statement);
-    if (dropped) this.registeredCustomViews.delete(dropped);
-    if (created || dropped) this.customViewKeys = undefined;
+    if (created) this.registeredCustomViews.set(sqliteIdentifierKey(created), statement);
+    if (dropped) this.registeredCustomViews.delete(sqliteIdentifierKey(dropped));
   }
 
   private sqlCompletionProvider: SqlCompletionProvider | null = null;
@@ -2476,7 +2484,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
 
   public async getQueryProviderStatus(sql: string): Promise<TableProviderStatus[]> {
     if (!this.tableProviderService.hasProviderDefinitionDiscovery()) return [];
-    const referenced = new Set([...this.getSqlAnalysis(sql).exactReferences].map(name => sqliteIdentifierKey(name)));
+    const referenced = new Set((await this.csvDependencies.resolve(sql)).relations.map(sqliteIdentifierKey));
 
     if (!referenced.size) return [];
 
@@ -2520,25 +2528,69 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     };
   }
 
-  public async registerCustomFunction(name: string, source: string): Promise<void> {
+  private async definitionDatabase(): Promise<VaultDatabase> {
+    if (this.indexingWorker) {
+      if (this.getIndexingStatus().isIndexing) await this.waitForIndexing();
+
+      await this.transferToMainThread();
+    }
+
+    if (!(this.database instanceof VaultDatabase)) throw new Error('Waiting for the main database.');
+
+    return this.database;
+  }
+
+  public async registerCustomFunction(name: string, source: string, sourcePath?: string): Promise<void> {
     if (!this.settings.enableJavaScriptFunctions) {
       throw new Error('JavaScript SQL functions are disabled in VaultQuery settings.');
     }
 
-    await this.database.registerCustomFunction(name, source);
+    const database = await this.definitionDatabase();
+
+    database.registerCustomFunction(name, source);
+
+    if (sourcePath) {
+      const params = userFunctionToParams(sourcePath, { function_name: name, source });
+
+      await database.run(INDEXING_SQL.INSERT_USER_FUNCTION, params);
+    }
+
+    await this.mirrorDefinition(mirror => mirror.registerCustomFunction(name, source));
+  }
+
+  private async mirrorDefinition(work: (mirror: WorkerDatabase) => Promise<unknown>): Promise<void> {
+    const mirror = this.queryMirror;
+
+    if (!mirror) return;
+
+    try {
+      await work(mirror);
+    } catch (error) {
+      if (this.queryMirror === mirror) this.disableQueryMirror(`Definition synchronization failed: ${getErrorMessage(error)}`);
+    }
   }
 
   private async removeDefinitions(paths?: string[]): Promise<void> {
     const filter = paths ? ` WHERE path IN (${paths.map(() => '?').join(',')})` : '';
 
     for (const [table, column, kind, prefix] of [
+      ['_user_functions', 'function_name', 'FUNCTION', ''],
       ['_user_views', 'view_name', 'VIEW', ''],
       ['_user_triggers', 'trigger_name', 'TRIGGER', USER_TRIGGER_PREFIX],
     ]) {
       const rows = await this.database.all(`SELECT ${column} AS name FROM ${table}${filter}`, paths);
 
       if (!rows.length) continue;
-      for (const row of rows) await this.database.run(`DROP ${kind} IF EXISTS ${quoteIdentifier(prefix + String(row.name))}`);
+
+      for (const row of rows) {
+        const name = prefix + String(row.name);
+
+        if (kind === 'FUNCTION') {
+          await this.database.registerCustomFunction(name);
+
+          await this.mirrorDefinition(mirror => mirror.registerCustomFunction(name));
+        } else await this.database.run(`DROP ${kind} IF EXISTS ${quoteIdentifier(name)}`);
+      }
 
       await this.database.run(`DELETE FROM ${table}${filter}`, paths);
     }
@@ -2546,20 +2598,10 @@ export class VaultQueryAPI implements IVaultQueryAPI {
 
   public async registerNoteView(path: string, name: string, sql: string): Promise<void> {
     this.assertProviderSnapshotWriteAllowed(sql);
-    if (this.getIndexingStatus().isIndexing) await this.waitForIndexing();
-    await this.transferToMainThread();
-    if (!(this.database instanceof VaultDatabase)) throw new Error('Waiting for the main database.');
+    const database = await this.definitionDatabase();
 
-    if (!await this.database.registerNoteView(path, name, sql)) return;
-    const mirror = this.queryMirror;
-
-    if (mirror) {
-      try {
-        await mirror.registerNoteView(path, name, sql);
-      } catch (error) {
-        if (this.queryMirror === mirror) this.disableQueryMirror(`View synchronization failed: ${getErrorMessage(error)}`);
-      }
-    }
+    if (!await database.registerNoteView(path, name, sql)) return;
+    await this.mirrorDefinition(mirror => mirror.registerNoteView(path, name, sql));
 
     await this.reindexNote(path);
   }
@@ -2603,7 +2645,16 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     if (!this.settings.enableTriggers) throw new Error('Triggers are disabled.');
     const activationSql = sourcePath ? await resolveQueryTemplate(triggerSql, this.app, sourcePath) : triggerSql;
 
-    await this.database.registerTrigger(triggerName, triggerSql, sourcePath, activationSql);
+    const database = await this.definitionDatabase();
+
+    if (!database.registerTrigger(triggerName, triggerSql, sourcePath, activationSql)) return;
+
+    if (sourcePath) {
+      await this.mirrorDefinition(mirror => mirror.run(INDEXING_SQL.INSERT_USER_TRIGGER,
+        userTriggerToParams(sourcePath, { trigger_name: triggerName, trigger_sql: triggerSql })));
+    }
+
+    await this.queueMirrorTriggerSync();
   }
 
   public async query(sql: string, noteSource?: NoteSource, options?: QueryTemplateOptions): Promise<QueryResult[]> {
@@ -2614,8 +2665,12 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     return this.parameterService;
   }
 
-  private templateBindings(sql: string, options?: QueryTemplateOptions): QueryTemplateOptions['bindings'] {
-    return options?.scope ? { ...options.bindings, parameter: this.parameterService.queryBindings(options.scope, sql) } : options?.bindings;
+  private templateBindings(sql: string, noteSource?: NoteSource, options?: QueryTemplateOptions): QueryTemplateOptions['bindings'] {
+    if (options?.scope) return { ...options.bindings, parameter: this.parameterService.queryBindings(options.scope, sql) };
+    if (options?.bindings?.parameter || !referencesRoot(sql, 'parameter')) return options?.bindings;
+    const path = typeof noteSource === 'string' ? noteSource : noteSource?.path ?? '';
+
+    return { ...options?.bindings, parameter: this.parameterService.noteBindings(path, sql) };
   }
 
   private isIndexedRelation(name: string): boolean {
@@ -2636,7 +2691,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
 
   private async runQuery(sql: string, noteSource: NoteSource | undefined, options?: QueryTemplateOptions): Promise<QueryResult[]> {
     const started = performance.now();
-    const bindings = this.templateBindings(sql, options);
+    const bindings = this.templateBindings(sql, noteSource, options);
 
     for (let attempt = 0; ; attempt++) {
       try {
@@ -2720,10 +2775,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     try {
       return finish(await run());
     } catch (error) {
-      if (!this.indexingWorker || !/no such function/i.test(getErrorMessage(error))) throw error;
-
-      if (this.getIndexingStatus().isIndexing) await this.waitForIndexing();
-      await this.transferToMainThread();
+      await this.recoverWorkerFunction(error);
       dependencies = await this.prepareReadDependencies(sql, dependencies);
 
       return finish(await run());
@@ -2752,6 +2804,14 @@ export class VaultQueryAPI implements IVaultQueryAPI {
 
   private recordCsvHeaders(rows: QueryResult[], dependencies: CsvQueryDependenciesResult): void {
     this.dataFileColumns.set(rows, this.csvHeadersForResults(rows, dependencies));
+  }
+
+  private async recoverWorkerFunction(error: unknown, signal?: AbortSignal): Promise<void> {
+    if (!this.indexingWorker || !/no such function/i.test(getErrorMessage(error))) throw error;
+    if (this.getIndexingStatus().isIndexing) await this.waitForIndexing();
+    if (signal) throwIfQueryAborted(signal);
+
+    await this.transferToMainThread();
   }
 
   private handleQueryMirrorError(mirror: WorkerDatabase, error: unknown, fallback = true): boolean {
@@ -2820,7 +2880,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     try {
       throwIfQueryAborted(signal);
 
-      const bindings = this.templateBindings(sql, options);
+      const bindings = this.templateBindings(sql, noteSource, options);
 
       if (noteSource || bindings) {
         sql = await awaitQueryOperation(resolveQueryTemplate(sql, this.app, noteSource, bindings), signal);
@@ -2850,13 +2910,19 @@ export class VaultQueryAPI implements IVaultQueryAPI {
         let batch: IteratorResult<QueryRow[]>;
 
         try {
-          batch = await awaitQueryOperation(iterator.next(), signal);
+          batch = await awaitQueryOperation(mirror ? iterator.next() : this.executeQuerySafely(() => iterator!.next()), signal);
         }
         catch (error) {
           throwIfQueryAborted(signal);
-          if (error instanceof QueryIterationInvalidatedError || !mirror) throw error;
+          if (error instanceof QueryIterationInvalidatedError) throw error;
 
-          if (!this.handleQueryMirrorError(mirror, error, !delivered)) throw error;
+          if (mirror) {
+            if (!this.handleQueryMirrorError(mirror, error, !delivered)) throw error;
+          } else {
+            if (delivered) throw error;
+
+            await awaitQueryOperation(this.recoverWorkerFunction(error, signal), signal);
+          }
 
           ({ iterator, dependencies } = await this.restartOnMainDatabase(iterator, sql, dependencies, signal));
           mirror = null;
@@ -2896,7 +2962,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     return { iterator: this.database.iterateQueryBatches(sql, [], { signal, images: this.providerImages(refreshed) }), dependencies: refreshed };
   }
 
-  private async prepareReadDependencies(sql: string, context?: CsvQueryDependenciesResult, timings?: SnapshotTimings): Promise<CsvQueryDependenciesResult> {
+  private async prepareReadDependencies(sql: string, context?: CsvQueryDependenciesResult, timings?: SnapshotTimings, waitForPending = false): Promise<CsvQueryDependenciesResult> {
     let dependencies = context ? await this.csvDependencies.revalidate(sql, context) : await this.csvDependencies.resolve(sql);
 
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -2933,7 +2999,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
         if (dependencies.relations.some(name => isDataFilePath(name) || sqliteIdentifierKey(name) === '_vq_data_files')) {
           waited = true;
 
-          await this.ensureCsvQueryReady(sql, false, dependencies);
+          await this.ensureCsvQueryReady(sql, waitForPending, dependencies);
         }
       } catch (error) {
         readinessError = error instanceof Error ? error : new Error(getErrorMessage(error));
@@ -2965,10 +3031,8 @@ export class VaultQueryAPI implements IVaultQueryAPI {
   private queryDependsOnProviderReadiness(sql: string): boolean {
     const referencedTables = this.getSqlAnalysis(sql).exactReferences;
 
-    this.customViewKeys ??= new Set(Array.from(this.registeredCustomViews.keys(), sqliteIdentifierKey));
-
     for (const tableName of referencedTables) {
-      if (this.tableProviderService.hasRegisteredTable(tableName) || this.customViewKeys.has(sqliteIdentifierKey(tableName))) return true;
+      if (this.tableProviderService.hasRegisteredTable(tableName) || this.registeredCustomViews.has(sqliteIdentifierKey(tableName))) return true;
     }
 
     return false;
@@ -3015,6 +3079,10 @@ export class VaultQueryAPI implements IVaultQueryAPI {
   }
 
   public async needsIndexing(file: TFile): Promise<boolean> {
+    if (!isMarkdownPath(file.path) && !isDataFilePath(file.path)) {
+      return this.snapshotIndexes.some(([index]) => index.selected(file.path) && index.needsIndexing(file));
+    }
+
     if (!this.shouldIndexFile(file)) return false;
 
     if (isDataFilePath(file.path)) {
@@ -3057,66 +3125,61 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       }
     };
 
-    try {
-      await step('external roots', () => {
-        if (this.externalReconcileTimer !== undefined) window.clearTimeout(this.externalReconcileTimer);
-        this.pendingExternalScopes.clear();
-        this.pendingExternalFullRefresh = false;
-        window.clearInterval(this.externalStatusPoll);
-        this.syncExternalSchedules();
-        this.externalRoots.dispose();
-      });
+    await step('external roots', () => {
+      if (this.externalReconcileTimer !== undefined) window.clearTimeout(this.externalReconcileTimer);
+      this.pendingExternalScopes.clear();
+      this.pendingExternalFullRefresh = false;
+      window.clearInterval(this.externalStatusPoll);
+      this.syncExternalSchedules();
+      this.externalRoots.dispose();
+    });
 
-      await step('reindex', () => this.reindexQueue);
-      await step('file sweep', () => this.fileSweep);
-      await step('mirror restoration', () => this.mirrorRestoration);
-      await step('prepared writes', () => this.preparedWrites.dispose());
+    await step('reindex', () => this.reindexQueue);
+    await step('file sweep', () => this.fileSweep);
+    await step('mirror restoration', () => this.mirrorRestoration);
+    await step('prepared writes', () => this.preparedWrites.dispose());
 
-      await step('other files', () => {
-        this.otherFileIndex.dispose();
+    await step('other files', () => {
+      this.otherFileIndex.dispose();
 
-        return this.otherFileIndex.waitForIdle();
-      });
+      return this.otherFileIndex.waitForIdle();
+    });
 
-      await step('images', () => {
-        this.imageIndex.dispose();
+    await step('images', () => {
+      this.imageIndex.dispose();
 
-        return this.imageIndex.waitForIdle();
-      });
+      return this.imageIndex.waitForIdle();
+    });
 
-      await step('image sweep', () => this.imageSweep);
+    await step('image sweep', () => this.imageSweep);
 
-      await step('external refresh', () => this.externalRefresh);
+    await step('external refresh', () => this.externalRefresh);
 
-      await step('provider snapshots', () => {
-        this.providerSnapshots.dispose();
+    await step('provider snapshots', () => {
+      this.providerSnapshots.dispose();
 
-        return this.providerSnapshots.waitForIdle();
-      });
+      return this.providerSnapshots.waitForIdle();
+    });
 
-      await step('CSV indexing', () => {
-        this.csvIndexingService?.dispose();
+    await step('CSV indexing', () => {
+      this.csvIndexingService?.dispose();
 
-        return this.csvIndexingService?.waitForIdle();
-      });
+      return this.csvIndexingService?.waitForIdle();
+    });
 
-      await step('triggers', () => this.triggerService?.destroy());
+    await step('triggers', () => this.triggerService?.destroy());
 
-      await step('query mirror', () => {
-        const mirror = this.queryMirror;
+    await step('query mirror', () => {
+      const mirror = this.queryMirror;
 
-        if (!mirror) return;
-        this.queryMirror = null;
-        this.queryMirrorDisabledReason = 'plugin shutdown';
+      if (!mirror) return;
+      this.queryMirror = null;
+      this.queryMirrorDisabledReason = 'plugin shutdown';
 
-        return VaultQueryAPI.closeQuietly(mirror);
-      });
+      return VaultQueryAPI.closeQuietly(mirror);
+    });
 
-      await this.database.close();
-    }
-    finally {
-      CustomSQLFunctions.clearSyncHandlers();
-    }
+    await this.database.close();
   }
 
   public async checkDatabaseHealthAsync(): Promise<DatabaseHealth> {
@@ -3254,6 +3317,8 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     }
     catch (error: unknown) {
       const message = getErrorMessage(error);
+
+      if (error instanceof QueryIterationInvalidatedError || error instanceof ProviderSnapshotUnavailableError) throw error;
       const table = missingQueryRelation(message);
 
       if (table) {
@@ -3332,8 +3397,8 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     return analysis;
   }
 
-  private checkForUnindexedData(sql: string): string | null {
-    const tableNames = this.getSqlAnalysis(sql).referencedTables;
+  private checkForUnindexedData(sql: string, targets: readonly string[] = []): string | null {
+    const tableNames = new Set([...this.getSqlAnalysis(sql).referencedTables, ...targets]);
 
     const warnings = Object.entries(TABLE_FEATURE_CONFIG)
       .filter(([table, config]) => tableNames.has(table) && !this.settings.enabledFeatures[config.setting])
@@ -3344,18 +3409,15 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     return warnings.length > 0 ? warnings.join('\n\n') : null;
   }
 
-  private async preparePreviewDependencies(sql: string): Promise<void> {
-    const dependencies = await this.csvDependencies.resolve(sql);
-
-    await this.ensureCsvQueryReady(sql, true, dependencies);
-
-    await this.tableProviderService.prepareLazyTablesForRead(dependencies.relations);
+  private async prepareWriteDependencies(sql: string) {
+    return this.providerImages(await this.prepareReadDependencies(sql, undefined, undefined, true));
   }
 
-  public async previewQuery(sql: string, params: unknown[] = [], noteSource?: NoteSource, gridEdit = false): Promise<PreviewResult> {
-    if (noteSource) {
-      sql = await resolveQueryTemplate(sql, this.app, noteSource);
-    }
+  public async previewQuery(sql: string, params: unknown[] = [], noteSource?: NoteSource, gridEdit = false, scope?: ParameterScope): Promise<PreviewResult> {
+    const bindings = this.templateBindings(sql, noteSource, { scope });
+
+    if (bindings) sql = await resolveQueryTemplate(sql, this.app, noteSource, bindings);
+    else if (noteSource) sql = await resolveQueryTemplate(sql, this.app, noteSource);
 
     const attachment = attachedWriteTarget(sql);
 
@@ -3382,14 +3444,22 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       throw new Error(ERROR_MESSAGES.WRITE_OPERATIONS_DISABLED);
     }
 
+    if (!this.settings.enabledFeatures.indexTables && targets.some(isMarkdownTableTarget)) {
+      throw new Error('Table indexing is disabled. Enable "Index tables" in VaultQuery settings before editing tables.');
+    }
+
+    checkUpdateFields(sql, targets);
+    const warning = this.checkForUnindexedData(sql, targets);
+
+    if (warning) throw new Error(warning);
+
     if (otherFileDml || imageDml) {
       if (this.getIndexingStatus().isIndexing) await this.waitForIndexing();
       await this.transferToMainThread();
-      await this.preparePreviewDependencies(sql);
-
+      const images = await this.prepareWriteDependencies(sql);
       const writes = this.getOtherFileWriteService();
 
-      return imageDml ? writes.previewImages(sql, params) : writes.preview(sql, params);
+      return imageDml ? writes.previewImages(sql, params, images) : writes.preview(sql, params, images);
     }
 
     const csvTarget = csvWriteTarget(sql);
@@ -3397,14 +3467,12 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     if (csvTarget) {
       assertDataFileReads(this.settings);
       await this.ensureCsvQueryReady(`SELECT * FROM ${quoteIdentifier(csvTarget)}`, true);
-      await this.preparePreviewDependencies(sql);
+      const images = await this.prepareWriteDependencies(sql);
 
-      return this.getCsvWriteService().preview(csvTarget, sql, params);
+      return this.getCsvWriteService().preview(csvTarget, sql, params, images);
     }
 
-    await this.preparePreviewDependencies(sql);
-
-    checkUpdateFields(sql, targets);
+    const images = await this.prepareWriteDependencies(sql);
 
     // Don't wait for indexing - previews are read-only (they rollback)
     // and can work with partial data
@@ -3416,23 +3484,20 @@ export class VaultQueryAPI implements IVaultQueryAPI {
     try {
       const database = this.database;
       const assertAccess = this.preparedWrites.captureAccess('markdown');
-      const result = await database.previewDML(sql, params);
+      const result = await database.previewDML(sql, params, images);
 
       this.validatePreviewResult(result);
       const changes = await this.writeSyncService.prepareChanges(result);
 
       if (gridEdit) {
         changes.strict = true;
-        const indexed = ['notes', 'notes_with_properties', 'properties'].includes(targets[0]) ? []
-          : await database.all('SELECT path,modified,size,content_status,content FROM notes WHERE path IN (SELECT value FROM json_each(?))', [JSON.stringify([...changes.sources.keys()])]);
-
-        checkGridMarkdown(result, changes, indexed);
+        checkGridMarkdown(result, changes);
       }
 
       const preview = copyPreviewForApply(result);
 
       result.planId = this.preparedWrites.add('markdown', [...changes.sources.keys()],
-        { preview, changes, database }, assertAccess);
+        { preview, changes, database, images }, assertAccess);
 
       return result;
     }
@@ -3519,7 +3584,7 @@ export class VaultQueryAPI implements IVaultQueryAPI {
       try {
         affectedPaths = await this.writeSyncService.syncChanges(plan.changes, assertAccess);
         assertAccess();
-        await plan.database.applyDML(plan.preview);
+        await plan.database.applyDML(plan.preview, plan.images, affectedPaths);
         const files = plan.changes.intents.filter(intent => intent.type === 'editNoteFile');
 
         if (files.length) await this.refreshWrittenFiles(files.flatMap(file => file.destination ? [file.path, file.destination] : [file.path]));

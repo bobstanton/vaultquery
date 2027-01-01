@@ -2,23 +2,12 @@ import type { Database } from 'sql.js';
 import { generateFileLink, resolveLinkTarget } from '../utils/MarkdownLinkUtils';
 import type { App } from 'obsidian';
 import { SharedSQLFunctions } from './SharedSQLFunctions';
-import { clearSyncHandlers, registerSyncBridge } from './SyncHandlers';
 
 export class CustomSQLFunctions extends SharedSQLFunctions {
-  static clearSyncHandlers(): void {
-    clearSyncHandlers();
-  }
-
   static register(db: Database, app: App): void {
-    this.registerRegexFunctions(db);
-    this.registerPropertyFunctions(db);
-    this.registerMeasurementFunctions(db);
-    this.registerDateFunctions(db);
+    this.registerPortable(db);
     this.registerLinkFunctions(db, (path, subpath, alias) => generateFileLink(app, path, '', subpath, alias ?? ''));
-    this.registerPathFunctions(db);
-    this.registerGeoFunctions(db);
     this.registerResolveFunctions(db, app);
-    registerSyncBridge(db);
   }
 
   private static registerResolveFunctions(db: Database, app: App): void {

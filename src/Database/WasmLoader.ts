@@ -5,6 +5,8 @@ import { logger as rootLogger } from '../utils/logger';
 import { sha256Hex } from '../utils/Sha256';
 import { CDN_URL, WASM_CACHE_FILENAME } from './SqlJsVersion';
 
+declare const __SQL_WASM_SHA256__: string;
+
 const logger = rootLogger.scope('WasmLoader');
 
 const exifKitVersion = '0.3.0';
@@ -19,12 +21,20 @@ interface WasmLoadResult {
   fromCdn: boolean;
 }
 
-export function loadWasmBinary(adapter: VaultFileAdapter, pluginDir: string, wasmSettings: WasmSettings): Promise<WasmLoadResult> {
+export async function loadWasmBinary(adapter: VaultFileAdapter, pluginDir: string, wasmSettings: WasmSettings): Promise<WasmLoadResult> {
   const source = wasmSettings.source;
   const filename = source === 'local' ? 'sql-wasm.wasm' : WASM_CACHE_FILENAME;
   const localPath = wasmSettings.customPath.trim() || `${pluginDir}/${filename}`;
 
-  return loadBinary(adapter, source, localPath, CDN_URL);
+  const result = await loadBinary(adapter, source, localPath, CDN_URL);
+
+  if (result.fromCdn || (source === 'auto' && !wasmSettings.customPath.trim())) {
+    if (await sha256Hex(result.wasmBinary) !== __SQL_WASM_SHA256__) {
+      throw new Error(result.fromCdn ? 'The sql.js download failed SHA-256 verification.' : `Invalid sql.js checksum. Remove ${localPath} and reload the plugin.`);
+    }
+  }
+
+  return result;
 }
 
 export async function loadExifKitModule(adapter: VaultFileAdapter, pluginDir: string, settings: WasmSettings): Promise<WebAssembly.Module> {

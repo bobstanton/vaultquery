@@ -9,10 +9,12 @@ export function isProviderTableArriving(status: TableProviderStatus | undefined,
 }
 
 export class ProviderSnapshotUnavailableError extends Error {
+  public readonly tableName?: string;
   public providerWait?: { tableName: string; timeoutMs: number; status: TableProviderStatus };
 
-  public constructor(message: string, public readonly tableName?: string) {
+  public constructor(message: string, tableName?: string) {
     super(message);
+    this.tableName = tableName;
     this.name = 'ProviderSnapshotUnavailableError';
   }
 }

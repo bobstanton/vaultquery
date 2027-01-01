@@ -9,7 +9,7 @@ import { ConfirmationModal } from '../Modals/ConfirmationModal';
 import { addFloatingButtons } from './OutputChrome';
 import { exportNameFor } from './ExportMenu';
 import type { RenderContext } from './BaseRenderer';
-import { previewRowCount, previewTotalRowCount } from '../Services/PreviewService';
+import { hasPreviewChanges, previewRowCount, previewTotalRowCount } from '../Services/PreviewService';
 import type { PreviewResult } from '../Services/PreviewService';
 
 export interface PreviewRenderContext extends RenderContext {
@@ -243,28 +243,7 @@ export class PreviewGridRenderer {
   }
 
   private static createActionButtons(previewResult: PreviewResult, container: HTMLElement, context: PreviewRenderContext, presentation: PreviewPresentation): void {
-    const { op, multiResults } = previewResult;
-
-    let rowCount: number;
-
-    if (op === 'multi' && multiResults) {
-      rowCount = previewTotalRowCount(multiResults);
-    }
-    else {
-      rowCount = previewRowCount(previewResult);
-    }
-
-    if (rowCount === 0) {
-      return;
-    }
-
-    if (op === 'update') {
-      const changedFieldCount = presentation.changedFields;
-
-      if (changedFieldCount === 0) {
-        return;
-      }
-    }
+    if (!hasPreviewChanges(previewResult) || (previewResult.op === 'update' && !presentation.changedFields)) return;
 
     const actions = createWriteButtons(container);
 

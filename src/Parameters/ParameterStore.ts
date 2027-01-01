@@ -1,5 +1,7 @@
-import { changedNames, sameValue } from './ParameterDefinitions';
-import type { ParameterDefinition, ParameterScopeRequest } from './ParameterTypes';
+import type { ParameterRegistry } from './ParameterRegistry';
+import { isParameterValue } from './ParameterBuiltins';
+import { changedNames, coerceWith, sameValue } from './ParameterDefinitions';
+import type { ParameterDefinition, ParameterScopeRequest, ParameterValue } from './ParameterTypes';
 
 export interface RecordChange {
   names: ReadonlySet<string>;
@@ -170,6 +172,25 @@ export class NoteParameters {
     this.values.write(updates, options);
   }
 
+  effectiveValues(registry: ParameterRegistry, definitions = this.definitions(), stored = (name: string) => this.values.get(name), names?: Iterable<string>): Record<string, ParameterValue> {
+    const wanted = names ? new Set(names) : undefined;
+    const values = new Map<string, ParameterValue>();
+
+    for (const definition of definitions) {
+      if (wanted && !wanted.has(definition.name)) continue;
+      values.set(definition.name, coerceWith(registry, definition, stored(definition.name)) ?? definition.defaultValue);
+    }
+
+    for (const name of this.publishedNames()) {
+      if (values.has(name) || (wanted && !wanted.has(name))) continue;
+      const value = this.values.get(name);
+
+      if (isParameterValue(value)) values.set(name, value);
+    }
+
+    return Object.fromEntries(values);
+  }
+
   publishedNames(): Set<string> {
     const names = new Set<string>();
 
@@ -195,8 +216,24 @@ export class NoteParameters {
 export class ParameterStore {
   private readonly notes = new Map<string, NoteParameters>();
 
+  private readonly snapshots = new WeakMap<NoteParameters, { definitions: readonly ParameterDefinition[]; raw: object; values: Record<string, unknown> }>();
+
+  constructor(private readonly registry: ParameterRegistry) {}
+
   bindings(path: string): Record<string, unknown> | undefined {
-    return this.notes.get(path)?.values.bindings();
+    const note = this.notes.get(path);
+
+    if (!note) return;
+    const definitions = note.definitions();
+    const raw = note.values.bindings();
+    const snapshot = this.snapshots.get(note);
+
+    if (snapshot?.raw === raw && snapshot.definitions === definitions) return snapshot.values;
+    const values = Object.freeze(note.effectiveValues(this.registry));
+
+    this.snapshots.set(note, { definitions, raw, values });
+
+    return values;
   }
 
   note(path: string): NoteParameters {

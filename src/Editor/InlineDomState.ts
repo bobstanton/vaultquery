@@ -13,15 +13,12 @@ export function createInlineSpan(owner: Document, className: string, dataSql: st
 }
 
 export function setInlineSpanValue(span: HTMLElement, baseClass: string, value: string): void {
-  if (!span.isConnected) return;
-
   span.textContent = value;
+  span.removeAttribute('title');
   span.classList.remove(`${baseClass}-loading`, `${baseClass}-error`);
 }
 
 export function setInlineSpanError(span: HTMLElement, baseClass: string, error: unknown, label: string): void {
-  if (!span.isConnected) return;
-
   span.textContent = label;
   span.title = getErrorMessage(error);
   span.classList.remove(`${baseClass}-loading`);

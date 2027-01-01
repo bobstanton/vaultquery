@@ -1,6 +1,8 @@
 import type { Statement, QueryExecResult } from 'sql.js';
 import type { QueryRow, QueryValue } from './QueryValues';
 
+export const BATCH_ROWS = 256;
+
 type StatementRow = QueryRow;
 type StatementParam = string | number | null | Uint8Array;
 type MultiRowInsertRunner = (sql: string, params: StatementParam[]) => void;
@@ -18,13 +20,18 @@ export function queryStatementValues(stmt: Statement, params: StatementParam[] =
   }
 }
 
-export function collectStatementRows(stmt: Statement, transfers?: Set<ArrayBuffer>): StatementRow[] {
-  const results: StatementRow[] = [];
+export function collectStatementRows(stmt: Statement, transfers?: Set<ArrayBuffer>, onBatch?: (rows: StatementRow[]) => void): StatementRow[] {
+  let results: StatementRow[] = [];
 
   if (!stmt.step()) return results;
   const columnNames = stmt.getColumnNames();
 
   do {
+    if (onBatch && results.length === BATCH_ROWS) {
+      onBatch(results);
+      results = [];
+    }
+
     results.push(rowFromStatementValues(columnNames, stmt.get(), transfers));
   } while (stmt.step());
 
@@ -35,8 +42,8 @@ export function runPreparedStatement(stmt: Statement, params: StatementParam[] =
   withPreparedStatement(stmt, params, () => { stmt.step(); });
 }
 
-export function queryStatementRows(stmt: Statement, params: StatementParam[] = [], transfers?: Set<ArrayBuffer>): StatementRow[] {
-  return withPreparedStatement(stmt, params, () => collectStatementRows(stmt, transfers));
+export function queryStatementRows(stmt: Statement, params: StatementParam[] = [], transfers?: Set<ArrayBuffer>, onBatch?: (rows: StatementRow[]) => void): StatementRow[] {
+  return withPreparedStatement(stmt, params, () => collectStatementRows(stmt, transfers, onBatch));
 }
 
 function withPreparedStatement<T>(stmt: Statement, params: StatementParam[], work: () => T): T {

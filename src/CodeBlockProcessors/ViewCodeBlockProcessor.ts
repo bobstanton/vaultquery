@@ -44,7 +44,11 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
       const limit = this.plugin.settings.viewPreviewLimit;
 
       const query = `SELECT * FROM ${quoteIdentifier(viewName)} LIMIT ${Math.max(1, limit)}`;
-      const results = await this.requireApi().query(query);
+      const api = this.requireApi();
+      const results = limit === 0 ? [] : await api.query(query);
+
+      if (!this.isCurrentRender(container, renderVersion)) return;
+      const dataFileColumns = results.length ? await api.getDataFileColumnNames(results) : undefined;
 
       if (!this.isCurrentRender(container, renderVersion)) {
         return;
@@ -68,6 +72,7 @@ export class ViewCodeBlockProcessor extends BaseUserDefinedProcessor {
 
       const renderContext: RenderContext = {
         results,
+        dataFileColumns,
         parsed: { query },
         container,
         app: this.app,

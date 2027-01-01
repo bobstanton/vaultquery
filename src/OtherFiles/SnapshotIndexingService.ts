@@ -118,6 +118,13 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
     return fileMetadata(file, Date.now(), this.external.sourceFor(file.path) ?? 'vault');
   }
 
+  public needsIndexing(file: IndexableFile, metadata = this.metadata(file)): boolean {
+    const old = this.rows.get(file.path);
+
+    return !old || this.dirty.has(file.path) || this.retries.has(file.path) || old.revision !== metadata.revision
+      || old.source !== metadata.source || Boolean(this.error) || !this.current(old);
+  }
+
   public paths(): string[] { return [...this.rows.keys()]; }
   public has(path: string): boolean { return this.rows.has(path); }
   public state(path: string): State | undefined { return this.rows.get(path); }
@@ -332,11 +339,9 @@ export abstract class SnapshotIndexingService<Store, State extends OtherFileMeta
         const file = this.vault.getFile(path);
 
         if (!file || !this.selected(path)) return {};
-        const old = this.rows.get(path);
         const metadata = this.metadata(file);
 
-        if (!force && !this.dirty.has(path) && !this.retries.has(path) && old && old.revision === metadata.revision
-          && old.source === metadata.source && !this.error && this.current(old)) return {};
+        if (!force && !this.needsIndexing(file, metadata)) return {};
 
         return await this.read(file, metadata, canceled) ?? { failed: true };
       };

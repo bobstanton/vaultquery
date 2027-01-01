@@ -1,14 +1,16 @@
 {
 	"name": "vaultquery",
-	"version": "1.5.0",
+	"version": "1.5.1",
 	"description": "Query and edit notes, properties, tasks, tables, CSV and JSON files, and SQLite databases with SQL. Display results as tables, charts, calendars, or Markdown.",
 	"main": "main.js",
 	"types": "index.d.ts",
 	"files": [
 		"main.js",
 		"index.d.ts",
-		"api.js",
+		"dist/api.js",
 		"api.d.ts",
+		"core.mjs",
+		"core.d.ts",
 		"provider-types.d.ts"
 	],
 	"exports": {
@@ -23,9 +25,14 @@
 		},
 		"./api": {
 			"types": "./api.d.ts",
-			"require": "./api.js",
-			"import": "./api.js",
-			"default": "./api.js"
+			"require": "./dist/api.js",
+			"import": "./dist/api.js",
+			"default": "./dist/api.js"
+		},
+		"./core": {
+			"types": "./core.d.ts",
+			"import": "./core.mjs",
+			"default": "./core.mjs"
 		}
 	},
 	"scripts": {
@@ -73,14 +80,14 @@
 		"@fullcalendar/timegrid": "^6.1.22",
 		"@xmldom/xmldom": "0.9.12",
 		"chart.js": "^4.6.4",
-		"exifreader": "^4.58.0",
+		"exifreader": "^4.60.1",
 		"markdown-table": "^3.1.0",
 		"obsidian-debug-logger": "git+https://github.com/bobstanton/obsidian-debug-logger.git#e9cd205ae8da09db33b4c758488ec8200323d370",
 		"obsidian-file-view": "git+https://github.com/bobstanton/obsidian-file-view.git#32734249b1f1fe6b0b1fa771f42fa49282ae1525",
 		"obsidian-update-notice": "git+https://github.com/bobstanton/obsidian-update-notice.git#dabfa75806df12ea8c3957d75178e240fb6b3cb5",
 		"papaparse": "^5.7.2",
 		"placeholder-resolver": "git+https://github.com/bobstanton/placeholder-resolver.git#50dd917e36a5b05e9677b2a4fab71f0b7db3fb7a",
-		"slickgrid": "^6.1.1",
+		"slickgrid": "^6.2.0",
 		"sql.js": "~1.17.0"
 	},
 	"overrides": {

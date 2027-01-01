@@ -2,16 +2,18 @@ import { assertDataFileReads } from '../Tabular/TabularAccess';
 import type { VaultQuerySettings } from '../Settings/Settings';
 import { ERROR_MESSAGES } from '../utils/ErrorMessages';
 import { FilePreviewStaleError } from './FileWriteTypes';
-import type { PreviewResult } from '../Services/PreviewService';
+import type { PreparedDml } from '../Services/PreviewService';
 import type { PreparedMarkdownChanges } from '../Services/WriteSyncService';
+import type { ProviderImage } from '../Providers/ProviderStorage';
 import type { VaultDatabase } from '../Database/DatabaseService';
 import type { PreparedCsvWrite } from '../Tabular/TabularWriteService';
 import type { PreparedOtherFiles } from '../OtherFiles/OtherFileWriteService';
 
 export interface PreparedMarkdownWrite {
-  preview: PreviewResult;
+  preview: PreparedDml;
   changes: PreparedMarkdownChanges;
   database: VaultDatabase;
+  images?: ProviderImage[];
 }
 
 interface PlanData {
@@ -47,7 +49,7 @@ export class PreparedFileWriteRegistry {
   updateAccess(): void {
     const settings = this.settings, database = this.database();
 
-    const key = JSON.stringify([settings.allowWriteOperations, settings.indexingInterval,
+    const key = JSON.stringify([settings.allowWriteOperations, settings.allowDeleteNotes, settings.indexingInterval,
       settings.indexImageMetadata, settings.enableExifKit, settings.otherFileContentExtensions, settings.excludePatterns, settings.dataFileMaxSizeMiB,
       settings.enableAttachedDatabases, settings.allowAttachedDatabaseWrites, settings.providerStorageLimitMiB, settings.externalRoots, settings.enableDataFileReads, settings.maxFileSizeKB, settings.enabledFeatures]);
 

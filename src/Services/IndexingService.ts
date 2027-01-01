@@ -1,6 +1,7 @@
+import { isMarkdownPath } from '../utils/PathUtils';
 import { needsNotePropertiesRebuild, NOTE_PROPERTIES_VIEW_SQL } from '../Database/DatabaseSchema';
 import { hasPlaceholders } from 'placeholder-resolver/core';
-import { PathExclusions } from '../utils/PathExclusions';
+import { noteIndexIssue } from './NoteEligibility';
 import { mapWithConcurrency } from '../utils/Concurrent';
 import { App, TFile, CachedMetadata, HeadingCache, LinkCache, TagCache, ListItemCache, BlockCache, ReferenceCache, type Pos, normalizePath, getFrontMatterInfo, parseFrontMatterTags, parseYaml } from 'obsidian';
 import { VaultDatabase } from '../Database/DatabaseService';
@@ -18,8 +19,8 @@ import { extractTaskMetadata } from '../utils/TaskMetadataParser';
 import { extractAllCodeBlocks, parseSQLObjectName, parseFunctionName } from '../utils/SQLParsingUtils';
 import { logger as rootLogger } from '../utils/logger';
 import { resolveLinkTarget } from '../utils/MarkdownLinkUtils';
-import { frontmatterValueType } from '../utils/FrontmatterValueParser';
-import { readRecord, textValue } from '../Database/QueryValues';
+import { frontmatterValueType, indexedNoteBody } from '../utils/FrontmatterValueParser';
+import { readRecord } from '../Database/QueryValues';
 import { isRecord } from '../utils/TypeGuards';
 import type { IndexNoteData, NoteRecord, IndexingStats, IndexingProgress, IndexingStatus, TableCellData, TaskData, ListItemData, UserViewData, UserFunctionData, UserTriggerData } from '../types';
 
@@ -29,7 +30,7 @@ export interface NoteChange {
   file: TFile;
   modified: number;
   data: string;
-  cache: CachedMetadata;
+  cache?: CachedMetadata;
 }
 
 function sumFileBytes(total: number, file: TFile): number {
@@ -46,6 +47,7 @@ interface IndexingEventEmitter {
   emitFileIndexed: (path: string, isUpdate: boolean) => void;
   emitFileRemoved: (path: string) => void;
   emitVaultIndexed: (filesIndexed: number, filesRemoved: number, isForced: boolean) => void;
+  onViewsRebuilt?: (kind: 'properties' | 'tables') => Promise<void>;
   onBeforeNotesRemoved?: (paths?: string[]) => Promise<void>;
   onBeforeVaultIndexed?: (force: boolean) => Promise<void>;
 }
@@ -83,14 +85,10 @@ export class IndexingService {
   /** Maximum total file size per batch (10MB) - prevents memory issues with large files */
   private readonly BATCH_SIZE_BYTES = 10 * 1024 * 1024;
   private readonly PREPARE_CONCURRENCY = 24;
-  private exclusions = new PathExclusions();
 
   private eventEmitter: IndexingEventEmitter | null = null;
   private providerDefinitionBlockHandler: ProviderDefinitionBlockHandler | null = null;
 
-  // After initial indexing completes, we don't need to extract views/functions/triggers
-  // from file content anymore - they're only registered when code blocks render.
-  // Also used by waitForIndexing() to wait for first indexing on startup.
   private initialIndexingComplete = false;
 
   public constructor(private app: App, private database: VaultDatabase | WorkerDatabase, private settings: VaultQuerySettings) {
@@ -111,15 +109,6 @@ export class IndexingService {
     if (database instanceof VaultDatabase) database.setUserTriggersEnabled(Boolean(this.settings.enableTriggers));
   }
 
-  private needsContentProcessing(): boolean {
-    return Boolean(this.providerDefinitionBlockHandler?.hasProviderDefinitionDiscovery()) ||
-         !this.initialIndexingComplete ||
-         this.settings.enabledFeatures.indexContent ||
-         this.settings.enabledFeatures.indexTables ||
-         this.settings.enabledFeatures.indexTasks ||
-         this.settings.enabledFeatures.indexListItems;
-  }
-
   private shouldProcessNoteContent(file: TFile): boolean {
     if (this.providerDefinitionBlockHandler?.hasProviderDefinitionDiscovery()) return true;
 
@@ -129,7 +118,7 @@ export class IndexingService {
 
     const cache = this.app.metadataCache.getFileCache(file);
 
-    if (this.settings.enabledFeatures.indexFrontmatter && !cache) return true;
+    if (!cache || cache.sections?.some(section => ['code', 'callout', 'blockquote'].includes(section.type))) return true;
 
     if (this.settings.enabledFeatures.indexTables && cache?.sections?.length) return true;
 
@@ -182,7 +171,7 @@ export class IndexingService {
 
       const selectionStarted = performance.now();
       const upgrade = this.settings.databaseStorage !== 'memory' && !this.initialIndexingComplete
-        && Number((await this.database.all('PRAGMA main.user_version'))[0]?.user_version) === 0;
+        && Number((await this.database.all('PRAGMA main.user_version'))[0]?.user_version) < 2;
       const { toIndex, toRemove } = await this.getFilesToProcess(force, upgrade);
       const selectedAt = performance.now();
 
@@ -196,7 +185,7 @@ export class IndexingService {
           await this.processFilesInBatches(toIndex, force);
         } catch (error) {
           try {
-            await this.database.schema.rebuildPropertiesView();
+            await this.rebuildPropertiesView();
           } catch (recoveryError) {
             logger.error('Failed to restore properties after interrupted indexing', recoveryError);
           }
@@ -207,8 +196,6 @@ export class IndexingService {
         filesIndexed = toIndex.length;
       }
 
-      if (upgrade) await this.database.run('PRAGMA main.user_version = 1');
-
       if (force || toIndex.length || upgrade) {
         await this.rebuildDerivedDatabaseStructures(force ? 'force-reindex' : 'indexed-files');
       }
@@ -218,6 +205,7 @@ export class IndexingService {
 
       const finalizeStarted = performance.now();
 
+      if (upgrade) await this.database.run('PRAGMA main.user_version = 2');
       await this.finalizeIndexing(force, releaseDeferral);
       this.setIndexingProgress(filesIndexed, filesIndexed, 'Complete');
       this.performanceMonitor.finishOperation(filesIndexed);
@@ -251,8 +239,6 @@ export class IndexingService {
     // final main-thread database without extending individual file timings.
     releaseDeferral();
 
-    // After this point realtime indexing skips extracting views/functions/
-    // triggers from content - they are registered when code blocks render.
     this.initialIndexingComplete = true;
 
     this.notifyIndexingChange();
@@ -261,9 +247,9 @@ export class IndexingService {
   private async rebuildDerivedDatabaseStructures(reason: string): Promise<void> {
     await this.database.createIndexes(this.settings.enabledFeatures);
     await this.yieldToUI();
-    await this.database.schema.rebuildPropertiesView();
+    await this.rebuildPropertiesView();
     await this.yieldToUI();
-    await this.database.schema.rebuildTableViews(this.settings.enableDynamicTableViews);
+    await this.rebuildTableViews();
     await this.yieldToUI();
 
     await this.database.run('ANALYZE');
@@ -283,22 +269,6 @@ export class IndexingService {
     }
 
     return needsNotePropertiesRebuild(await this.database.all(NOTE_PROPERTIES_VIEW_SQL));
-  }
-
-  /**
-   * Scalar property keys for a single note. Used to detect whether an index
-   * operation could have changed the global key set: the global set can only
-   * change through this note's keys, so comparing the note-scoped set avoids
-   * two vault-wide DISTINCT scans per file save.
-   */
-  private async getNotePropertyKeySet(path: string): Promise<Set<string>> {
-    if (!this.settings.enabledFeatures.indexFrontmatter) {
-      return new Set();
-    }
-
-    const rows = await this.database.all(INDEXING_SQL.SELECT_NOTE_PROPERTY_KEYS, [path]);
-
-    return new Set(rows.map(row => textValue(row.key)));
   }
 
   private async getPropertyKeyCounts(paths: readonly string[]): Promise<Map<string, number>> {
@@ -369,60 +339,29 @@ export class IndexingService {
     return modifiedByPath;
   }
 
-  private propertyKeySetsEqual(before: Set<string>, after: Set<string>): boolean {
-    if (before.size !== after.size) {
-      return false;
-    }
-
-    for (const key of before) {
-      if (!after.has(key)) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  private async rebuildPropertiesViewIfNoteKeysChanged(path: string, before: Set<string>): Promise<void> {
-    if (!this.settings.enabledFeatures.indexFrontmatter) {
-      return;
-    }
-
-    const after = await this.getNotePropertyKeySet(path);
-
-    if (!this.propertyKeySetsEqual(before, after)) {
-      // The note's keys changed, so the global key set may have changed.
-      // Rebuilding unconditionally is fine here: this branch only runs when a
-      // note's frontmatter keys actually change, and a redundant rebuild just
-      // recreates an identical view.
-      await this.database.schema.rebuildPropertiesView();
-    }
-  }
-
   public async reindexNote(notePath: string): Promise<void> {
-    await this.indexSingleNote(this.validateMarkdownFile(notePath), true);
+    await this.indexNote(this.validateMarkdownFile(notePath));
   }
 
   public async indexNote(file: TFile, content?: string): Promise<void> {
-    const existingResults = await this.database.all(INDEXING_SQL.CHECK_NOTE_EXISTS, [file.path]);
+    const changes = content === undefined ? undefined : new Map([[file.path, { file, modified: file.stat.mtime, data: content }]]);
+    const result = await this.processRealtimeBatch([], [file], true, changes);
 
-    await this.indexSingleNote(file, existingResults.length > 0, content);
+    if (result.failedPaths.length || result.failedRemovalPaths.length) throw new Error(`Failed to index ${file.path}`);
   }
 
-  private async indexSingleNote(file: TFile, isUpdate: boolean, content?: string): Promise<void> {
-    if (!this.shouldIndexFile(file)) {
-      if ((await this.getIndexedModifiedByPath([file.path])).has(file.path)) await this.processRealtimeBatch([file.path], []);
+  public async rebuildTableViews(): Promise<boolean> {
+    const rebuilt = await this.database.schema.rebuildTableViews(this.settings.enableDynamicTableViews);
 
-      return;
-    }
+    if (rebuilt) await this.eventEmitter?.onViewsRebuilt?.('tables');
 
-    const indexData = await this.prepareNoteForIndexing(file, content);
-    const propertyKeysBefore = await this.getNotePropertyKeySet(file.path);
+    return rebuilt;
+  }
 
-    await this.database.indexNote(indexData);
-    await this.rebuildPropertiesViewIfNoteKeysChanged(file.path, propertyKeysBefore);
+  private async rebuildPropertiesView(): Promise<void> {
+    await this.database.schema.rebuildPropertiesView();
 
-    this.eventEmitter?.emitFileIndexed(file.path, isUpdate);
+    await this.eventEmitter?.onViewsRebuilt?.('properties');
   }
 
   public async processRealtimeBatch(filePathsToRemove: readonly string[], candidateFiles: readonly TFile[], force = false, changes?: ReadonlyMap<string, NoteChange>): Promise<RealtimeIndexBatchResult> {
@@ -490,7 +429,7 @@ export class IndexingService {
       this.realtimePropertiesRebuildPending ||= propertyKeysChanged;
 
       if (this.realtimePropertiesRebuildPending) {
-        await this.database.schema.rebuildPropertiesView();
+        await this.rebuildPropertiesView();
         this.realtimePropertiesRebuildPending = false;
       }
 
@@ -498,7 +437,7 @@ export class IndexingService {
 
       const tableViewsRebuilt = (removedPaths.length > 0 || indexedFiles.length > 0)
         && this.settings.enableDynamicTableViews && tableRowsTouched
-        && await this.database.schema.rebuildTableViews(true);
+        && await this.rebuildTableViews();
 
       for (const path of removedPaths) {
         this.eventEmitter?.emitFileRemoved(path);
@@ -526,15 +465,13 @@ export class IndexingService {
     }
     finally {
       releaseDeferral();
+      this.endIndexing();
 
       try {
         await this.providerDefinitionBlockHandler?.refreshStaleDefinitions();
       }
       catch (error) {
         logger.error('Provider refresh failed after realtime indexing', error);
-      }
-      finally {
-        this.endIndexing();
       }
     }
   }
@@ -671,14 +608,9 @@ export class IndexingService {
   }
 
   public async deindex(notePath: string): Promise<void> {
-    this.providerDefinitionBlockHandler?.removeProviderDefinitionBlocks(notePath);
-    const propertyKeysBefore = await this.getNotePropertyKeySet(notePath);
+    const result = await this.processRealtimeBatch([notePath], []);
 
-    await this.eventEmitter?.onBeforeNotesRemoved?.([notePath]);
-    await this.database.run(INDEXING_SQL.DELETE_NOTE, [notePath]);
-    await this.rebuildPropertiesViewIfNoteKeysChanged(notePath, propertyKeysBefore);
-
-    this.eventEmitter?.emitFileRemoved(notePath);
+    if (result.failedRemovalPaths.length) throw new Error(`Failed to remove ${notePath} from the index`);
   }
 
   public async clearAllNotes(): Promise<void> {
@@ -718,17 +650,13 @@ export class IndexingService {
   }
 
   public shouldIndexFile(file: TFile): boolean {
-    if (file.stat.size > this.settings.maxFileSizeKB * 1024) {
-      return false;
-    }
-
-    return !this.exclusions.matches(file.path, this.settings.excludePatterns);
+    return !noteIndexIssue(file.path, file.stat.size, this.settings);
   }
 
   private validateMarkdownFile(filePath: string): TFile {
     const file = this.app.vault.getAbstractFileByPath(normalizePath(filePath));
 
-    if (!(file instanceof TFile) || file.extension !== 'md') {
+    if (!(file instanceof TFile) || !isMarkdownPath(file.path)) {
       throw new Error(ERROR_MESSAGES.FILE_NOT_MARKDOWN(filePath));
     }
 
@@ -788,7 +716,8 @@ export class IndexingService {
     for (const [path, file] of unchanged) {
       const cache = this.app.metadataCache.getFileCache(file);
 
-      if (oldTables.has(path) || (features.indexTables && cache?.sections?.some(section => section.type === 'table'))
+      if (cache?.headings?.length || cache?.sections?.some(section => section.type === 'callout' || section.type === 'blockquote')
+        || oldTables.has(path) || (features.indexTables && cache?.sections?.some(section => section.type === 'table'))
         || cache?.listItems?.some(item => item.task === undefined ? features.indexListItems : features.indexTasks)) {
         candidates.set(path, file);
         continue;
@@ -1008,7 +937,7 @@ export class IndexingService {
 
     const frontmatterStartedAt = performance.now();
     const info = getFrontMatterInfo(content);
-    const contentWithoutFrontmatter = this.needsContentProcessing() ? (info.exists ? content.slice(info.contentStart).trim() : content) : '';
+    const contentWithoutFrontmatter = this.settings.enabledFeatures.indexContent ? indexedNoteBody(content, info) : '';
     const note = this.createNoteRecord(file, contentWithoutFrontmatter);
     let frontmatter: unknown = cache?.frontmatter;
 
@@ -1065,7 +994,7 @@ export class IndexingService {
     return {
       path: file.path,
       title: file.basename,
-      content: this.settings.enabledFeatures.indexContent ? contentWithoutFrontmatter : '',
+      content: contentWithoutFrontmatter,
       content_status: this.settings.enabledFeatures.indexContent ? 'ready' : 'not_indexed',
       created,
       modified,
@@ -1121,17 +1050,28 @@ export class IndexingService {
     const listItems = this.processListItemsFeature(fullLines, cache);
     const blocks = this.processBlocksFeature(cache);
 
-    let userViews: UserViewData[] | undefined;
-    let userFunctions: UserFunctionData[] | undefined;
-    let userTriggers: UserTriggerData[] | undefined;
+    const seen = new Set<string>();
+    const ambiguous = new Set<string>();
 
-    if (!this.initialIndexingComplete) {
-      const { views, functions, triggers } = this.extractAllUserDefinedObjects(content);
-
-      userViews = views;
-      userFunctions = this.settings.enableJavaScriptFunctions && functions.length > 0 ? functions : undefined;
-      userTriggers = triggers;
+    for (const rows of [tasks, headings, listItems]) {
+      for (const row of rows ?? []) {
+        if (!row.block_id) continue;
+        if (seen.has(row.block_id)) ambiguous.add(row.block_id);
+        seen.add(row.block_id);
+      }
     }
+
+    if (ambiguous.size) {
+      logger.warn('Duplicate block IDs. Using line anchors', file.path, [...ambiguous]);
+
+      for (const rows of [tasks, headings, listItems]) {
+        for (const row of rows ?? []) {
+          if (row.block_id && ambiguous.has(row.block_id)) delete row.block_id;
+        }
+      }
+    }
+
+    const { views, functions, triggers } = this.extractAllUserDefinedObjects(content);
 
     const features: Omit<IndexNoteData, 'note' | 'frontmatterData'> = {
       tables,
@@ -1144,9 +1084,9 @@ export class IndexingService {
       tags,
       listItems,
       blocks,
-      userViews,
-      userFunctions,
-      userTriggers
+      userViews: views,
+      userFunctions: this.settings.enableJavaScriptFunctions ? functions : undefined,
+      userTriggers: triggers
     };
 
     if (!cache) {
@@ -1205,8 +1145,7 @@ export class IndexingService {
       const lineIndex = heading.position.start.line;
       const { start, end } = this.getLineRange(content, lines, lineStartOffsets, lineIndex);
 
-      const occurrence = this.getNextContextOccurrence(contextOccurrences, lineIndex, lines);
-      const anchorHash = ContentLocationService.computeAnchorHash(lineIndex, lines, occurrence);
+      const anchorHash = ContentLocationService.nextAnchorHash(contextOccurrences, lineIndex, lines);
       const blockId = ContentLocationService.extractBlockId(lines, lineIndex);
 
       return {
@@ -1387,13 +1326,12 @@ export class IndexingService {
 
       const blockId = item.id ?? ContentLocationService.extractBlockId(lines, lineIndex, line);
 
-      if (blockId) itemContent = itemContent.replace(/\s*\^[\w-]+\s*$/, '');
+      if (blockId) itemContent = ContentLocationService.stripBlockId(itemContent);
 
       const startOffset = item.position.start.offset;
       const endOffset = item.position.end.offset;
 
-      const occurrence = this.getNextContextOccurrence(contextOccurrences, lineIndex, lines);
-      const anchorHash = ContentLocationService.computeAnchorHash(lineIndex, lines, occurrence);
+      const anchorHash = ContentLocationService.nextAnchorHash(contextOccurrences, lineIndex, lines);
 
       let parentIndex: number | null = null;
 
@@ -1479,15 +1417,6 @@ export class IndexingService {
     return cache?.sections?.find(section => section.position.start.line <= lineIndex &&
       section.position.end.line >= lineIndex
     )?.type ?? null;
-  }
-
-  private getNextContextOccurrence(contextOccurrences: Map<string, number>, lineIndex: number, lines: string[]): number {
-    const contextKey = ContentLocationService.computeContextKey(lineIndex, lines);
-    const occurrence = contextOccurrences.get(contextKey) ?? 0;
-
-    contextOccurrences.set(contextKey, occurrence + 1);
-
-    return occurrence;
   }
 
   private processFrontmatterProperties(obj: Record<string, unknown>, keyPrefix: string = ''): Array<{ key: string; value: string; valueType: string; arrayIndex: number | null }> {
@@ -1623,13 +1552,11 @@ export class IndexingService {
 
       const { start, end } = this.getLineRange(fullContent, fullLines, lineStartOffsets, lineIndex);
 
-      const occurrence = this.getNextContextOccurrence(contextOccurrences, lineIndex, fullLines);
-
-      const anchorHash = ContentLocationService.computeAnchorHash(lineIndex, fullLines, occurrence);
+      const anchorHash = ContentLocationService.nextAnchorHash(contextOccurrences, lineIndex, fullLines);
 
       const blockId = item.id ?? ContentLocationService.extractBlockId(fullLines, lineIndex, line);
 
-      const normalizedTaskText = taskText.replace(/\s*\^[\w-]+\s*$/, '').trim();
+      const normalizedTaskText = ContentLocationService.stripBlockId(taskText).trim();
       const metadata = extractTaskMetadata(normalizedTaskText);
 
       const taskData: TaskData = {
@@ -1667,6 +1594,7 @@ export class IndexingService {
    * More efficient than three separate content scans.
    */
   private extractAllUserDefinedObjects(content: string): { views: UserViewData[]; functions: UserFunctionData[]; triggers: UserTriggerData[]; } {
+    if (!content.includes('vaultquery-')) return { views: [], functions: [], triggers: [] };
     const blocks = extractAllCodeBlocks(content);
 
     const views = blocks.views

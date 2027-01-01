@@ -1,4 +1,5 @@
-import type { HeadingRow, ListItemRow, TableCellRow, TaskRow } from '../Services/ContentLocationService';
+import type { ReplaceRangeEdit } from '../EditPlanner';
+import type { HeadingRow, ListItemRow, TaskRow } from '../Services/ContentLocationService';
 
 export type ObsidianEditIntent =
   | CreateNoteIntent
@@ -118,5 +119,5 @@ type InsertListItemIntent = {
 type RewriteTableIntent = {
   type: 'rewriteTable';
   path: string;
-  tableCells: TableCellRow[];
+  edit: ReplaceRangeEdit;
 };

@@ -1,36 +1,32 @@
 import { TASK_PRIORITY_EMOJIS } from '../utils/TaskMetadataParser';
-import { renamedNotePath } from './NoteFileEdits';
+import { assertNotePath, renamedNotePath } from './NoteFileEdits';
+import { assertFileDeletionAllowed } from './FileWriteOperations';
+import { writtenValueType } from '../utils/FrontmatterValueParser';
 import { appendAll } from '../utils/ArrayUtils';
 import type { App } from 'obsidian';
 import { generateFileLink, formatWikiLink } from '../utils/MarkdownLinkUtils';
 import { stringifyYaml } from 'obsidian';
-import { createRowColumnKey, createTableKey, escapeRegex, parseTableKey, processEscapeSequences } from '../utils/StringUtils';
-import { TAG_NAME_CHARACTER } from '../utils/TagSyntax';
+import { normalizeTagName } from '../utils/TagSyntax';
 import { logger as rootLogger } from '../utils/logger';
 import { asNum, asStr, readLocationFields } from './types';
-import { appendCellsFromTableRows } from './TableUtils';
-import { formatUnknownValue } from '../utils/ResultFormatUtils';
+import { isMarkdownTableTarget } from '../Services/PreviewService';
+import { formatUnknownValue, isValidIsoDate } from '../utils/ResultFormatUtils';
 import { ContentLocationService } from '../Services/ContentLocationService';
 import { INSERT_NEW_LINE } from '../EditPlanner';
-import { getPropertyColumns, propertyViewKey } from '../utils/PropertyViewUtils';
-import { convertWrittenValue } from '../utils/FrontmatterValueParser';
-import { isOneOf, numberValue, textValue } from '../Database/QueryValues';
+import { getPropertyColumns, propertyViewKey, type PropertyColumn } from '../utils/PropertyViewUtils';
+import { applyPropertyMutations, type PropertyMutation } from './PropertyMutations';
+import { isOneOf, textValue } from '../Database/QueryValues';
 
 import type { PreviewResult } from '../Services/PreviewService';
 import type { ObsidianEditIntent } from './ObsidianEditIntent';
-import type { HeadingRow, ListItemRow, Range, TableCellRow, TaskRow } from '../Services/ContentLocationService';
+import type { HeadingRow, ListItemRow, Range, TaskRow } from '../Services/ContentLocationService';
 
 const logger = rootLogger.scope('WriteSync');
 const LIST_TYPES = ['bullet', 'number'] as const;
 
-export const NOTE_DELETION_DISABLED = 'DELETE FROM notes is disabled. Enable "Allow file deletion" in VaultQuery settings to delete files.';
-
 type QueryDescendants = (rows: Record<string, unknown>[]) => Promise<Record<string, unknown>[]>;
 type QueryDatabase = (sql: string, params?: (string | number | null)[]) => Promise<Record<string, unknown>[]>;
 type ReadNoteContent = (path: string) => Promise<string | null>;
-type TableCellMapByTable = Map<string, Map<string, TableCellRow>>;
-type TableCellKeySetByTable = Map<string, Set<string>>;
-type NewRowsByTable = Map<string, TableCellRow[]>;
 type Row = Record<string, unknown>;
 
 export interface IntentCreationResult {
@@ -48,8 +44,6 @@ const DIRECT_TABLES = new Set([
   'headings_view',
   'list_items',
   'list_items_view',
-  'table_cells',
-  'table_rows',
   'tags',
   'links'
 ]);
@@ -70,16 +64,30 @@ function createPropertyIntents(result: PreviewResult): ObsidianEditIntent[] {
 
     if (previousKey && arrayIndex !== undefined) throw new Error('List keys are read-only.');
 
-    return { type: 'setProperty', path, key, previousKey, arrayIndex,
-      value: asStr(row.value), valueType: asStr(row.value_type, null) ?? asStr(row.type, null) };
+    const valueType = asStr(row.value_type, null) ?? asStr(row.type, null);
+
+    return { type: 'setProperty', path, key, previousKey, value: asStr(row.value), valueType,
+      arrayIndex: writtenValueType(valueType) === 'list' ? undefined : arrayIndex };
   });
+}
+
+function notePropertyEdits(path: string, columns: PropertyColumn[], after: Row, before?: Row): PropertyMutation[] {
+  const edits: PropertyMutation[] = [];
+
+  for (const [field, value] of Object.entries(after)) {
+    if (NOTES_CORE_COLUMNS.includes(field) || value === before?.[field] || !before && value == null) continue;
+    const key = propertyViewKey(columns, field);
+
+    edits.push(value == null ? { type: 'deleteProperty', path, key }
+      : { type: 'setProperty', path, key, value: formatUnknownValue(value), valueType: key === 'tags' ? 'list' : null });
+  }
+
+  return edits;
 }
 
 async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes: boolean, queryDatabase: QueryDatabase): Promise<ObsidianEditIntent[]> {
   if (previewResult.op === 'delete') {
-    if (!allowDeleteNotes) {
-      throw new Error(NOTE_DELETION_DISABLED);
-    }
+    assertFileDeletionAllowed(allowDeleteNotes);
 
     return previewResult.before.map(row => ({
       type: 'deleteNote',
@@ -97,7 +105,9 @@ async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes:
 
     return previewResult.after.map(row => {
       const path = asStr(row.path);
-      let content = processEscapeSequences(asStr(row.content));
+
+      assertNotePath(path);
+      let content = asStr(row.content);
 
       const title = asStr(row.title, null);
 
@@ -106,17 +116,12 @@ async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes:
       }
 
       if (isFromPropertiesView) {
-        const properties: Record<string, unknown> = {};
+        const edits = notePropertyEdits(path, propertyColumns, row);
 
-        for (const [key, value] of Object.entries(row)) {
-          if (!NOTES_CORE_COLUMNS.includes(key) && value !== null && value !== undefined) {
-            const originalKey = propertyViewKey(propertyColumns, key);
+        if (edits.length > 0) {
+          const properties = {};
 
-            properties[originalKey] = convertWrittenValue(formatUnknownValue(value), null);
-          }
-        }
-
-        if (Object.keys(properties).length > 0) {
+          applyPropertyMutations(properties, edits);
           const frontmatterYaml = stringifyYaml(properties).trimEnd();
           const frontmatter = ["---", frontmatterYaml, "---", "", ""].join("\n");
 
@@ -131,34 +136,21 @@ async function createNoteIntents(previewResult: PreviewResult, allowDeleteNotes:
   return [];
 }
 
-function canDirectlyApplyPreviewResult(previewResult: PreviewResult): boolean {
-  if (previewResult.op === 'multi') {
-    return previewResult.multiResults?.every(canDirectlyApplyPreviewResult) ?? false;
-  }
-
-  return DIRECT_TABLES.has(previewResult.table);
-}
-
 export async function createDirectlyApplicableIntents(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent): Promise<IntentCreationResult | null> {
-  if (!canDirectlyApplyPreviewResult(previewResult)) {
-    return null;
-  }
-
   const warnings: string[] = [];
-  const intents = await createIntentsForResult(app, previewResult, allowDeleteNotes, queryListItemDescendants, queryDatabase, readNoteContent, warnings);
+  const intents: ObsidianEditIntent[] = [];
 
-  if (!intents) {
-    return null;
+  for (const result of previewResult.multiResults ?? [previewResult]) {
+    if (isMarkdownTableTarget(result.table)) continue;
+    if (!DIRECT_TABLES.has(result.table)) return null;
+
+    appendAll(intents, await createIntentsForResult(app, result, allowDeleteNotes, queryListItemDescendants, queryDatabase, readNoteContent, warnings));
   }
 
   return { intents, warnings };
 }
 
-async function createIntentsForResult(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[] | null> {
-  if (previewResult.op === 'multi') {
-    return await createMultiStatementIntents(app, previewResult, allowDeleteNotes, queryListItemDescendants, queryDatabase, readNoteContent, warnings);
-  }
-
+async function createIntentsForResult(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
   if (previewResult.table === 'notes' || previewResult.table === 'notes_with_properties') {
     return createNoteIntents(previewResult, allowDeleteNotes, queryDatabase);
   }
@@ -181,12 +173,8 @@ async function createIntentsForResult(app: App, previewResult: PreviewResult, al
     return createListItemIntents(previewResult, warnings);
   }
 
-  if (previewResult.table === 'table_cells' || previewResult.table === 'table_rows') {
-    return await createTableRewriteIntents(previewResult, queryDatabase, warnings);
-  }
-
   if (previewResult.table === 'tags') {
-    return await createTagIntents(previewResult, readNoteContent, warnings);
+    return await createTagIntents(app, previewResult, readNoteContent, warnings);
   }
 
   if (previewResult.table === 'links') {
@@ -194,113 +182,6 @@ async function createIntentsForResult(app: App, previewResult: PreviewResult, al
   }
 
   return createPropertyIntents(previewResult);
-}
-
-async function createMultiStatementIntents(app: App, previewResult: PreviewResult, allowDeleteNotes: boolean, queryListItemDescendants: QueryDescendants, queryDatabase: QueryDatabase, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[] | null> {
-  const intents: ObsidianEditIntent[] = [];
-  const changedCellsByTable: TableCellMapByTable = new Map();
-  const deletedCellsByTable: TableCellKeySetByTable = new Map();
-  const affectedTables = new Set<string>();
-  const newRowsByTable: NewRowsByTable = new Map();
-
-  for (const result of previewResult.multiResults ?? []) {
-    if (result.table === 'table_cells') {
-      collectTableCellStatement(result, changedCellsByTable, deletedCellsByTable, affectedTables, warnings);
-      continue;
-    }
-
-    if (result.table === 'table_rows' && result.op === 'insert') {
-      await appendCellsFromTableRows(
-        result.after,
-        affectedTables,
-        newRowsByTable,
-        async (path, tableIndex) => {
-          return await queryMaxTableRow(queryDatabase, path, tableIndex);
-        }
-      );
-
-      continue;
-    }
-
-    const resultIntents = await createIntentsForResult(app, result, allowDeleteNotes, queryListItemDescendants, queryDatabase, readNoteContent, warnings);
-
-    if (!resultIntents) {
-      return null;
-    }
-
-    appendAll(intents, resultIntents);
-  }
-
-  const tableCells = await buildMultiStatementTableCells(affectedTables, changedCellsByTable, deletedCellsByTable, newRowsByTable, queryDatabase, warnings);
-
-  appendAll(intents, createTableRewriteIntentsFromCells(tableCells));
-
-  return intents;
-}
-
-function collectTableCellStatement(previewResult: PreviewResult, changedCellsByTable: TableCellMapByTable, deletedCellsByTable: TableCellKeySetByTable, affectedTables: Set<string>, warnings: string[]): void {
-  if (previewResult.op === 'delete') {
-    for (const cell of convertRows(previewResult.before, row => toTableCellRow(row, warnings))) {
-      const tableKey = createTableKey(cell.path, cell.table_index);
-      const cellKey = createRowColumnKey(cell.row_index, cell.column_name);
-      const deletedCells = deletedCellsByTable.get(tableKey) || new Set<string>();
-
-      deletedCells.add(cellKey);
-      deletedCellsByTable.set(tableKey, deletedCells);
-      affectedTables.add(tableKey);
-    }
-
-    return;
-  }
-
-  for (const cell of convertRows(previewResult.after, row => toTableCellRow(row, warnings))) {
-    const tableKey = createTableKey(cell.path, cell.table_index);
-    const cellKey = createRowColumnKey(cell.row_index, cell.column_name);
-    const tableCells = changedCellsByTable.get(tableKey) || new Map<string, TableCellRow>();
-
-    tableCells.set(cellKey, cell);
-    changedCellsByTable.set(tableKey, tableCells);
-    deletedCellsByTable.get(tableKey)?.delete(cellKey);
-    affectedTables.add(tableKey);
-  }
-}
-
-function mergeExistingCells(existingCellRows: TableCellRow[], changedCells: Map<string, TableCellRow>, deletedCells: Set<string>): TableCellRow[] {
-  const mergedCells: TableCellRow[] = [];
-
-  for (const existingCell of existingCellRows) {
-    const cellKey = createRowColumnKey(existingCell.row_index, existingCell.column_name);
-
-    if (deletedCells.has(cellKey)) {
-      continue;
-    }
-
-    mergedCells.push(changedCells.get(cellKey) ?? existingCell);
-  }
-
-  return mergedCells;
-}
-
-async function buildMultiStatementTableCells(affectedTables: Set<string>, changedCellsByTable: TableCellMapByTable,
-  deletedCellsByTable: TableCellKeySetByTable, newRowsByTable: NewRowsByTable, queryDatabase: QueryDatabase, warnings: string[]): Promise<TableCellRow[]> {
-  const allTableCells: TableCellRow[] = [];
-
-  for (const tableKey of affectedTables) {
-    const { path, tableIndex } = parseTableKey(tableKey);
-    const changedCells = changedCellsByTable.get(tableKey) || new Map<string, TableCellRow>();
-    const deletedCells = deletedCellsByTable.get(tableKey) || new Set<string>();
-    const existingCellRows = await queryExistingTableCells(path, tableIndex, queryDatabase, warnings);
-
-    appendAll(allTableCells, mergeExistingCells(existingCellRows, changedCells, deletedCells));
-
-    const newRows = newRowsByTable.get(tableKey);
-
-    if (newRows) {
-      appendAll(allTableCells, newRows);
-    }
-  }
-
-  return allTableCells;
 }
 
 async function readPropertyColumns(queryDatabase: QueryDatabase) {
@@ -331,44 +212,23 @@ async function createNoteUpdateIntents(previewResult: PreviewResult, queryDataba
       intents.push({
         type: 'replaceNoteBody',
         path,
-        content: processEscapeSequences(asStr(afterRow.content))
+        content: asStr(afterRow.content)
       });
     }
 
-    if (!propertyColumns) continue;
-
-    for (const [key, afterValue] of Object.entries(afterRow)) {
-      if (NOTES_CORE_COLUMNS.includes(key)) {
-        continue;
-      }
-
-      const beforeValue = beforeRow?.[key];
-
-      if (afterValue === beforeValue) {
-        continue;
-      }
-
-      const originalKey = propertyViewKey(propertyColumns, key);
-
-      if (afterValue === null || afterValue === undefined) {
-        intents.push({ type: 'deleteProperty', path, key: originalKey });
-      }
-      else {
-        intents.push({ type: 'setProperty', path, key: originalKey, value: formatUnknownValue(afterValue), valueType: null });
-      }
-    }
+    if (propertyColumns) appendAll(intents, notePropertyEdits(path, propertyColumns, afterRow, beforeRow));
   }
 
   return intents;
 }
 
-async function createTagIntents(previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
+async function createTagIntents(app: App, previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
   if (previewResult.op === 'insert') {
     return await createTagInsertIntents(previewResult, readNoteContent, warnings);
   }
 
   if (previewResult.op === 'update' || previewResult.op === 'delete') {
-    return await createTagPatchIntents(previewResult, readNoteContent, warnings);
+    return await createTagPatchIntents(app, previewResult, readNoteContent, warnings);
   }
 
   return [];
@@ -380,7 +240,7 @@ async function createTagIntents(previewResult: PreviewResult, readNoteContent: R
 // skipped, with a user-visible warning. Intents are only produced when the
 // mutation actually changed something.
 async function createContentPatchIntents<T>(entriesByPath: Map<string, T[]>, readNoteContent: ReadNoteContent,
-  mutateContent: (content: string, entries: T[], warn: (message: string) => void) => string,
+  mutateContent: (content: string, entries: T[], warn: (message: string) => void, path: string) => string,
   warnings: string[], allowEmptyBaseline?: boolean): Promise<ObsidianEditIntent[]> {
   const intents: ObsidianEditIntent[] = [];
 
@@ -401,7 +261,7 @@ async function createContentPatchIntents<T>(entriesByPath: Map<string, T[]>, rea
       continue;
     }
 
-    const content = mutateContent(baselineContent, entries, warn);
+    const content = mutateContent(baselineContent, entries, warn, path);
 
     if (content === baselineContent) {
       continue;
@@ -413,33 +273,7 @@ async function createContentPatchIntents<T>(entriesByPath: Map<string, T[]>, rea
   return intents;
 }
 
-// A slash continues a nested tag, so a parent tag must not match its prefix.
-const TAG_BOUNDARY = `(?!${TAG_NAME_CHARACTER})`;
-const TAG_NAME = new RegExp('^#' + TAG_NAME_CHARACTER + '+$');
-
-function replaceTagOnLine(content: string, pattern: RegExp, lineNumber: number | null, replacement: string): string | null {
-  if (lineNumber == null || lineNumber < 1) {
-    return null;
-  }
-
-  const lines = content.split('\n');
-
-  if (lineNumber > lines.length) {
-    return null;
-  }
-
-  const line = lines[lineNumber - 1];
-
-  if (!pattern.test(line)) {
-    return null;
-  }
-
-  lines[lineNumber - 1] = line.replace(pattern, replacement);
-
-  return lines.join('\n');
-}
-
-async function createTagPatchIntents(previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
+async function createTagPatchIntents(app: App, previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
   const deleting = previewResult.op === 'delete';
   const yaml = new Map<string, Map<string, string | null>>();
   const changesByPath = new Map<string, Array<{ tag: string; replacement: string; lineNumber: number | null }>>();
@@ -448,35 +282,53 @@ async function createTagPatchIntents(previewResult: PreviewResult, readNoteConte
     const after = previewResult.after[index];
 
     if (!deleting && (!after || before.tag_name === after.tag_name)) continue;
-    if (!deleting && !TAG_NAME.test(asStr(after.tag_name))) throw new Error('Invalid tag name.');
+    const replacement = deleting ? '' : normalizeTagName(asStr(after.tag_name));
     const path = asStr(deleting ? before.path : after.path);
 
     if (before.line_number === null) {
       const changes = yaml.get(path) ?? new Map<string, string | null>();
 
-      changes.set(asStr(before.tag_name).replace(/^#/, '').toLowerCase(), deleting ? null : asStr(after.tag_name).replace(/^#/, ''));
+      changes.set(asStr(before.tag_name).replace(/^#/, '').toLowerCase(), deleting ? null : replacement.slice(1));
       yaml.set(path, changes);
       continue;
     }
 
     const changes = changesByPath.get(path) ?? [];
 
-    changes.push({ tag: asStr(before.tag_name), replacement: deleting ? '' : asStr(after.tag_name),
+    changes.push({ tag: asStr(before.tag_name), replacement,
       lineNumber: asNum(before.line_number, null) });
     changesByPath.set(path, changes);
   }
 
-  const intents = await createContentPatchIntents(changesByPath, readNoteContent, (content, changes, warn) => {
-    for (const change of changes) {
-      const pattern = new RegExp(escapeRegex(change.tag) + (deleting ? '(\\s?)' : '') + TAG_BOUNDARY);
-      const next = replaceTagOnLine(content, pattern, change.lineNumber, change.replacement);
+  const intents = await createContentPatchIntents(changesByPath, readNoteContent, (content, changes, warn, path) => {
+    const cache = app.metadataCache?.getCache?.(path);
+    const used = new Set<number>();
+    const edits: { start: number; end: number; replacement: string }[] = [];
 
-      if (next === null) {
-        warn(`could not find tag ${change.tag} on line ${change.lineNumber ?? '?'}; ${deleting ? 'delete' : 'change'} skipped`);
+    for (const { tag, lineNumber, replacement } of changes) {
+      const matches = cache?.tags?.filter(entry => entry.tag === tag && entry.position.start.line + 1 === lineNumber) ?? [];
+      const pos = matches.find(entry => !used.has(entry.position.start.offset))?.position;
+
+      if (matches.length > 1 && matches.length !== changes.filter(change => change.tag === tag && change.lineNumber === lineNumber).length) {
+        throw new Error('Ambiguous tag occurrence in ' + path);
+      }
+
+      if (!pos || content.slice(pos.start.offset, pos.end.offset) !== tag ||
+        (pos.start.col !== undefined && pos.start.offset - pos.start.col !== ContentLocationService.getLineStartOffset(content, pos.start.line))) {
+        warn('could not find tag ' + tag + ' on line ' + lineNumber + '; edit skipped');
         continue;
       }
 
-      content = next;
+      used.add(pos.start.offset);
+      let end = pos.end.offset;
+
+      if (deleting && /^[ \t]#/.test(content.slice(end, end + 2))) end++;
+
+      edits.push({ start: pos.start.offset, end, replacement });
+    }
+
+    for (const edit of edits.sort((a, b) => b.start - a.start)) {
+      content = content.slice(0, edit.start) + edit.replacement + content.slice(edit.end);
     }
 
     return content;
@@ -493,12 +345,7 @@ async function createTagInsertIntents(previewResult: PreviewResult, readNoteCont
 
   for (const row of previewResult.after) {
     const path = asStr(row.path);
-    let tagName = asStr(row.tag_name);
-
-    if (!tagName.startsWith('#')) {
-      tagName = '#' + tagName;
-    }
-
+    const tagName = normalizeTagName(asStr(row.tag_name));
     const lineNumber = asNum(row.line_number, null);
     const insertPosition = asStr(row.insert_position, 'new_line');
 
@@ -544,7 +391,7 @@ async function createLinkIntents(app: App, previewResult: PreviewResult, readNot
   }
 
   if (previewResult.op === 'update') {
-    return await createLinkUpdateIntents(previewResult, readNoteContent, warnings);
+    return await createLinkUpdateIntents(app, previewResult, readNoteContent, warnings);
   }
 
   if (previewResult.op === 'delete') {
@@ -619,14 +466,14 @@ function locateLink(content: string, link: LinkRowFields): Range | null {
   return null;
 }
 
-const MARKDOWN_LINK_PATTERN = /^\[[^\]]*\]\([^)]*\)$/;
+function renderUpdatedLink(app: App, path: string, link: LinkRowFields, target: string, text: string): string {
+  const markdown = link.original?.match(/^\[[^\]]*\](\(.*\))$/);
 
-function renderUpdatedLink(originalText: string | null, newTarget: string, newText: string): string {
-  if (originalText && MARKDOWN_LINK_PATTERN.test(originalText)) {
-    return `[${newText}](${newTarget})`;
-  }
+  if (!markdown) return formatWikiLink(target, text);
+  if (link.target === target) return `[${text}]${markdown[1]}`;
+  if (/^(?:[a-z][\w+.-]*:|#)/i.test(target)) return `[${text}](${target})`;
 
-  return formatWikiLink(newTarget, newText);
+  return generateFileLink(app, target, path, '', text);
 }
 
 function describeLink(link: LinkRowFields): string {
@@ -665,7 +512,7 @@ function applyLinkReplacements(content: string, replacements: Array<{ link: Link
   return result;
 }
 
-async function createLinkUpdateIntents(previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
+async function createLinkUpdateIntents(app: App, previewResult: PreviewResult, readNoteContent: ReadNoteContent, warnings: string[]): Promise<ObsidianEditIntent[]> {
   const linkChangesByPath = new Map<string, Array<{ link: LinkRowFields; replacement: string }>>();
 
   for (let i = 0; i < previewResult.before.length; i++) {
@@ -683,7 +530,7 @@ async function createLinkUpdateIntents(previewResult: PreviewResult, readNoteCon
 
       changes.push({
         link,
-        replacement: renderUpdatedLink(link.original, asStr(after.link_target), asStr(after.link_text))
+        replacement: renderUpdatedLink(app, path, link, asStr(after.link_target), asStr(after.link_text))
       });
 
       linkChangesByPath.set(path, changes);
@@ -784,137 +631,6 @@ function insertLineItems(content: string, items: LineItem[]): string {
   return nextContent.endsWith('\n') ? nextContent : nextContent + '\n';
 }
 
-async function createTableRewriteIntents(previewResult: PreviewResult, queryDatabase: QueryDatabase, warnings: string[]): Promise<ObsidianEditIntent[] | null> {
-  if (previewResult.table === 'table_rows') {
-    if (previewResult.op !== 'insert') {
-      return null;
-    }
-
-    return createTableRewriteIntentsFromCells(await buildCellsForTableRowsInsert(previewResult, queryDatabase, warnings));
-  }
-
-  return createTableRewriteIntentsFromCells(await buildCellsForTableCellsOperation(previewResult, queryDatabase, warnings));
-}
-
-async function buildCellsForTableRowsInsert(previewResult: PreviewResult, queryDatabase: QueryDatabase, warnings: string[]): Promise<TableCellRow[]> {
-  const allCells: TableCellRow[] = [];
-  const affectedTables = new Set<string>();
-  const newCellsByTable = new Map<string, TableCellRow[]>();
-
-  await appendCellsFromTableRows(
-    previewResult.after,
-    affectedTables,
-    newCellsByTable,
-    async (path, tableIndex) => {
-      return await queryMaxTableRow(queryDatabase, path, tableIndex);
-    }
-  );
-
-  for (const tableKey of affectedTables) {
-    const { path, tableIndex } = parseTableKey(tableKey);
-    const existingCellRows = await queryExistingTableCells(path, tableIndex, queryDatabase, warnings);
-    const newCells = newCellsByTable.get(tableKey) || [];
-    let insertAtIndex: number | null = null;
-
-    for (const { row_index } of newCells) {
-      if (row_index != null && (insertAtIndex === null || row_index < insertAtIndex)) insertAtIndex = row_index;
-    }
-
-    for (const cell of existingCellRows) {
-      if (insertAtIndex !== null && cell.row_index >= insertAtIndex) {
-        cell.row_index = cell.row_index + 1;
-      }
-
-      allCells.push(cell);
-    }
-
-    appendAll(allCells, newCells);
-  }
-
-  return allCells;
-}
-
-async function buildCellsForTableCellsOperation(previewResult: PreviewResult, queryDatabase: QueryDatabase, warnings: string[]): Promise<TableCellRow[]> {
-  const changedCells = convertRows(previewResult.after, row => toTableCellRow(row, warnings));
-  const affectedTables = new Set<string>();
-
-  const rowsForAffectedTables = previewResult.op === 'delete' ? previewResult.before : previewResult.after;
-
-  for (const cell of convertRows(rowsForAffectedTables, row => toTableCellRow(row, warnings))) {
-    affectedTables.add(createTableKey(cell.path, cell.table_index));
-  }
-
-  const allCells: TableCellRow[] = [];
-
-  for (const tableKey of affectedTables) {
-    const { path, tableIndex } = parseTableKey(tableKey);
-    const existingCellRows = await queryExistingTableCells(path, tableIndex, queryDatabase, warnings);
-
-    if (previewResult.op === 'update') {
-      const changedCellMap = new Map<string, TableCellRow>();
-
-      for (const cell of changedCells) {
-        if (cell.path === path && cell.table_index === tableIndex) {
-          changedCellMap.set(createRowColumnKey(cell.row_index, cell.column_name), cell);
-        }
-      }
-
-      appendAll(allCells, mergeExistingCells(existingCellRows, changedCellMap, new Set<string>()));
-      continue;
-    }
-
-    if (previewResult.op === 'insert') {
-      appendAll(allCells, existingCellRows);
-      appendAll(allCells, changedCells.filter(cell => cell.path === path && cell.table_index === tableIndex));
-      continue;
-    }
-
-    if (previewResult.op === 'delete') {
-      const deletedCellKeys = new Set<string>();
-
-      for (const cell of convertRows(previewResult.before, row => toTableCellRow(row, warnings))) {
-        if (cell.path === path && cell.table_index === tableIndex) {
-          deletedCellKeys.add(createRowColumnKey(cell.row_index, cell.column_name));
-        }
-      }
-
-      appendAll(allCells, mergeExistingCells(existingCellRows, new Map<string, TableCellRow>(), deletedCellKeys));
-    }
-  }
-
-  return allCells;
-}
-
-async function queryExistingTableCells(path: string, tableIndex: number, queryDatabase: QueryDatabase, warnings: string[]): Promise<TableCellRow[]> {
-  const rows = await queryDatabase('SELECT * FROM table_cells WHERE path = ? AND table_index = ? ORDER BY row_index, column_name', [path, tableIndex]);
-
-  return convertRows(rows, row => toTableCellRow(row, warnings));
-}
-
-async function queryMaxTableRow(queryDatabase: QueryDatabase, path: string, tableIndex: number): Promise<number> {
-  const rows = await queryDatabase('SELECT COALESCE(MAX(row_index), -1) as max_row FROM table_cells WHERE path = ? AND table_index = ?', [path, tableIndex]);
-
-  return numberValue(rows[0].max_row) + 1;
-}
-
-function createTableRewriteIntentsFromCells(cells: TableCellRow[]): ObsidianEditIntent[] {
-  const byTable = new Map<string, TableCellRow[]>();
-
-  for (const cell of cells) {
-    const key = createTableKey(cell.path, cell.table_index);
-    const tableCells = byTable.get(key) || [];
-
-    tableCells.push(cell);
-    byTable.set(key, tableCells);
-  }
-
-  return Array.from(byTable.values()).map(tableCells => ({
-    type: 'rewriteTable',
-    path: tableCells[0].path,
-    tableCells
-  }));
-}
-
 function createTaskIntents(previewResult: PreviewResult, warnings: string[]): ObsidianEditIntent[] {
   if (previewResult.op === 'delete') {
     return convertRows(previewResult.before, row => toTaskRow(row, warnings)).map(task => ({
@@ -937,9 +653,7 @@ function createTaskIntents(previewResult: PreviewResult, warnings: string[]): Ob
       const value = row[field];
 
       if (!value || value === beforeRow?.[field]) continue;
-      const date = new Date(asStr(value));
-
-      if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== value) throw new Error('Invalid task date.');
+      if (!isValidIsoDate(asStr(value))) throw new Error('Invalid task date.');
       if (field === 'done_date' && row.status !== 'DONE') throw new Error('Done date requires DONE.');
       if (field === 'cancelled_date' && row.status !== 'CANCELLED') throw new Error('Cancelled date requires CANCELLED.');
     }
@@ -1001,11 +715,8 @@ function createHeadingIntents(previewResult: PreviewResult, warnings: string[]):
       continue;
     }
 
-    if (previewResult.op === 'insert' && heading.line_number == null) {
-      heading.line_number = INSERT_NEW_LINE;
-    }
-
-    if (heading.line_number === INSERT_NEW_LINE) {
+    if (previewResult.op === 'insert') {
+      heading.line_number ??= INSERT_NEW_LINE;
       intents.push({
         type: 'insertHeading',
         path: heading.path,
@@ -1165,6 +876,7 @@ function toHeadingRow(row: Row, warnings: string[]): HeadingRow | null {
   }
 
   return {
+    id: asNum(row.id, -1),
     path,
     level: asNum(row.level, 1),
     heading_text: asStr(row.heading_text),
@@ -1189,24 +901,5 @@ function toListItemRow(row: Row, warnings: string[]): ListItemRow | null {
     list_type: isOneOf(LIST_TYPES, row.list_type) ? row.list_type : 'bullet',
     indent_level: asNum(row.indent_level, 0),
     ...readLocationFields(row)
-  };
-}
-
-function toTableCellRow(row: Row, warnings: string[]): TableCellRow | null {
-  const path = readRequiredPath(row, 'toTableCellRow', warnings);
-
-  if (path === null) {
-    return null;
-  }
-
-  return {
-    path,
-    table_index: asNum(row.table_index, 0),
-    row_index: asNum(row.row_index, 0),
-    column_name: asStr(row.column_name),
-    cell_value: asStr(row.cell_value),
-    start_offset: asNum(row.start_offset, null),
-    end_offset: asNum(row.end_offset, null),
-    line_number: asNum(row.line_number, null)
   };
 }

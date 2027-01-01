@@ -1,8 +1,10 @@
+import { bodyBytes, checkNoteWrite, propertyBytes } from '../Services/NoteEligibility';
+import type { VaultQuerySettings } from '../Settings/Settings';
 import { checkNoteDestinations } from './NoteFileEdits';
 import { appendAll } from '../utils/ArrayUtils';
 import { App, TFile, normalizePath, getFrontMatterInfo, parseYaml } from 'obsidian';
 import { ContentLocationService } from '../Services/ContentLocationService';
-import { HeadingEditPlanner, ListItemEditPlanner, TableEditPlanner, TaskEditPlanner } from '../EditPlanner';
+import { HeadingEditPlanner, ListItemEditPlanner, TaskEditPlanner } from '../EditPlanner';
 import { applyPropertyMutations, type PropertyMutation } from './PropertyMutations';
 import { createFileWithFolders, resolveVaultFile } from '../utils/VaultUtils';
 import { pathParent } from '../utils/PathUtils';
@@ -14,7 +16,7 @@ import { logger as rootLogger } from '../utils/logger';
 import { isRecord } from '../utils/TypeGuards';
 
 import type { ObsidianEditIntent } from './ObsidianEditIntent';
-import type { ReplaceRangeEdit, TableCellRow } from '../EditPlanner';
+import type { ReplaceRangeEdit } from '../EditPlanner';
 
 const logger = rootLogger.scope('WriteSync');
 
@@ -59,15 +61,13 @@ export class ObsidianEditApplier {
   private readonly taskPlanner: TaskEditPlanner;
   private readonly headingPlanner: HeadingEditPlanner;
   private readonly listItemPlanner: ListItemEditPlanner;
-  private readonly tablePlanner: TableEditPlanner;
 
-  public constructor(private readonly app: App, private readonly queryListItemsByListIndex: QueryListItemsByListIndex) {
+  public constructor(private readonly app: App, private readonly queryListItemsByListIndex: QueryListItemsByListIndex, private readonly settings?: VaultQuerySettings) {
     const contentLocationService = new ContentLocationService(this.app, this.app.metadataCache);
 
     this.taskPlanner = new TaskEditPlanner(contentLocationService);
     this.headingPlanner = new HeadingEditPlanner(contentLocationService);
     this.listItemPlanner = new ListItemEditPlanner(contentLocationService);
-    this.tablePlanner = new TableEditPlanner();
   }
 
   public async applyIntents(intents: ObsidianEditIntent[], sources: ReadonlyMap<string, TextFileSource>, assertAccess: () => void, strict = false): Promise<ApplyIntentsResult> {
@@ -146,7 +146,10 @@ export class ObsidianEditApplier {
     context.assertAccess();
     const expected = preparedSource(context.sources, path);
 
-    assertTextFileSource(path, expected, await readTextFileSource(this.app.vault, path, expected.frontmatterOnly));
+    const current = await readTextFileSource(this.app.vault, path, expected.frontmatterOnly);
+
+    assertTextFileSource(path, expected, current);
+    if (expected.frontmatterOnly) expected.bodyBytes = current.bodyBytes;
     if (expected.modified !== undefined && expected.file?.stat.mtime !== expected.modified) throw new FilePreviewStaleError(`File changed since preview: ${path}`);
     context.assertAccess();
   }
@@ -199,6 +202,7 @@ export class ObsidianEditApplier {
         }
 
         if (intent.type === 'createNote') {
+          checkNoteWrite(this.settings, path, intent.content);
           if (requiredFolders.has(path)) throw new Error(`File path is occupied by a planned folder: ${path}`);
 
           for (let parent = pathParent(path); parent; parent = pathParent(parent)) {
@@ -232,6 +236,11 @@ export class ObsidianEditApplier {
       if (source.content === null) throw new FilePreviewStaleError(`File is unavailable for the prepared edits: ${path}`);
       const snapshot = source.frontmatterOnly ? '' : source.content;
       let planned = this.applyWholeNoteIntents(snapshot, group.ordered);
+
+      if (group.tables.length && planned !== snapshot) {
+        throw new FilePreviewStaleError(`Cannot combine a whole-note replacement with a table rewrite in ${path}.`);
+      }
+
       const rangeEdits = await this.planRangeEdits(path, planned, group, warnings);
 
       if (rangeEdits.length) planned = this.applyRangeEdits(planned, rangeEdits);
@@ -244,7 +253,21 @@ export class ObsidianEditApplier {
         throw new Error(`Frontmatter must be a mapping to edit its properties: ${path}`);
       }
 
-      if (group.properties.length && isRecord(frontmatter)) applyPropertyMutations(structuredClone(frontmatter), group.properties);
+      const rename = group.ordered.find(intent => intent.type === 'editNoteFile' && intent.destination);
+      const target = rename?.type === 'editNoteFile' && rename.destination || path;
+
+      if (this.settings) {
+        checkNoteWrite(this.settings, path, 0);
+        checkNoteWrite(this.settings, target, planned);
+      }
+
+      if (group.properties.length && isRecord(frontmatter)) {
+        const updated = structuredClone(frontmatter);
+
+        applyPropertyMutations(updated, group.properties);
+        if (this.settings) checkNoteWrite(this.settings, target, (source.bodyBytes ?? bodyBytes(planned)) + propertyBytes(updated));
+      }
+
       const modified = group.ordered.reduce<number | undefined>((value, intent) =>
         intent.type === 'editNoteFile' ? intent.modified ?? value : value, undefined);
 
@@ -285,6 +308,7 @@ export class ObsidianEditApplier {
           }
 
           applyPropertyMutations(frontmatter, edits.properties);
+          if (this.settings) checkNoteWrite(this.settings, path, (source.bodyBytes ?? bodyBytes(planned)) + propertyBytes(frontmatter));
         });
 
         context.changed.add(path);
@@ -333,27 +357,21 @@ export class ObsidianEditApplier {
     const edits: ReplaceRangeEdit[] = [];
 
     const { after: tasksAfter, toDelete: tasksToDelete } =
-      this.partitionIntentRows(group.tasks, intent => intent.type === 'deleteTask', intent => intent.task);
+      this.partitionIntentRows(group.tasks, intent => intent.task);
 
     const { after: headingsAfter, toDelete: headingsToDelete } =
-      this.partitionIntentRows(group.headings, intent => intent.type === 'deleteHeading', intent => intent.heading);
+      this.partitionIntentRows(group.headings, intent => intent.heading);
 
     const { after: listItemsAfter, toDelete: listItemsToDelete } =
-      this.partitionIntentRows(group.listItems, intent => intent.type === 'deleteListItem', intent => intent.listItem);
+      this.partitionIntentRows(group.listItems, intent => intent.listItem);
 
-    const tableCells: TableCellRow[] = [];
+    for (const intent of group.tables) edits.push(intent.edit);
 
-    for (const intent of group.tables) {
-      appendAll(tableCells, intent.tableCells);
-    }
-
-    const sections = tableCells.length ? this.app.metadataCache.getFileCache(this.getFile(path))?.sections : undefined;
-    const tablePlan = this.tablePlanner.planTableEdits(ctx, tableCells, sections);
     const headingPlan = this.headingPlanner.planHeadingEdits(ctx, headingsAfter, headingsToDelete);
     const taskPlan = this.taskPlanner.planTaskEdits(ctx, tasksAfter, tasksToDelete);
     const listItemPlan = await this.listItemPlanner.planListItemEdits(ctx, listItemsAfter, listItemsToDelete, this.queryListItemsByListIndex);
 
-    for (const plan of [tablePlan, headingPlan, taskPlan, listItemPlan]) {
+    for (const plan of [headingPlan, taskPlan, listItemPlan]) {
       appendAll(warnings, plan.warnings);
       appendAll(edits, plan.edits);
     }
@@ -365,15 +383,27 @@ export class ObsidianEditApplier {
     return this.sortAndValidateEdits(edits, warnings);
   }
 
-  private partitionIntentRows<TIntent, TRow>(intents: TIntent[], isDelete: (intent: TIntent) => boolean, getRow: (intent: TIntent) => TRow): { after: TRow[]; toDelete: TRow[] } {
-    const after: TRow[] = [];
+  private partitionIntentRows<TIntent extends TaskIntent | HeadingIntent | ListItemIntent,
+    TRow extends { id?: number; start_offset?: number | null; line_number?: number | null }>(intents: TIntent[], getRow: (intent: TIntent) => TRow) {
+    const after = new Map<number | string | TRow, TRow>();
+    const inserts = new Set<number | string | TRow>();
     const toDelete: TRow[] = [];
 
     for (const intent of intents) {
-      (isDelete(intent) ? toDelete : after).push(getRow(intent));
+      const row = getRow(intent);
+      const key = row.start_offset ?? (row.id != null && row.id >= 0 ? `id:${row.id}` : row);
+
+      if (intent.type.startsWith('delete')) {
+        after.delete(key);
+        if (!inserts.delete(key)) toDelete.push(row);
+      } else {
+        if (intent.type.startsWith('insert')) inserts.add(key);
+        else if (inserts.has(key)) row.line_number = after.get(key)?.line_number;
+        after.set(key, row);
+      }
     }
 
-    return { after, toDelete };
+    return { after: [...after.values()], toDelete };
   }
 
   private sortAndValidateEdits(edits: ReplaceRangeEdit[], warnings: string[]): ReplaceRangeEdit[] {

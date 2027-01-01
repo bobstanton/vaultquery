@@ -18,16 +18,6 @@ export function createTableKey(path: string, tableIndex: number): string {
   return `${path}${KEY_SEPARATOR}${tableIndex}`;
 }
 
-export function parseTableKey(key: string): { path: string; tableIndex: number } {
-  const [path, tableIndexStr] = key.split(KEY_SEPARATOR);
-
-  return { path, tableIndex: parseInt(tableIndexStr, 10) };
-}
-
-export function createRowColumnKey(rowIndex: number, columnName: string): string {
-  return `${rowIndex}${KEY_SEPARATOR}${columnName}`;
-}
-
 export function skipWhitespace(text: string, start: number): number {
   let index = start;
 

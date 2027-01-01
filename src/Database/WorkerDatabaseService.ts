@@ -70,7 +70,7 @@ class WorkerSchemaProxy {
 
 export class WorkerDatabase {
   private worker: Worker;
-  private pendingWorkerCalls = new Map<number, { images?: ProviderImage[]; resolve: (response: WorkerSuccess) => void; reject: (error: Error) => void }>();
+  private pendingWorkerCalls = new Map<number, { images?: ProviderImage[]; rows?: QueryRow[]; resolve: (response: WorkerSuccess) => void; reject: (error: Error) => void }>();
   private nextId = 1;
   private ready: Promise<void>;
   private readyResolve!: () => void;
@@ -130,11 +130,23 @@ export class WorkerDatabase {
         return;
       }
 
+      if (response.type === 'queryRows') {
+        if (pending.rows) pending.rows.push(...response.rows);
+        else pending.rows = response.rows;
+
+        return;
+      }
+
       this.pendingWorkerCalls.delete(response.id);
 
       if (response.type === 'error') {
         pending.reject(response.name === 'QueryIterationInvalidatedError' ? new QueryIterationInvalidatedError() : new Error(response.error));
       } else {
+        if (pending.rows && matchesRequest(response, 'query')) {
+          pending.rows.push(...response.result);
+          response.result = pending.rows;
+        }
+
         pending.resolve(response);
       }
     };
@@ -343,21 +355,6 @@ export class WorkerDatabase {
     }
   }
 
-  public async indexNote(data: IndexNoteData): Promise<void> {
-    // The worker opens its own transaction for this message; hold the lock so
-    // it can't interleave with a multi-message withTx() transaction.
-    const releaseLock = await this.acquireDatabaseLock();
-
-    try {
-      await this.callWorker({
-        type: 'indexNote',
-        data
-      });
-    } finally {
-      releaseLock();
-    }
-  }
-
   public async indexNotesBatch(notesData: IndexNoteData[], mode: IndexBatchMode, skipDiskSave: boolean = false): Promise<void> {
     const releaseLock = await this.acquireDatabaseLock();
 
@@ -383,7 +380,7 @@ export class WorkerDatabase {
     });
   }
 
-  public async registerCustomFunction(name: string, source: string): Promise<void> {
+  public async registerCustomFunction(name: string, source?: string): Promise<void> {
     await this.callWorker({
       type: 'registerFunction',
       name,
@@ -409,10 +406,6 @@ export class WorkerDatabase {
 
   public functionNeedsRecreation(_functionName: string, _newSource: string): boolean {
     return true;
-  }
-
-  public async registerTrigger(triggerName: string, triggerSql: string, sourcePath?: string, _activationSql?: string): Promise<void> {
-    await this.callWorker({ type: 'registerTrigger', triggerName, triggerSql, sourcePath });
   }
 
   public async checkHealth(timeoutMs: number = 10000): Promise<DatabaseHealth> {
@@ -480,7 +473,7 @@ export class WorkerDatabase {
    * Run `fn` inside a real transaction on the worker database.
    *
    * The lock is required because the transaction spans multiple worker
-   * messages: without it, another caller (e.g. indexNote) could slip a BEGIN
+   * messages: without it, another caller (e.g. indexNotesBatch) could slip a BEGIN
    * between ours and fail, or have its writes swept up in our rollback.
    */
   public async withTx<T>(fn: () => T | Promise<T>): Promise<T> {

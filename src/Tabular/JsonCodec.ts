@@ -113,20 +113,24 @@ function hasUnsafeIntegers(source: string): boolean {
   return numbers.some(literal => /^-?\d+$/.test(literal) && !Number.isSafeInteger(Number(literal)));
 }
 
-export function readJsonRows(source: string, path: string, rowProperty?: string): { root: JsonValue; rows: JsonValue[] } {
-  const root = parseSource(source.startsWith('﻿') ? source.slice(1) : source, path);
+export function readJsonRows(source: string, path: string, { rowProperty, rejectErrorDocument }: TabularParseOptions) {
+  const root = parseSource(source.startsWith('\ufeff') ? source.slice(1) : source, path);
 
-  return { root, rows: selectRows(root, path, rowProperty).rows };
+  if (rejectErrorDocument && rowProperty === undefined && isRecord(root)) {
+    const keys = Object.keys(root);
+
+    if (keys.length === 1 && /^errors?$/.test(keys[0])) throw new Error('The endpoint returned a JSON error document.');
+  }
+
+  return { root, ...selectRows(root, path, rowProperty) };
 }
 
-export function parseJson(source: string, path: string, limits: TabularParseLimits, { rowProperty, emptyColumns }: TabularParseOptions): TabularDocument<JsonFormat> {
+export function parseJson(source: string, path: string, limits: TabularParseLimits, options: TabularParseOptions): TabularDocument<JsonFormat> {
+  const { rowProperty, emptyColumns } = options;
   const sourceBytes = dataFileUtf8ByteLength(source, path);
 
   checkDataFileSize(path, sourceBytes, limits);
-  const bom = source.startsWith('\ufeff');
-  const input = bom ? source.slice(1) : source;
-  const root = parseSource(input, path);
-  const { rows, property, single } = selectRows(root, path, rowProperty);
+  const { root, rows, property, single } = readJsonRows(source, path, options);
   const document = jsonDocument(rows, path, limits, emptyColumns, source, sourceBytes, property, single);
 
   if (rowProperty === undefined && property !== null && isRecord(root) && rows.length) {

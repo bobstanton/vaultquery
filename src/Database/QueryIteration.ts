@@ -2,7 +2,7 @@ import { expandRadiusFilters } from './GeoRadius';
 import type { Database, Statement } from 'sql.js';
 import type { QueryRow, SqlParameter } from './QueryValues';
 import { queryRowBytes } from './QueryValues';
-import { rowFromStatementValues } from './StatementRows';
+import { BATCH_ROWS, rowFromStatementValues } from './StatementRows';
 import { enterReadOnlyQuery, enterReadOnlyScope } from './ReadOnlyQuery';
 import { isSelectOnly } from '../utils/SQLParsingUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
@@ -40,7 +40,6 @@ export interface QueryBatch {
   done: boolean;
 }
 
-const BATCH_ROWS = 256;
 const BATCH_BYTES = 256 * 1024;
 
 export function* consumeQuerySnapshot<T extends Record<string, unknown>>(rows: T[], signal: AbortSignal): Generator<T[]> {

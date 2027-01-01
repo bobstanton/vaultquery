@@ -70,9 +70,11 @@ export class OtherFileIndexingService extends SnapshotIndexingService<FileStore,
       try {
         if (metadata.size === null || metadata.revision === null) throw new Error('File statistics are unavailable.');
 
-        if (metadata.size > limit) { row.content_status = 'too_large';
+        if (metadata.size > limit) {
+          row.content_status = 'too_large';
 
- throw new Error(`File contents exceed the ${limit}-byte per-file limit.`); }
+          throw new Error(`File contents exceed the ${limit}-byte per-file limit.`);
+        }
 
         const buffer = await this.vault.read(current);
 
@@ -89,6 +91,11 @@ export class OtherFileIndexingService extends SnapshotIndexingService<FileStore,
         row.content_bytes = buffer.byteLength; row.content_status = 'ready';
       } catch (error) {
         if (row) row.content_error = error instanceof Error ? error.message : String(error);
+
+        if (row?.content_status === 'read_error' && metadata.revision !== null && attempt < 2 && !canceled()) {
+          await new Promise<void>(resolve => window.setTimeout(resolve, 50 * (attempt + 1)));
+          continue;
+        }
       }
 
       break;

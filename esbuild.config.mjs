@@ -1,4 +1,5 @@
 import esbuild from "esbuild";
+import { createHash } from "node:crypto";
 import process from "process";
 import { builtinModules } from "node:module";
 import inlineWorkerPlugin from "esbuild-plugin-inline-worker";
@@ -18,13 +19,15 @@ Its source form is published as the npm package exifreader.
 
 const prod = (process.argv[2] === "production");
 
+const sqlWasm = await readFile(new URL("./node_modules/sql.js/dist/sql-wasm.wasm", import.meta.url));
+const sqlWasmHash = createHash("sha256").update(sqlWasm).digest("hex");
+
 const context = await esbuild.context({
 	banner: {
 		js: banner,
 	},
 	entryPoints: {
 		main: "src/main.ts",
-		api: "src/api.ts",
 	},
 	bundle: true,
 	external: [
@@ -52,6 +55,7 @@ const context = await esbuild.context({
 	entryNames: "[name]",
 	define: {
 		"__non_webpack_require__": "undefined",
+		"__SQL_WASM_SHA256__": JSON.stringify(sqlWasmHash),
 	},
 	loader: {
 	   ".png": "base64",
@@ -74,8 +78,34 @@ const context = await esbuild.context({
 	],
 });
 
+const apiContext = await esbuild.context({
+	entryPoints: ["src/api.ts"],
+	outfile: "dist/api.js",
+	bundle: true,
+	platform: "node",
+	format: "cjs",
+	target: "es2022",
+	external: ["obsidian"],
+	minify: prod,
+	sourcemap: prod ? false : "inline",
+});
+
+const coreContext = await esbuild.context({
+	entryPoints: { core: "src/core.ts" },
+	bundle: true,
+	format: "esm",
+	target: "es2020",
+	logLevel: "info",
+	minify: prod,
+	sourcemap: prod ? false : "inline",
+	outdir: ".",
+	outExtension: { ".js": ".mjs" },
+});
+
+const builds = [context, apiContext, coreContext];
+
 if (prod) {
-	await context.rebuild();
+	await Promise.all(builds.map(build => build.rebuild()));
 	const cssPath = "main.css";
 	const css = await readFile(cssPath, "utf8");
 	const expandedHex = css
@@ -87,5 +117,5 @@ if (prod) {
 	await writeFile(cssPath, expandedHex);
 	process.exit(0);
 } else {
-	await context.watch();
+	await Promise.all(builds.map(build => build.watch()));
 }

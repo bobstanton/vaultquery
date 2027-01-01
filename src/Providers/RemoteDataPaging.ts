@@ -76,7 +76,7 @@ function pageCollector(format: DataFileFormat, table: string, limits: TabularPar
   return {
     add(text: string): PageRows {
       if (format === 'json') {
-        const { root, rows } = readJsonRows(text, table, options.rowProperty);
+        const { root, rows } = readJsonRows(text, table, options);
 
         appendAll(jsonRows, rows);
 

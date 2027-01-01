@@ -23,14 +23,13 @@ export type PreviewResponse = { schema: BrowserTable[] } | PageResponse | { erro
 export function previewPage(db: Database, request: PageRequest): PageResponse {
   const from = ' FROM ' + quoteIdentifier(request.table) + ' AS t';
   const params = request.filters.map(([, text]) => text.toLowerCase());
-  const lower = params.some(text => /[\u0080-\uffff]/.test(text)) ? '_vq_lower' : 'lower';
 
-  if (lower === '_vq_lower') db.create_function(lower, (value: unknown) => typeof value === 'string' ? value.toLowerCase() : null);
+  if (params.length) db.create_function('_vq_lower', (value: unknown) => typeof value === 'string' ? value.toLowerCase() : null);
   const predicates = request.filters.map(([field]) => {
     const column = 't.' + quoteIdentifier(field);
     const value = `CASE typeof(${column}) WHEN 'blob' THEN '[BLOB, ' || length(${column}) || ' bytes]' ELSE CAST(${column} AS TEXT) END`;
 
-    return `instr(${lower}(${value}), ?) > 0`;
+    return `instr(_vq_lower(${value}), ?) > 0`;
   });
   const where = predicates.length ? ' WHERE ' + predicates.join(' AND ') : '';
   const order = request.sort.map(([field, asc]) => 't.' + quoteIdentifier(field) + (asc ? ' ASC' : ' DESC'));

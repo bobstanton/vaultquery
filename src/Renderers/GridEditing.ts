@@ -1,7 +1,7 @@
 import type { GridInsert } from './GridInsert';
 import { type App, Menu, Scope } from 'obsidian';
-import { cellEditor, fieldDisplay } from './FieldControl';
-import { isChecked } from './GridFields';
+import { cellEditor, fieldDisplay, fieldPresentation } from './FieldControl';
+import { checkboxText, isChecked } from './GridFields';
 import type { FieldEditor } from '../WriteSync/EditableFields';
 import { BaseRenderer } from './BaseRenderer';
 import { editorText, gridRowModal, multilineField, openRowDialog } from '../Modals/GridRowModal';
@@ -119,6 +119,7 @@ export class GridEditor {
   private partial = false;
   private saving = false;
   private error = '';
+  readonly fieldText: (row: EditRow, field: string) => string | undefined;
 
   constructor(private readonly app: App, public editing: GridEditing, parent: HTMLElement, columns: Column[], options: GridOption, private readonly refresh?: () => Promise<void>) {
     this.errors = parent.createDiv({ cls: 'vaultquery-edit-errors' });
@@ -168,6 +169,11 @@ export class GridEditor {
       this.change([{ row: item, field, before, value: String(item[field]) }]);
     };
 
+    const displayed = new Set<string>();
+    const displayKind = (row: EditRow, field: string) => this.editing.canEdit?.(row, field) === false ? undefined : this.editing.editor?.(row, field);
+
+    this.fieldText = (row, field) => displayed.has(field) ? fieldPresentation(parent, displayKind(row, field), row[field])?.text : undefined;
+
     for (const column of columns) {
       const field = String(column.field);
 
@@ -175,14 +181,12 @@ export class GridEditor {
       const fallback = column.formatter ?? options.defaultFormatter;
 
       if (fallback && !column.asyncPostRender) {
+        displayed.add(field);
+
         column.formatter = (index, cell, value, col, row: EditRow, grid) => {
-          if (this.editing.canEdit?.(row, field) !== false) {
-            const display = fieldDisplay(parent, field, this.editing.editor?.(row, field), value);
+          const display = fieldDisplay(parent, field, displayKind(row, field), value);
 
-            if (display) return display;
-          }
-
-          return fallback(index, cell, value, col, row, grid);
+          return display ?? fallback(index, cell, value, col, row, grid);
         };
       }
 
@@ -243,8 +247,10 @@ export class GridEditor {
       if (this.apply) queueMicrotask(() => this.updateButtons());
       editingRow = node?.closest('.slick-row') ?? null;
       editingRow?.classList.add('vaultquery-editing-row');
+      const load = this.editing.suggestions;
+
       column.editor = kind === 'multiline' || kind === 'text' && (clipped || multilineField(field, item[field])) ? MultilineEditor
-        : kind === 'text' ? TextEditor : cellEditor(field, kind, item[field], (name, type) => this.editing.suggestions?.(name, type, item) ?? Promise.resolve([]));
+        : kind === 'text' && !load ? TextEditor : cellEditor(field, kind, item[field], load && ((name, type) => load(name, type, item)));
       this.app.keymap.pushScope(scope);
       doc.addEventListener('pointerdown', commitOutside, true);
       doc.addEventListener('focusin', commitOutside, true);
@@ -377,8 +383,7 @@ export class GridEditor {
 
     if (row && this.canEdit(row, field) && this.commit()) {
       const before = row[field];
-      const numeric = before === 0 || before === 1 || before === '0' || before === '1';
-      const value = String(numeric ? Number(!isChecked(before)) : !isChecked(before));
+      const value = checkboxText(before, !isChecked(before));
 
       grid.setActiveCell(index, cell, false);
       row[field] = value;

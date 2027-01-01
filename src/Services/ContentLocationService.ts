@@ -13,17 +13,6 @@ export interface InsertionPoint {
   needsNewlineAfter: boolean;
 }
 
-export interface TableCellRow {
-  path: string;
-  table_index: number;
-  row_index: number;
-  column_name: string;
-  cell_value: string;
-  start_offset?: number | null;
-  end_offset?: number | null;
-  line_number?: number | null;
-}
-
 export interface TaskRow extends Partial<TaskMetadataFields> {
   id: number;
   path: string;
@@ -34,6 +23,7 @@ export interface TaskRow extends Partial<TaskMetadataFields> {
 }
 
 export interface HeadingRow {
+  id?: number;
   path: string;
   level: number;
   line_number?: number | null;
@@ -85,6 +75,7 @@ const STATUS_CHECKBOX_MAP: ReadonlyMap<string, string> = new Map([
 ]);
 
 const TASK_LINE = /^([ \t]*(?:>[ \t]*)*)([-*+]|\d{1,9}[.)])([ \t]+)\[([^\]])\]([ \t]*)(.*)$/;
+const BLOCK_ID = /(?:^|[ \t]+)\^([\w-]+)\s*$/;
 
 export class ContentLocationService {
   public constructor(private app: App, private metadataCache: MetadataCache) {}
@@ -97,6 +88,14 @@ export class ContentLocationService {
     return STATUS_CHECKBOX_MAP.get(status.toUpperCase()) ?? null;
   }
 
+  public static stripBlockId(text: string): string {
+    return text.replace(BLOCK_ID, '');
+  }
+
+  public static standaloneBlockId(line?: string): string | undefined {
+    return line?.match(/^\s*\^([\w-]+)\s*$/)?.[1];
+  }
+
   /**
    * Extract block ID from a line or the following line.
    * Block IDs are in the format ^block-id at the end of a line or on a line by itself.
@@ -104,22 +103,13 @@ export class ContentLocationService {
   public static extractBlockId(lines: string[], lineIndex: number, lineContent?: string): string | undefined {
     const line = lineContent ?? lines[lineIndex] ?? '';
 
-    const inlineMatch = line.match(/\^([\w-]+)\s*$/);
+    const inlineMatch = line.match(BLOCK_ID);
 
     if (inlineMatch) {
       return inlineMatch[1];
     }
 
-    if (lineIndex < lines.length - 1) {
-      const nextLine = lines[lineIndex + 1];
-      const nextLineMatch = nextLine?.match(/^\s*\^([\w-]+)\s*$/);
-
-      if (nextLineMatch) {
-        return nextLineMatch[1];
-      }
-    }
-
-    return undefined;
+    return ContentLocationService.standaloneBlockId(lines[lineIndex + 1]);
   }
 
   /**
@@ -202,11 +192,24 @@ export class ContentLocationService {
     return { kind: "miss", reason: "Unable to locate heading" };
   }
 
-  public locateListItem(content: string, row: ListItemRow): LocatedRange {
+  public static listItemEnd(content: string, start: number, end: number): number {
+    const range = content.slice(start, end);
+    const next = range.search(/\r?\n[ \t]*(?:[-*+]|\d+[.)])[ \t]+/);
+
+    return start + (next === -1 ? range : range.slice(0, next)).replace(/(?:\r?\n[ \t]*)+\r?$/, '').length;
+  }
+
+  public locateListItem(content: string, row: ListItemRow, deleting = true): LocatedRange {
     const stableRange = this.locateByStableReferences(content, row, ContentLocationService.looksLikeListItem);
 
     if (stableRange) {
-      return { kind: "ok", range: stableRange };
+      const { start: marker, end } = stableRange;
+      const lineStart = content.lastIndexOf('\n', marker - 1) + 1;
+      const start = /^[ \t]*$/.test(content.slice(lineStart, marker)) ? lineStart : marker;
+      const newline = content.indexOf('\n', start);
+      const firstLineEnd = newline < 0 ? end : Math.min(end, newline - Number(content[newline - 1] === '\r'));
+
+      return { kind: "ok", range: { start, end: deleting ? ContentLocationService.listItemEnd(content, start, end) : firstLineEnd } };
     }
 
     return { kind: "miss", reason: "Unable to locate list item" };
@@ -230,7 +233,7 @@ export class ContentLocationService {
     }
 
     if (row.anchor_hash) {
-      const range = this.searchByAnchorHash(content, row.anchor_hash);
+      const range = this.searchByAnchorHash(content, row.anchor_hash, row.path);
 
       if (this.rangeMatches(content, range, isExpectedLine)) {
         return range;
@@ -274,11 +277,25 @@ export class ContentLocationService {
     return /^\s*(?:[-*+]|\d+[.)])\s+(?!\[[^\]]\])/.test(slice);
   }
 
-  public searchByAnchorHash(content: string, targetHash: string): Range | null {
+  public static nextAnchorHash(counts: Map<string, number>, line: number, lines: string[]): string {
+    const key = computeContextKey(line, lines);
+    const occurrence = counts.get(key) ?? 0;
+
+    counts.set(key, occurrence + 1);
+
+    return computeAnchorHash(line, lines, occurrence);
+  }
+
+  public searchByAnchorHash(content: string, targetHash: string, path?: string): Range | null {
     const lines = content.split('\n');
+    const counts = new Map<string, number>();
+    const cache = path ? this.metadataCache.getCache?.(path) : undefined;
+    const candidates = cache && new Set([...(cache.listItems ?? []), ...(cache.headings ?? [])].map(item => item.position.start.line));
 
     for (let i = 0; i < lines.length; i++) {
-      if (ContentLocationService.computeAnchorHash(i, lines) === targetHash) {
+      if (candidates && !candidates.has(i)) continue;
+
+      if (ContentLocationService.nextAnchorHash(counts, i, lines) === targetHash) {
         return ContentLocationService.getLineOffsets(content, i);
       }
     }
@@ -391,8 +408,8 @@ export class ContentLocationService {
     let lastTaskLineIndex = -1;
 
     for (let i = lines.length - 1; i >= 0; i--) {
-      if (/^\s*[-*+]\s*\[[ xX]\]/.test(lines[i])) {
-        lastTaskLineIndex = i;
+      if (ContentLocationService.looksLikeTask(lines[i].replace(/\r$/, ''))) {
+        lastTaskLineIndex = i + (ContentLocationService.standaloneBlockId(lines[i + 1]) ? 1 : 0);
         break;
       }
     }

@@ -1,88 +1,45 @@
 import { markdownTable } from 'markdown-table';
+import type { SectionCache } from 'obsidian';
 import { ContentLocationService } from '../Services/ContentLocationService';
 import { MarkdownTableUtils } from '../utils/MarkdownTableUtils';
-import { createTableKey, parseTableKey } from '../utils/StringUtils';
+import { FilePreviewStaleError } from '../WriteSync/FileWriteTypes';
 import { pushInsertionEdit } from './types';
-import type { TableCellRow, ReplaceRangeEdit, EntityPlanResult, EntityPlannerContext, TableRowGroup } from './types';
+import type { ReplaceRangeEdit, EntityPlannerContext, TableRowGroup } from './types';
 
 export class TableEditPlanner {
-  public planTableEdits(ctx: EntityPlannerContext, tableCells: TableCellRow[], sections?: readonly import('obsidian').SectionCache[]): EntityPlanResult {
-    const edits: ReplaceRangeEdit[] = [];
-    const warnings: string[] = [];
+  public planTableEdit(ctx: EntityPlannerContext, table: TableRowGroup, sections?: readonly SectionCache[]): ReplaceRangeEdit | null {
+    const { table_index, indexedRows, line_number, rows } = table;
+    const range = MarkdownTableUtils.findTableByIndex(ctx.content, table_index, sections);
+    const stale = () => new FilePreviewStaleError(`Table ${table_index} in ${ctx.path} differs from the index. Wait for indexing and retry.`);
 
-    const tables = this.groupCellsToTables(tableCells);
+    if (!range) {
+      if (indexedRows.length || (sections && MarkdownTableUtils.findTableByIndex(ctx.content, table_index))) throw stale();
+      if (!rows.length) return null;
+      MarkdownTableUtils.assertUniqueHeaders(table.header, ctx.path);
 
-    for (const t of tables) {
-      const blockRange = MarkdownTableUtils.findTableByIndex(ctx.content, t.table_index, sections);
+      const insertionPoint = line_number != null && line_number > 0
+        ? ContentLocationService.findInsertionPointAtLine(ctx.content, line_number)
+        : ContentLocationService.findEndInsertionPoint(ctx.content);
+      const edits: ReplaceRangeEdit[] = [];
 
-      if (!blockRange) {
-        const newTable = this.buildMarkdownTable(t.header, t.rows);
+      pushInsertionEdit(edits, ctx, insertionPoint, this.buildMarkdownTable(table.header, rows), 'create new table');
 
-        const insertionPoint = t.line_number != null && t.line_number > 0
-          ? ContentLocationService.findInsertionPointAtLine(ctx.content, t.line_number)
-          : ContentLocationService.findEndInsertionPoint(ctx.content);
-
-        pushInsertionEdit(edits, ctx, insertionPoint, newTable, t.line_number != null ? "create new table at specified line" : "create new table");
-
-        continue;
-      }
-
-      const existingTableMd = ctx.content.slice(blockRange.start, blockRange.end);
-      const existingTable = MarkdownTableUtils.parseMarkdownTable(existingTableMd);
-      const mergedTable = this.replaceTableRows(existingTable, t);
-      const rebuilt = this.buildMarkdownTable(mergedTable.header, mergedTable.rows);
-
-      edits.push({ type: "replaceRange", path: ctx.path, range: blockRange, text: rebuilt + '\n', reason: "rewrite table" });
+      return edits[0];
     }
 
-    return { edits, warnings };
-  }
+    const existing = MarkdownTableUtils.parseMarkdownTable(ctx.content.slice(range.start, range.end));
 
-  private groupCellsToTables(cells: TableCellRow[]): TableRowGroup[] {
-    const byKey = new Map<string, { header: Set<string>; rows: Map<number, Record<string, string>>; line_number: number | null }>();
+    if (existing) MarkdownTableUtils.assertUniqueHeaders(existing.header, ctx.path);
 
-    for (const c of cells) {
-      const key = createTableKey(c.path, c.table_index);
-
-      let group = byKey.get(key);
-
-      if (!group) {
-        group = { header: new Set(), rows: new Map(), line_number: null };
-        byKey.set(key, group);
-      }
-
-      group.header.add(c.column_name);
-
-      let row = group.rows.get(c.row_index);
-
-      if (!row) {
-        row = {};
-        group.rows.set(c.row_index, row);
-      }
-
-      row[c.column_name] = c.cell_value ?? "";
-
-      if (group.line_number === null && c.line_number != null) {
-        group.line_number = c.line_number;
-      }
+    if (!existing || existing.rows.length !== indexedRows.length
+      || existing.rows.some((row, i) => existing.header.some((column, j) => row[j] !== (indexedRows[i][column] ?? '')))) {
+      throw stale();
     }
 
-    const out: TableRowGroup[] = [];
+    const header = [...new Set([...existing.header, ...table.header])];
+    const text = this.buildMarkdownTable(header, rows) + '\n';
 
-    for (const [key, g] of byKey) {
-      const { path, tableIndex: table_index } = parseTableKey(key);
-      const rows = Array.from(g.rows.entries()).sort((a, b) => a[0] - b[0]).map(([_, r]) => r);
-
-      out.push({
-        path,
-        table_index,
-        line_number: g.line_number,
-        header: Array.from(g.header.values()),
-        rows,
-      });
-    }
-
-    return out;
+    return { type: 'replaceRange', path: ctx.path, range, text, reason: 'rewrite table' };
   }
 
   public buildMarkdownTable(header: string[], rows: Array<Record<string, string>>): string {
@@ -92,28 +49,5 @@ export class TableEditPlanner {
     ];
 
     return markdownTable(tableData);
-  }
-
-  private replaceTableRows(existingTable: { header: string[]; rows: string[][] } | null, newTable: TableRowGroup): { header: string[]; rows: Array<Record<string, string>> } {
-    let header: string[];
-
-    if (existingTable?.header && existingTable.header.length > 0) {
-      header = [...existingTable.header];
-
-      for (const col of newTable.header) {
-        if (!header.includes(col)) {
-          header.push(col);
-        }
-      }
-    }
-
-    else {
-      header = newTable.header;
-    }
-
-    return {
-      header,
-      rows: newTable.rows
-    };
   }
 }

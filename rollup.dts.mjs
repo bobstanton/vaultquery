@@ -2,6 +2,7 @@ import dts from 'rollup-plugin-dts';
 
 export default [
   ['src/api.ts', 'api.d.ts'],
+  ['src/core.ts', 'core.d.ts'],
   ['src/Providers/TableProviderTypes.ts', 'provider-types.d.ts'],
 ].map(([input, file]) => ({
   input,

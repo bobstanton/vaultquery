@@ -7,6 +7,7 @@ import type { RenderContext } from './BaseRenderer';
 import type { EditRow, RowFields } from './GridEditing';
 import { quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import { fieldRules } from '../WriteSync/EditableFields';
+import { isValidNotePath } from '../WriteSync/NoteFileEdits';
 import { fieldValue, GridFieldError } from './GridFields';
 
 export interface InsertOptions {
@@ -58,7 +59,7 @@ export interface GridInsert {
 function notePath(value: string) {
   const path = value.trim();
 
-  if (!path || /[\\:*?"<>|]/.test(path) || path.split('/').some(part => !part || part.startsWith('.') || part !== part.trim())) {
+  if (!isValidNotePath(path)) {
     throw new GridFieldError('path', 'Enter a vault-relative note path.');
   }
 

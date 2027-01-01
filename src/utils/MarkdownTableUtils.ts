@@ -70,8 +70,12 @@ export class MarkdownTableUtils {
     return cells.length === this.splitTableRow(lines[index]).length && this.isSeparatorCells(cells);
   }
 
+  static assertUniqueHeaders(header: readonly string[], path: string): void {
+    if (new Set(header).size !== header.length) throw new Error('Duplicate table column in ' + path);
+  }
+
   static escapeTableCell(value: string): string {
-    return value.replace(/\|/g, '\\|');
+    return value.replace(/\|/g, '\\|').replace(/\r\n?|\n/g, '<br>');
   }
 
   static splitTableRow(line: string): string[] {

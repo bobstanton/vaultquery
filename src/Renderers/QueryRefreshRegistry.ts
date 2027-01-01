@@ -91,6 +91,7 @@ export class QueryRefreshRegistry {
   }
 
   static async refreshAll(options: RefreshAllOptions = {}): Promise<void> {
+    if (!options.automatic) this.revision++;
     const refreshes: Array<() => Promise<void>> = [];
     const scope = options.tables === undefined ? undefined : scopeKeys(options.tables);
 
@@ -297,7 +298,7 @@ export class QueryRefreshRegistry {
         this.pendingScope = null;
         const startedAt = performance.now();
 
-        await this.refreshAll(scope === 'all' ? {} : { tables: scope, automatic: true });
+        await this.refreshAll({ tables: scope === 'all' ? undefined : scope, automatic: true });
         this.lastRefreshMs = performance.now() - startedAt;
 
         if (this.pendingScope !== null && this.lastRefreshMs > AUTO_REFRESH_DEBOUNCE_MS) {

@@ -5,7 +5,7 @@ import { parameterKeys } from './ParameterKeyCatalog';
 import { ParameterRegistry } from './ParameterRegistry';
 import { VaultQueryParameterScope } from './ParameterScope';
 import { ParameterStore } from './ParameterStore';
-import { referencedNames } from './ParameterOptions';
+import { referencedNames, sqlParameterValues } from './ParameterOptions';
 import type { ParameterBindings } from './ParameterOptions';
 import type { ParameterControlsRenderer } from './ParameterScope';
 import type { ParameterControlExtension, ParameterKeyExtension, ParameterKeyInfo, ParameterScope, ParameterScopeRequest, ParameterTypeExtension, VaultQueryParameterAPI } from './ParameterTypes';
@@ -14,7 +14,7 @@ export type SourceQueryRunner = (sql: string, sourcePath: string, bindings: Para
 
 export class ParameterService implements VaultQueryParameterAPI {
   readonly registry = new ParameterRegistry();
-  readonly store = new ParameterStore();
+  readonly store = new ParameterStore(this.registry);
   private readonly opened = new WeakMap<ParameterScope, VaultQueryParameterScope>();
 
   constructor(private readonly runQuery: SourceQueryRunner, private readonly renderControls: ParameterControlsRenderer, controls: readonly ParameterControlExtension[]) {
@@ -61,8 +61,16 @@ export class ParameterService implements VaultQueryParameterAPI {
     const opened = this.opened.get(scope);
 
     if (!opened) throw new Error('Query scopes must come from parameters.openScope.');
+
+    return this.checkedValues(sql, opened.sqlValues(referencedNames(sql, 'parameter') ?? undefined));
+  }
+
+  noteBindings(path: string, sql: string): Record<string, unknown> {
+    return this.checkedValues(sql, sqlParameterValues(this.store.bindings(path) ?? {}));
+  }
+
+  private checkedValues(sql: string, values: Record<string, unknown>): Record<string, unknown> {
     const names = referencedNames(sql, 'parameter');
-    const values = opened.sqlValues(names ?? undefined);
     const missing = [...names ?? []].filter(name => !Object.prototype.hasOwnProperty.call(values, name));
 
     if (missing.length) throw new Error(`No parameter named ${missing.map(name => `"${name}"`).join(', ')} is declared.`);

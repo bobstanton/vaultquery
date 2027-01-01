@@ -1,9 +1,10 @@
-import { processEscapeSequences } from '../utils/StringUtils';
 import { checkGridFields, gridFieldName, gridFields, fieldValue } from './GridFields';
 import { isValidIsoDate, isValidIsoDateTime } from '../utils/DateDisplay';
 import { gridInsert, insertOptions, insertResolver, type InsertOptions } from './GridInsert';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { renamedNotePath } from '../WriteSync/NoteFileEdits';
+import { indexedNoteBody } from '../utils/FrontmatterValueParser';
+import { normalizeTagName } from '../utils/TagSyntax';
 import { getFrontMatterInfo, parseYaml } from 'obsidian';
 import type { VaultQueryAPI } from '../VaultQueryAPI';
 import type { PreparedMarkdownChanges } from '../Services/WriteSyncService';
@@ -16,6 +17,7 @@ import { propertyLocation } from '../WriteSync/PropertyMutations';
 import { formatUnknownValue } from '../utils/ResultFormatUtils';
 import { isRecord } from '../utils/TypeGuards';
 import { dataFileFormat } from '../Tabular/TabularTypes';
+import { publicDataColumns } from '../Tabular/TabularPresentation';
 import { isAbsoluteRootPath } from '../External/ExternalRootSettings';
 import type { RenderContext } from './BaseRenderer';
 import type { EditRow, GridChange, GridEditing, RowFields } from './GridEditing';
@@ -115,8 +117,15 @@ export async function configureQueryEditing(context: RenderContext, api: VaultQu
   if (!results.length) {
     const projection = gridProjection(snapshot?.sql ?? '');
 
-    if (!projection || !['notes', 'notes_with_properties', 'tasks', 'tasks_view'].includes(projection.source)) return;
-    columns = projection.fields.size ? [...projection.fields] : await api.gridColumnNames(projection.source);
+    if (!projection) return;
+    const csv = snapshot?.revision && dataFileFormat(projection.source) === 'csv';
+
+    if (!csv && !fieldRules(projection.source)?.form) return;
+    const schema = await api.gridColumnNames(projection.source);
+    const canonical = new Map(schema.map(name => [sqliteIdentifierKey(name), name]));
+
+    columns = projection.fields.size ? [...projection.fields].map(key => canonical.get(key) ?? key) : schema;
+    if (csv) context.dataFileColumns = publicDataColumns(columns);
   }
 
   const source = gridSource(snapshot?.sql ?? '', columns);
@@ -391,7 +400,8 @@ async function prepareFields(context: EditingContext, api: VaultQueryAPI, source
   const validate = (row: EditRow, writable: string[]) => checkGridFields(definitions, row, writable);
 
   const editing: RowFields = {
-    fields, columns: options.inlineResolver && options.fields ? [...definitions.keys()] : columns, canEdit, editor: fieldEditor, storage, validate,
+    fields, columns: options.inlineResolver && options.fields ? [...definitions.keys()] : context.dataFileColumns ? [...context.dataFileColumns] : columns,
+    canEdit, editor: fieldEditor, storage, validate,
     required: fields.filter(field => definitions.get(field)?.required),
     timestamps: source === 'notes' || source === 'notes_with_properties' || source === 'other_files',
     suggestions: async (field, kind, row) => {
@@ -504,7 +514,7 @@ function gridUpdates(table: string, keys: string[], changes: GridChange[], editi
     const assignments = edits.map(edit => {
       let value: unknown = fieldValue(editing, row, edit.field, edit.value, dataFileFormat(table) === 'json');
 
-      if (table === 'tags' && edit.field === 'tag_name' && !edit.value.startsWith('#')) value = '#' + edit.value;
+      if (table === 'tags' && edit.field === 'tag_name') value = normalizeTagName(edit.value);
       if ((table === 'tasks' || table === 'tasks_view') && edit.value === '' && !['task_text','status'].includes(edit.field)) value = null;
 
       return quoteIdentifier(edit.field) + ' = ' + bind(value);
@@ -519,8 +529,7 @@ function gridUpdates(table: string, keys: string[], changes: GridChange[], editi
   return { sql: statements.join(';\n'), params: [JSON.stringify(values)], grouped };
 }
 
-export function checkGridMarkdown(result: PreviewResult, changes: PreparedMarkdownChanges, indexed: EditRow[]): void {
-  const notes = new Map(indexed.map(note => [note.path, note]));
+export function checkGridMarkdown(result: PreviewResult, changes: PreparedMarkdownChanges): void {
   const parts = result.multiResults ?? [result];
 
   for (const part of parts) {
@@ -538,13 +547,6 @@ export function checkGridMarkdown(result: PreviewResult, changes: PreparedMarkdo
 
       if (text !== null || intent?.type !== 'createNote') throw new Error(stale);
 
-      if (typeof after.content === 'string' && after.content) {
-        const body = processEscapeSequences(after.content);
-
-        if (!intent.content.endsWith(body)) throw new Error(stale);
-        intent.content = intent.content.slice(0, -body.length) + after.content;
-      }
-
       continue;
     }
 
@@ -552,24 +554,16 @@ export function checkGridMarkdown(result: PreviewResult, changes: PreparedMarkdo
     const info = getFrontMatterInfo(text);
 
     if ((part.table === 'notes' || part.table === 'notes_with_properties') && before.content !== after.content) {
-      const body = text.slice(info.contentStart);
-      const indexed = info.exists ? body.trim() : body;
+      const indexed = String(before.content);
       const intent = changes.intents.find(change => change.type === 'replaceNoteBody' && change.path === path);
 
-      if (before.content !== indexed || intent?.type !== 'replaceNoteBody' || part.table === 'notes' && before.content_status !== 'ready') throw new Error(stale);
-      const start = body.indexOf(indexed);
-
-      intent.content = body.slice(0, start) + String(after.content) + body.slice(start + indexed.length);
+      if (intent?.type !== 'replaceNoteBody' || part.table === 'notes' && before.content_status !== 'ready') throw new Error(stale);
+      if (indexedNoteBody(text, info) !== indexed) throw new Error(stale);
     }
 
     if (part.table !== 'properties' && part.table !== 'notes_with_properties') {
       if (part.table === 'notes') continue;
-      const note = notes.get(path);
-      const body = text.slice(info.contentStart);
-
-      if (!note || note.modified !== source?.file?.stat.mtime || note.size !== source?.file?.stat.size
-        || !source?.frontmatterOnly && note.content_status === 'ready' && note.content !== (info.exists ? body.trim() : body)
-        || changes.warnings.length || !changes.intents.some(intent => intent.path === path)) throw new Error(stale);
+      if (changes.warnings.length || !changes.intents.some(intent => intent.path === path)) throw new Error(stale);
       continue;
     }
 
@@ -587,7 +581,6 @@ export function checkGridMarkdown(result: PreviewResult, changes: PreparedMarkdo
 
         if (!mutation || !('key' in mutation)) throw new Error(stale);
         name = mutation.key;
-        if (name === 'tags' && mutation.type === 'setProperty') mutation.valueType = 'list';
       }
 
       const prop = propertyLocation(root, name, before[field] == null).value;

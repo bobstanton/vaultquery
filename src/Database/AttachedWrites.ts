@@ -1,3 +1,4 @@
+import { SharedSQLFunctions } from './SharedSQLFunctions';
 import { assertSQLiteHeader } from './InspectDatabase';
 import type { SqlJsStatic } from 'sql.js';
 import type { PreviewResult } from '../Services/PreviewService';
@@ -38,6 +39,7 @@ export function stageAttachedWrite(sqlite: SqlJsStatic, input: ArrayBuffer, sql:
 
     if (typeof path !== 'string') throw new Error('Unable to open SQLite snapshot.');
     db.run('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;');
+    SharedSQLFunctions.registerPortable(db);
     db.run('ATTACH DATABASE ? AS ?', [path, alias]);
     const schema = quoteIdentifier(alias);
     const target = schema + '.' + quoteIdentifier(table);

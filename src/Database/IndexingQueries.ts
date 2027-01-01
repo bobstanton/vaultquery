@@ -5,6 +5,7 @@
  *
  */
 
+import { hashString } from '../utils/StringUtils';
 import type { NoteRecord, UserViewData, UserFunctionData, UserTriggerData } from '../types';
 
 const INSERT_PROPERTY_BASE = 'INSERT INTO properties (path, key, value, value_type, array_index) VALUES ';
@@ -22,13 +23,11 @@ export const INDEXING_SQL = {
       size = ?,
       content_status = ?
     WHERE path = ?`,
-  DELETE_NOTE: 'DELETE FROM notes WHERE path = ?',
   DELETE_ALL_NOTES: 'DELETE FROM notes',
   DELETE_NOTES_BY_PATH_IN: 'DELETE FROM notes WHERE path IN ',
 
   // Properties - Use separate INSERT/UPDATE for proper trigger semantics
   SELECT_PROPERTIES_FOR_PATH: 'SELECT key, value, value_type, array_index FROM properties WHERE path = ?',
-  SELECT_NOTE_PROPERTY_KEYS: 'SELECT DISTINCT key FROM properties WHERE path = ?',
   INSERT_PROPERTY_BASE,
   INSERT_PROPERTY: INSERT_PROPERTY_BASE + '(?, ?, ?, ?, ?)',
   UPDATE_PROPERTY_BY_KEY: 'UPDATE properties SET key = ?, value = ?, value_type = ?, array_index = ? WHERE path = ? AND key = ? AND COALESCE(array_index, -1) = ?',
@@ -40,8 +39,8 @@ export const INDEXING_SQL = {
   SELECT_USER_VIEWS_FOR_PATH: 'SELECT view_name FROM _user_views WHERE path = ?',
 
   INSERT_USER_FUNCTION: 'INSERT OR REPLACE INTO _user_functions (function_name, path, source, source_hash) VALUES (?, ?, ?, ?)',
-  DELETE_USER_FUNCTIONS: 'DELETE FROM _user_functions WHERE path = ?',
-  SELECT_FUNCTION_HASH: 'SELECT source_hash FROM _user_functions WHERE function_name = ?',
+  DELETE_USER_FUNCTION: 'DELETE FROM _user_functions WHERE path = ? AND function_name = ?',
+  SELECT_USER_FUNCTIONS_FOR_PATH: 'SELECT function_name FROM _user_functions WHERE path = ?',
 
   // User triggers - uses trigger_name as PRIMARY KEY (global, like views/functions)
   INSERT_USER_TRIGGER: 'INSERT OR REPLACE INTO _user_triggers (trigger_name, path, trigger_sql, sql_hash) VALUES (?, ?, ?, ?)',
@@ -53,9 +52,6 @@ export const INDEXING_SQL = {
   // Auto-sync queries (for detecting trigger modifications)
   SELECT_PROPERTIES_FOR_SYNC: 'SELECT key, array_index FROM properties WHERE path = ?',
   SELECT_PROPERTIES_VALUES_FOR_SYNC: 'SELECT key, value FROM properties WHERE path = ? AND array_index IS NULL',
-  SELECT_TASKS_FOR_SYNC: 'SELECT line_number, status, task_text FROM tasks WHERE path = ?',
-  SELECT_HEADINGS_FOR_SYNC: 'SELECT line_number, level, heading_text FROM headings WHERE path = ?',
-  SELECT_LIST_ITEMS_FOR_SYNC: 'SELECT line_number, content FROM list_items WHERE path = ?',
 
   SELECT_ALL_USER_VIEWS: 'SELECT view_name, path, sql FROM _user_views',
   SELECT_ALL_USER_FUNCTIONS: 'SELECT function_name, path, source FROM _user_functions',
@@ -84,16 +80,16 @@ export function propertyToParams(path: string, property: InputPropertyData): (st
   return [path, property.key, property.value, property.valueType, property.arrayIndex];
 }
 
-export function userViewToParams(path: string, view: UserViewData, sqlHash: string): (string | number | null)[] {
-  return [view.view_name, path, view.sql, sqlHash];
+export function userViewToParams(path: string, view: UserViewData): (string | number | null)[] {
+  return [view.view_name, path, view.sql, hashString(view.sql)];
 }
 
-export function userFunctionToParams(path: string, func: UserFunctionData, sourceHash: string): (string | number | null)[] {
-  return [func.function_name, path, func.source, sourceHash];
+export function userFunctionToParams(path: string, func: UserFunctionData): (string | number | null)[] {
+  return [func.function_name, path, func.source, hashString(func.source)];
 }
 
-export function userTriggerToParams(path: string, trigger: UserTriggerData, sqlHash: string): (string | number | null)[] {
-  return [trigger.trigger_name, path, trigger.trigger_sql, sqlHash];
+export function userTriggerToParams(path: string, trigger: UserTriggerData): (string | number | null)[] {
+  return [trigger.trigger_name, path, trigger.trigger_sql, hashString(trigger.trigger_sql)];
 }
 
 export const PREPARED_STATEMENT_CACHE_LIMIT = 300;

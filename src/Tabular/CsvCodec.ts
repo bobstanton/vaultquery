@@ -1,5 +1,6 @@
 import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
-import { parse, unparse } from 'papaparse';
+import { csvField } from '../utils/CsvField';
+import { parse } from 'papaparse';
 import { columnNames, DataFileError, textColumns } from './TabularTypes';
 import type { TabularDocument, CsvFormat, TabularParseLimits, TabularRows, TabularValue } from './TabularTypes';
 import { checkDataFileSize, dataFileUtf8ByteLength } from './TabularLimits';
@@ -146,8 +147,6 @@ export function parseCsv(source: string, path: string, limits: TabularParseLimit
 export function serializeCsv(document: TabularDocument<CsvFormat>, rows: TabularRows, limits: TabularParseLimits): string {
   const { path, format } = document;
   const headers = columnNames(document.columns);
-  const needsQuotes = (value: string): boolean => /[",\r\n\ufeff]/.test(value) || value.startsWith(' ') || value.endsWith(' ') || (headers.length === 1 && value === '');
-
   let bytes = format.bom ? 3 : 0;
 
   const measure = (record: readonly TabularValue[]): string[] => {
@@ -156,13 +155,11 @@ export function serializeCsv(document: TabularDocument<CsvFormat>, rows: Tabular
     const fields = record.map(value => {
       if (typeof value !== 'string') throw new DataFileError(path, 'format', 'CSV fields must be TEXT; NULL and BLOB values are not supported.');
       if (value.includes('\0')) throw new DataFileError(path, 'format', 'NUL characters are not supported in CSV fields.');
-      bytes += dataFileUtf8ByteLength(value, path) + (needsQuotes(value) ? 2 : 0);
+      const encoded = csvField(value, headers.length);
 
-      for (let index = value.indexOf('"'); index >= 0; index = value.indexOf('"', index + 1)) {
-        bytes++;
-      }
+      bytes += dataFileUtf8ByteLength(encoded, path);
 
-      return value;
+      return encoded;
     });
 
     checkDataFileSize(path, bytes, limits);
@@ -170,7 +167,7 @@ export function serializeCsv(document: TabularDocument<CsvFormat>, rows: Tabular
     return fields;
   };
 
-  measure(headers);
+  const header = measure(headers);
 
   const textRows = rows.map(row => {
     bytes += format.newline.length;
@@ -181,7 +178,5 @@ export function serializeCsv(document: TabularDocument<CsvFormat>, rows: Tabular
   if (format.terminalNewline) bytes += format.newline.length;
   checkDataFileSize(path, bytes, limits);
 
-  return (format.bom ? '\ufeff' : '') + unparse<readonly string[]>([headers, ...textRows], {
-    delimiter: ',', newline: format.newline, quotes: value => headers.length === 1 && value === '', skipEmptyLines: false, escapeFormulae: false,
-  }) + (format.terminalNewline ? format.newline : '');
+  return (format.bom ? '\ufeff' : '') + [header, ...textRows].map(row => row.join(',')).join(format.newline) + (format.terminalNewline ? format.newline : '');
 }

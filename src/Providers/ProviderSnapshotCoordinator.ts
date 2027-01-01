@@ -7,7 +7,7 @@ import { DataFileError } from '../Tabular/TabularTypes';
 import { checkDataFileSize } from '../Tabular/TabularLimits';
 import type { TabularParseLimits } from '../Tabular/TabularTypes';
 import { getErrorMessage } from '../utils/ErrorMessages';
-import type { ProviderRefreshDefinition, ProviderRefreshResult, ProviderTableSnapshot, ProviderTableDefinition, TableProviderStatus, VaultQueryTableProvider } from './TableProviderTypes';
+import type { ProviderTablesChangedEvent, ProviderRefreshDefinition, ProviderRefreshResult, ProviderTableSnapshot, ProviderTableDefinition, TableProviderStatus, VaultQueryTableProvider } from './TableProviderTypes';
 import { SnapshotIndexError, sameSnapshotOwner, updatedSnapshot, snapshotTableDefinition, validateSnapshotTableName } from './ProviderSnapshotOperations';
 import type { ProviderSnapshotOperations, ProviderSnapshotOwner, ProviderSnapshotRelocation, StoredProviderSnapshot } from './ProviderSnapshotOperations';
 import { PROVIDER_WAIT_CEILING_MS, ProviderSnapshotUnavailableError } from './ProviderSnapshotUnavailableError';
@@ -131,12 +131,31 @@ export class ProviderSnapshotCoordinator {
   private readonly schemaChanges = new Map<string, boolean>();
   private readonly queue = new SerialQueue();
   private readonly refreshQueue = new SerialQueue();
-  private publish: SnapshotPublisher = async () => {};
+  private publisher: SnapshotPublisher = async () => {};
+  private changed?: (event: ProviderTablesChangedEvent) => void;
 
   public constructor(private readonly database: () => SnapshotDatabase | undefined, private readonly limits: () => TabularParseLimits, private readonly staticNames: () => string[], readonly storage?: ProviderStorage) {
   }
 
-  public setPublisher(publish: SnapshotPublisher): void { this.publish = publish; }
+  public setPublisher(publish: SnapshotPublisher): void { this.publisher = publish; }
+  public setOnProviderTablesChanged(callback: (event: ProviderTablesChangedEvent) => void): void { this.changed = callback; }
+
+  private async publish(records: readonly StoredProviderSnapshot[], ...args: [relocations?: ProviderSnapshotRelocation[], snapshots?: readonly ProviderTableSnapshot[]]): Promise<void> {
+    await this.publisher(records.map(record => record.table), ...args);
+    if (!this.changed) return;
+    const events = new Map<string, ProviderTablesChangedEvent>();
+    const moved = args[0]?.flatMap(move => [move.previous, move.current]) ?? [];
+
+    for (const { providerId, definitionId, table } of [...records, ...moved]) {
+      const key = JSON.stringify([providerId, definitionId]);
+      const event = events.get(key) ?? { providerId, definitionId, tables: [] };
+
+      if (!event.tables.includes(table)) event.tables.push(table);
+      events.set(key, event);
+    }
+
+    for (const event of events.values()) this.changed(event);
+  }
   public get hasDefinitions(): boolean { return this.definitions.length > 0 || this.stored.size > 0 || this.unvalidatedNames.size > 0; }
   public reservePersistedNames(names: string[]): void {
     for (const name of names) {
@@ -386,13 +405,15 @@ export class ProviderSnapshotCoordinator {
         this.retries.delete(runtime.key);
       }
 
-      const changed: string[] = [];
+      const changed: StoredProviderSnapshot[] = [];
 
       for (const [name, storedDatabase] of this.saved) {
         if (storedDatabase.key.memory) continue;
+        const record = this.stored.get(name);
+
         this.saved.delete(name);
         this.stored.delete(name);
-        changed.push(name);
+        if (record) changed.push(record);
       }
 
       if (changed.length) await this.publish(changed);
@@ -475,7 +496,7 @@ export class ProviderSnapshotCoordinator {
     this.initializationError = undefined;
 
     if (force) {
-      await this.publish(records.map(record => record.table));
+      await this.publish(records);
 
       return;
     }
@@ -495,13 +516,13 @@ export class ProviderSnapshotCoordinator {
     }
   }
 
-  private removeRelated(operations: ProviderSnapshotOperations, record: StoredProviderSnapshot): string[] {
+  private removeRelated(operations: ProviderSnapshotOperations, record: StoredProviderSnapshot): StoredProviderSnapshot[] {
     const siblings = [...this.stored.values()].filter(item => item.providerId === record.providerId
       && item.definitionId === record.definitionId && item.sourcePath === record.sourcePath && item.fingerprint === record.fingerprint);
     const group = siblings.some(item => item.foreignKeys?.length) ? siblings : [record];
-    const removed = operations.batch(() => group.filter(item => operations.remove(item)).map(item => item.table));
+    const removed = operations.batch(() => group.filter(item => operations.remove(item)));
 
-    for (const table of removed) this.stored.delete(sqliteIdentifierKey(table));
+    for (const item of removed) this.stored.delete(sqliteIdentifierKey(item.table));
 
     return removed;
   }
@@ -555,7 +576,7 @@ export class ProviderSnapshotCoordinator {
     const database = this.database();
 
     if (!database || !this.enabled) return;
-    const removed: string[] = [];
+    const removed: StoredProviderSnapshot[] = [];
     const relocations: ProviderSnapshotRelocation[] = [];
 
     for (const [previousPath, move] of this.pendingMoves) {
@@ -584,7 +605,7 @@ export class ProviderSnapshotCoordinator {
 
         if (saved) {
           await this.forget(saved);
-          removed.push(...saved.records.map(item => item.table));
+          removed.push(...saved.records);
           continue;
         }
 
@@ -622,7 +643,7 @@ export class ProviderSnapshotCoordinator {
 
       if (saved) {
         await this.forget(saved);
-        removed.push(...saved.records.map(item => item.table));
+        removed.push(...saved.records);
       } else {
         removed.push(...await database.withProviderSnapshots(operations => this.removeRelated(operations, record)));
       }
@@ -676,9 +697,9 @@ export class ProviderSnapshotCoordinator {
 
   public async publishReadySnapshots(): Promise<void> {
     await this.queue.enqueue(async () => {
-      const tables = this.names().filter(name => this.ready(name));
+      const records = this.names().flatMap(name => this.ready(name) ?? []);
 
-      if (tables.length) await this.publish(tables);
+      if (records.length) await this.publish(records);
     });
   }
 
@@ -957,7 +978,7 @@ export class ProviderSnapshotCoordinator {
         this.retries.delete(runtimeKey(runtime));
         const changed = snapshots.map(snapshot => snapshot.table);
 
-        if (changed.length) await this.publish(changed, [], snapshots);
+        if (changed.length) await this.publish(records.filter(record => changed.includes(record.table)), [], snapshots);
 
         return changed;
       });
@@ -971,13 +992,21 @@ export class ProviderSnapshotCoordinator {
 
         this.retries.set(runtimeKey(runtime), { attempts, next: Date.now() + Math.min(300_000, 5000 * 2 ** Math.min(attempts - 1, 6)) });
 
-        if (!runtime.storageKey && !committed && this.invalidatesSnapshot(error, materializing)) {
-          const removed: string[] = [];
+        if (!committed && this.invalidatesSnapshot(error, materializing)) {
+          const removed: StoredProviderSnapshot[] = [];
 
           for (const table of tables) {
             const record = this.stored.get(sqliteIdentifierKey(table));
 
             if (!record) continue;
+            const saved = this.saved.get(sqliteIdentifierKey(table));
+
+            if (saved) {
+              await this.forget(saved);
+              removed.push(...saved.records);
+              continue;
+            }
+
             removed.push(...await database.withProviderSnapshots(operations => current() ? this.removeRelated(operations, record) : []));
           }
 

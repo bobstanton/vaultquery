@@ -1,9 +1,7 @@
 import { App, Modal, Setting } from 'obsidian';
 import { modalButtons } from '../Modals/ModalButtons';
-import { CUSTOM_PRESET_URL, findPresetByUrl, getPresetOptions } from './LlmProviderPresets';
+import { CUSTOM_PRESET_URL, OLLAMA_PRESET, findPresetByUrl, getPresetOptions } from './LlmProviderPresets';
 import type { LlmProviderConfig } from '../LLM/LlmTypes';
-
-const ENDPOINT_URL_PLACEHOLDER = 'http://localhost:11434/v1';
 
 export class LlmProviderModal extends Modal {
   private draft: LlmProviderConfig;
@@ -56,7 +54,7 @@ export class LlmProviderModal extends Modal {
     new Setting(contentEl)
       .setName('URL')
       .addText(text => text
-        .setPlaceholder(ENDPOINT_URL_PLACEHOLDER)
+        .setPlaceholder(OLLAMA_PRESET.url)
         .setValue(this.draft.url)
         .onChange(value => {
           this.draft.url = value;
@@ -65,7 +63,7 @@ export class LlmProviderModal extends Modal {
     new Setting(contentEl)
       .setName('Model')
       .addText(text => text
-        .setPlaceholder('qwen2.5-coder:7b')
+        .setPlaceholder(OLLAMA_PRESET.model)
         .setValue(this.draft.model ?? '')
         .onChange(value => {
           this.draft.model = value;

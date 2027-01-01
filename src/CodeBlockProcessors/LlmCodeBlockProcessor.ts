@@ -4,7 +4,7 @@ import { addFloatingButtons, getFloatingButtonContainer } from '../Renderers/Out
 import { BaseReadQueryCodeBlockProcessor } from './BaseReadQueryCodeBlockProcessor';
 import { LlmProgressIndicator } from '../Renderers/LlmProgressIndicator';
 import { cleanupRenderedOutput } from '../Renderers/RendererCleanup';
-import { RenderVersionGuard } from './ProcessorUtils';
+import { isBlockUnloaded, RenderVersionGuard, trackVaultQueryBlock } from './ProcessorUtils';
 import { WriteCodeBlockProcessor } from './WriteCodeBlockProcessor';
 import { SQL_PROMPT_VERSION } from '../LLM/PromptBuilder';
 import { EndpointProvider } from '../LLM/EndpointProvider';
@@ -21,7 +21,6 @@ import { splitQuerySections } from '../utils/QueryParsingUtils';
 import type { MarkdownPostProcessorContext } from 'obsidian';
 import type { GeneratedVaultQuery, LlmProvider, LlmProviderConfig, LlmReadOutputKind } from '../LLM/LlmTypes';
 import type { ParsedQuery } from '../types';
-import type { VaultQueryAPI, QueryResult } from '../VaultQueryAPI';
 import { isOneOf } from '../Database/QueryValues';
 
 const logger = rootLogger.scope('LlmBlocks');
@@ -110,10 +109,6 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
   private generationGuard = new RenderVersionGuard();
   private regenerateHandlers = new WeakMap<HTMLElement, () => Promise<void>>();
 
-  protected executeQuery(api: VaultQueryAPI, query: string, sourcePath: string): Promise<QueryResult[]> {
-    return api.query(query, sourcePath);
-  }
-
   public async process(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
     await processQueryBlock(source, el, ctx, {
       language: this.language,
@@ -177,7 +172,7 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
     if (!api || !providerConfig) return;
 
     const version = this.generationGuard.begin(container);
-    const isCurrent = (): boolean => this.generationGuard.isCurrent(container, version);
+    const isCurrent = (): boolean => !isBlockUnloaded(container) && this.generationGuard.isCurrent(container, version);
     const onRegenerate = (): Promise<void> => this.renderQuestion(container, request, ctx, true);
 
     cleanupRenderedOutput(container);
@@ -285,6 +280,7 @@ export class LlmCodeBlockProcessor extends BaseReadQueryCodeBlockProcessor {
 
     const output = container.createDiv({ cls: 'vaultquery-nl-output' });
 
+    trackVaultQueryBlock(output, ctx);
     this.regenerateHandlers.set(output, onRegenerate);
 
     if (generated.statementKind === 'write') {

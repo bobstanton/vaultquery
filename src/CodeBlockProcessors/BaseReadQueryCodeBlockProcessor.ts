@@ -1,8 +1,9 @@
+import { refreshParameterOptions, registerParameterRefresh } from './ParametersCodeBlockProcessor';
 import { configureQueryEditing, editingQuery } from '../Renderers/QueryEditing';
 import { SlickGridRenderer } from '../Renderers/SlickGridRenderer';
 import { resolveOutputParameters } from './OutputParameters';
 import { processQueryBlock } from './QueryBlockLifecycle';
-import { App, MarkdownPostProcessorContext, MarkdownRenderChild } from 'obsidian';
+import { App, MarkdownPostProcessorContext, MarkdownRenderChild, parseYaml } from 'obsidian';
 import { parseQueryBlock } from '../utils/QueryParsingUtils';
 import { BaseRenderer } from '../Renderers/BaseRenderer';
 import { QueryRenderer, RenderContext } from '../Renderers/QueryRenderer';
@@ -14,7 +15,7 @@ import type { ParsedQuery, ParseQueryBlockOptions } from '../utils/QueryParsingU
 import { logger as rootLogger } from '../utils/logger';
 import { hashString } from '../utils/StringUtils';
 import { waitForConnected } from '../utils/DomAttachment';
-import { QueryRefreshRegistry } from '../Renderers/QueryRefreshRegistry';
+import { QueryRefreshRegistry, registerQueryRefresh, resolveAutoRefreshSetting } from '../Renderers/QueryRefreshRegistry';
 import type { VaultQueryAPI, QueryResult } from '../VaultQueryAPI';
 import { ProviderSnapshotUnavailableError } from '../Providers/ProviderSnapshotUnavailableError';
 import { PROVIDER_WAIT_CEILING_MS, renderProviderFreshness, renderProviderWaiting } from '../Renderers/ProviderStatusNotice';
@@ -74,7 +75,7 @@ export abstract class BaseReadQueryCodeBlockProcessor {
       app: this.app,
       plugin: this.plugin,
       prepare: container => {
-        const parsed = parseQueryBlock(source, this.language, this.getParseOptions());
+        const parsed = parseQueryBlock(source, this.language, parseYaml, this.getParseOptions());
 
         if (!parsed.query) {
           container.createDiv({
@@ -103,7 +104,11 @@ export abstract class BaseReadQueryCodeBlockProcessor {
     const current = () => !isBlockUnloaded(container) && this.renderGuard.isCurrent(container, renderVersion);
     const isFirstRender = !this.renderedContainers.has(container);
     const loading = isFirstRender && !this.waiting.has(container) ? createLoadingIndicator(container, 'Preparing query...') : undefined;
-    const finishLoading = loading && trackPendingWork(container, loading.remove);
+    let cancelVisibilityWait: (() => void) | undefined;
+    const finishLoading = loading && trackPendingWork(container, () => {
+      cancelVisibilityWait?.();
+      loading.remove();
+    });
 
     try {
       await api.waitForInitialQueryReadiness();
@@ -112,6 +117,25 @@ export abstract class BaseReadQueryCodeBlockProcessor {
       const scope = await this.parameterScope(container, parsed, ctx);
 
       if (!current()) return;
+      const Observer = container.ownerDocument?.defaultView?.IntersectionObserver;
+
+      if (loading && Observer && this.language === 'vaultquery' && (parsed.output?.kind ?? 'table') === 'table') {
+        await new Promise<void>(resolve => {
+          const observer = new Observer(entries => {
+            if (entries[entries.length - 1]?.isIntersecting) finish();
+          }, { rootMargin: '100px', scrollMargin: '100px' });
+          const finish = () => {
+            observer.disconnect();
+            cancelVisibilityWait = undefined;
+            resolve();
+          };
+
+          cancelVisibilityWait = finish;
+          observer.observe(container);
+        });
+        if (!current()) return;
+      }
+
       loading?.setText('Running query...');
       const queryStartedAt = performance.now();
       const query = this.language === 'vaultquery' && this.plugin.settings.allowWriteOperations
@@ -137,7 +161,9 @@ export abstract class BaseReadQueryCodeBlockProcessor {
         openFile: createOpenFileHandler(this.app, ctx.sourcePath),
         settings: this.plugin.settings,
         sourcePath: ctx.sourcePath,
-        onRefresh: async () => {
+        onRefresh: async force => {
+          if (force && scope && parsed.parameters !== undefined) await refreshParameterOptions(scope);
+
           await this.processQueryInContainer(container, parsed, ctx);
         }
       };
@@ -219,6 +245,7 @@ export abstract class BaseReadQueryCodeBlockProcessor {
       }
 
       BaseRenderer.renderQueryError(this.app, container, error, parsed.query, this.language);
+      registerQueryRefresh({ container, parsed, settings: this.plugin.settings, onRefresh: () => this.processQueryInContainer(container, parsed, ctx) });
     } finally {
       finishLoading?.();
     }
@@ -249,6 +276,7 @@ export abstract class BaseReadQueryCodeBlockProcessor {
 
       container.parentElement.insertBefore(host, container);
       scope.renderControls(host, parameterControlsOptions(options?.queryparameterslayout, options?.queryparameterscollapsed));
+      registerParameterRefresh(scope, host, owner, resolveAutoRefreshSetting(this.plugin.settings, parsed));
       owner.register(() => host.remove());
     }
 

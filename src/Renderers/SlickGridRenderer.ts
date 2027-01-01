@@ -8,7 +8,7 @@ import { GridEditor } from './GridEditing';
 import { BaseRenderer } from './BaseRenderer';
 import { readGridConfig, needsDataView } from './GridConfig';
 import type { GridConfig } from './GridConfig';
-import { matchesFilters, treeFilterMatches } from './GridFilter';
+import { matchesFilters, treeFilterMatches, visibleCellText } from './GridFilter';
 import { buildTree, cellText, firstPositions, GridConfigError, hiddenDescendants, valueKey } from './GridHierarchy';
 import type { GridHierarchy, GridRow, GridTree } from './GridHierarchy';
 import { GroupTotalsAggregator, totalsByColumn, totalsHtml } from './GridTotals';
@@ -969,7 +969,7 @@ export class SlickGridRenderer extends BaseRenderer {
   }
 
   private static isRowShown(record: GridRecord, row: GridRow): boolean {
-    if (record.config.hierarchy?.kind !== 'tree') return !record.filters.size || matchesFilters(row, record.filters, record.config.preserveText);
+    if (record.config.hierarchy?.kind !== 'tree') return !record.filters.size || matchesFilters(row, record.filters, record.config.preserveText, record.editor?.fieldText);
     if (record.treeMatches && !record.treeMatches.has(row)) return false;
 
     return !record.hidden?.has(row);
@@ -1004,7 +1004,7 @@ export class SlickGridRenderer extends BaseRenderer {
     for (const column of columns) {
       const field = String(column.field);
       const totals = (record.footer.get(field) ?? []).map(cell => `${cell.fn}  ${cell.value}`).join('    ');
-      const values = sample.map(row => cellText(row[field], field, record.config.preserveText));
+      const values = sample.map(row => visibleCellText(row, field, record.config.preserveText, record.editor?.fieldText));
 
       column.autoSize = isSaved(column)
         ? { ...column.autoSize, autosizeMode: ColAutosizeMode.Locked }
@@ -1061,7 +1061,7 @@ export class SlickGridRenderer extends BaseRenderer {
 
   private static updateFooter(record: GridRecord): void {
     if (!record.config.totals.length) return;
-    const include = record.filters.size ? (row: GridRow) => matchesFilters(row, record.filters, record.config.preserveText) : undefined;
+    const include = record.filters.size ? (row: GridRow) => matchesFilters(row, record.filters, record.config.preserveText, record.editor?.fieldText) : undefined;
 
     record.footer = totalsByColumn(record.data, record.config.totals, String(record.columns[0].field), record.config.preserveText, include);
 

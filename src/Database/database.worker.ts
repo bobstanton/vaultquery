@@ -1,30 +1,28 @@
 import { expandRadiusFilters } from './GeoRadius';
 import { DatabaseAttachments } from './DatabaseAttachments';
-import { dropUserTriggers } from './TriggerActivation';
 import initSqlJs from 'sql.js';
 import type { Database, QueryExecResult, SqlJsStatic, Statement } from 'sql.js';
 import { WorkerSQLFunctions } from './WorkerSQLFunctions';
 import { sqlSyntaxError, withReadOnlyQuery } from './ReadOnlyQuery';
 import { QueryBatchCursors, queryChangesDatabase } from './QueryIteration';
 import type { EnabledFeatures } from './DatabaseSchema';
-import { createSchema as createSchemaCore, createIndexes as createIndexesCore, runPragmaStatements as runPragmaStatementsCore, MatRefreshSqlCache } from './SchemaOperations';
+import { initializeDatabase, createIndexes as createIndexesCore, MatRefreshSqlCache } from './SchemaOperations';
 import type { IndexCreationState } from './SchemaOperations';
 import { StatementCache } from './StatementCache';
 import { DatabaseSchemaManager } from './DatabaseSchemaManager';
 import { INDEXING_SQL, PREPARED_STATEMENT_CACHE_LIMIT, MAX_ROWS_PER_INSERT_BATCH } from './IndexingQueries';
 import type { WorkerRequest, WorkerEvent, WorkerQueryTimings, WorkerResults } from './worker-types';
 import type { IndexNoteData } from '../types';
-import { hashString } from '../utils/StringUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { SerialQueue } from '../utils/SerialQueue';
-import { createUserSqlFunction } from '../utils/UserFunctionEvaluator';
+import { setUserSqlFunction, type RegisteredSqlFunction } from '../utils/UserFunctionEvaluator';
 import { checkSqlJsDatabaseHealth } from './DatabaseHealth';
 import { queryStatementRows, queryStatementValues, runMultiRowInsertBatches, runPreparedStatement } from './StatementRows';
 import { batchDeleteRowsByIds } from './BatchDelete';
 import { runBatchIndexing, readUserViews, readUserFunctions, readUserTriggers } from './DatabaseCore';
 import type { UserViewRow, UserFunctionRow, UserTriggerRow } from './DatabaseCore';
 import { tryInsertRebuildBatch } from './RebuildBatch';
-import { installUserView, insertNoteCore, replaceTasksCore, replaceHeadingsCore, replaceListItemsCore, replacePropertiesCore, replaceUserFunctionsCore, replaceUserTriggersCore, performIndexingOperationsCore } from './IndexingOperations';
+import { installUserView, performIndexingOperationsCore } from './IndexingOperations';
 import type { IndexBatchMode, IndexingLogger, IndexingDbAdapter } from './IndexingOperations';
 
 let db: Database;
@@ -43,7 +41,7 @@ const logger: IndexingLogger = {
 };
 
 const statementCache = new StatementCache(PREPARED_STATEMENT_CACHE_LIMIT);
-const registeredCustomFunctionSources = new Map<string, string>();
+const registeredFunctions = new Map<string, RegisteredSqlFunction>();
 const matRefreshSqlCache = new MatRefreshSqlCache();
 
 function respond(response: WorkerEvent, transfer?: Transferable[]): void {
@@ -83,17 +81,17 @@ function batchDeleteByIds(tableName: string, ids: number[]): void {
   batchDeleteRowsByIds(tableName, ids, (sql, params) => db.run(sql, params));
 }
 
-function createSchema(): void {
-  createSchemaCore(db);
+function openDatabase(data?: ArrayBuffer, fromDisk = false): void {
+  db = new sqlJsModule.Database(data && new Uint8Array(data));
+  schemaManager = new DatabaseSchemaManager(db);
+  matRefreshSqlCache.invalidate();
+  registeredFunctions.clear();
   indexState.indexesCreated = false;
+  initializeDatabase(db, () => WorkerSQLFunctions.register(db), Boolean(data && !fromDisk));
 }
 
 function createIndexes(features?: EnabledFeatures): void {
   createIndexesCore(db, features, indexState, (message, error) => logger.error(message, error));
-}
-
-function runPragmaStatements(): void {
-  runPragmaStatementsCore(db);
 }
 
 function checkHealth(): { healthy: boolean; error?: string; diagnostics: Record<string, unknown> } {
@@ -124,52 +122,21 @@ function createIndexingAdapter(): IndexingDbAdapter {
   };
 }
 
-function replaceProperties(path: string, propertiesData?: Array<{key: string; value: string; valueType: string; arrayIndex: number | null}>, skipDeletes: boolean = false): void {
-  replacePropertiesCore(createIndexingAdapter(), path, propertiesData, skipDeletes);
-}
-
-function replaceTasks(path: string, tasks?: IndexNoteData['tasks'], skipDeletes: boolean = false): void {
-  replaceTasksCore(createIndexingAdapter(), path, tasks, skipDeletes);
-}
-
-function replaceHeadings(path: string, headings?: IndexNoteData['headings'], skipDeletes: boolean = false): void {
-  replaceHeadingsCore(createIndexingAdapter(), path, headings, skipDeletes);
-}
-
-function replaceListItems(path: string, listItems?: IndexNoteData['listItems'], skipDeletes: boolean = false): void {
-  replaceListItemsCore(createIndexingAdapter(), path, listItems, skipDeletes);
-}
-
-function replaceUserFunctions(path: string, userFunctions?: IndexNoteData['userFunctions'], skipDeletes: boolean = false): void {
-  replaceUserFunctionsCore(createIndexingAdapter(), path, userFunctions, skipDeletes, registerCustomFunction, logger);
-}
-
-function replaceUserTriggers(path: string, userTriggers?: IndexNoteData['userTriggers'], skipDeletes: boolean = false): void {
-  // Worker does NOT activate triggers - they require vq_* functions which are only available on main thread
-  replaceUserTriggersCore(createIndexingAdapter(), path, userTriggers, skipDeletes, null, logger);
-}
-
 function propertiesMatRefreshSql(): { statements: string[] } | null {
   return matRefreshSqlCache.get(db, getAllPropertyKeys);
 }
 
-function registerCustomFunction(name: string, source: string): void {
-  db.create_function(name, createUserSqlFunction(source));
-  registeredCustomFunctionSources.set(name, source);
+function registerCustomFunction(name: string, source?: string): void {
+  setUserSqlFunction(db, registeredFunctions, name, source);
 }
 
 function performIndexingOperations(data: IndexNoteData, mode: IndexBatchMode): void {
   const adapter = createIndexingAdapter();
 
   performIndexingOperationsCore(adapter, data, mode, {
-    insertNote: note => insertNoteCore(adapter, note),
-    replaceProperties,
     propertiesMatRefreshSql,
-    replaceTasks,
-    replaceHeadings,
-    replaceListItems,
-    replaceUserFunctions,
-    replaceUserTriggers,
+    registerFunction: registerCustomFunction,
+    activateTrigger: null,
   }, logger);
 }
 
@@ -219,23 +186,6 @@ function getAllUserFunctions(): UserFunctionRow[] {
 
 function getAllUserTriggers(): UserTriggerRow[] {
   return workerQueryRows(INDEXING_SQL.SELECT_ALL_USER_TRIGGERS, readUserTriggers);
-}
-
-/**
- * Register a single trigger at render time.
- * Stores the trigger in _user_triggers table but does NOT activate it.
- * Triggers are only activated on the main thread where vq_* functions are available.
- */
-function registerTrigger(triggerName: string, triggerSql: string, sourcePath?: string): void {
-  if (sourcePath) {
-    const sqlHash = hashString(triggerSql);
-    const stmt = getPreparedStatement(INDEXING_SQL.INSERT_USER_TRIGGER);
-
-    runPreparedStatement(stmt, [triggerName, sourcePath, triggerSql, sqlHash]);
-  }
-
-  // Activation happens on the main thread after the database is transferred:
-  // user triggers call vq_* functions, which are only registered there.
 }
 
 const READ_REQUESTS: ReadonlySet<WorkerRequest['type']> = new Set(['syntaxError', 'queryOpen', 'queryNext', 'queryClose', 'getAllPropertyKeys', 'getViewNames', 'getViewColumns',
@@ -307,12 +257,7 @@ async function handleRequest(request: WorkerRequest, received?: number): Promise
           wasmBinary: request.wasmBinary,
         });
 
-        db = new sqlJsModule.Database();
-        schemaManager = new DatabaseSchemaManager(db);
-        matRefreshSqlCache.invalidate();
-        runPragmaStatements();
-        WorkerSQLFunctions.register(db);
-        createSchema();
+        openDatabase();
 
         db.run('PRAGMA optimize');
 
@@ -329,7 +274,14 @@ async function handleRequest(request: WorkerRequest, received?: number): Promise
         if (request.readOnly) await attachments.prepare(db, sqlJsModule, providerImages(request));
         const started = received === undefined ? 0 : performance.now();
         const transfers = new Set<ArrayBuffer>();
-        const read = () => queryStatementRows(getPreparedStatement(expandRadiusFilters(request.sql, request.params ?? [])), request.params, transfers);
+        const read = () => {
+          const statement = getPreparedStatement(expandRadiusFilters(request.sql, request.params ?? []));
+
+          return queryStatementRows(statement, request.params, transfers, rows => {
+            respond({ type: 'queryRows', id: request.id, rows }, [...transfers]);
+            transfers.clear();
+          });
+        };
         const results = request.readOnly ? withReadOnlyQuery(db, request.sql, read) : read();
 
         succeed(request, results, [...transfers], received === undefined ? undefined : {
@@ -356,18 +308,13 @@ async function handleRequest(request: WorkerRequest, received?: number): Promise
         break;
       }
 
-      case 'indexNote': {
-        createIndexes();
-        withTx(() => performIndexingOperations(request.data, 'realtime'));
-        succeed(request, undefined);
-        break;
-      }
-
       case 'indexNotesBatch': {
         if (request.notesData.length === 0) {
           succeed(request, undefined);
           break;
         }
+
+        if (request.mode === 'realtime' && !indexState.indexesCreated) createIndexes();
 
         await runBatchIndexing(
           db,
@@ -413,13 +360,7 @@ async function handleRequest(request: WorkerRequest, received?: number): Promise
 
         db.close();
         attachments.close();
-        db = new sqlJsModule.Database(new Uint8Array(request.data));
-        if (request.fromDisk) dropUserTriggers(db);
-        schemaManager = new DatabaseSchemaManager(db);
-        matRefreshSqlCache.invalidate();
-        runPragmaStatements();
-        WorkerSQLFunctions.register(db);
-        createSchema();
+        openDatabase(request.data, request.fromDisk);
 
         succeed(request, undefined);
         break;
@@ -480,12 +421,6 @@ async function handleRequest(request: WorkerRequest, received?: number): Promise
 
       case 'registerNoteView': {
         succeed(request, installUserView(createIndexingAdapter(), request.path, { view_name: request.name, sql: request.sql }));
-        break;
-      }
-
-      case 'registerTrigger': {
-        registerTrigger(request.triggerName, request.triggerSql, request.sourcePath);
-        succeed(request, undefined);
         break;
       }
 

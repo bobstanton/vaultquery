@@ -1,4 +1,3 @@
-import { parseYaml } from 'obsidian';
 import type { ParsedQuery } from '../types';
 import { stripTrailingSemicolon, tokenizeSqlStatement } from './SQLParsingUtils';
 import { parseKeyValueLines } from './ConfigParsingUtils';
@@ -12,6 +11,8 @@ interface ParsedQuerySections {
   configSection: string | null;
   parametersSection: string | null;
 }
+
+type ParseYaml = (yaml: string) => unknown;
 
 export interface ParseQueryBlockOptions {
   forceOutputKind?: 'table' | 'markdown' | 'chart' | 'calendar';
@@ -98,7 +99,7 @@ export function splitQuerySections(source: string, language: string): ParsedQuer
   };
 }
 
-function parseConfigSection(configText: string): Record<string, unknown> {
+function parseConfigSection(configText: string, parseYaml: ParseYaml): Record<string, unknown> {
   const lines = configText.split('\n');
   const mappings: Record<string, unknown> = {};
 
@@ -116,7 +117,7 @@ function parseConfigSection(configText: string): Record<string, unknown> {
 
     while (end < lines.length && (!lines[end].trim() || lines[end].search(/\S/) > indent)) end++;
     const body = lines.splice(start, end - start);
-    const values: unknown = parseYaml(match[3] || body.slice(1).join('\n'));
+    const values = parseYaml(match[3] || body.slice(1).join('\n'));
 
     if (!isRecord(values)) throw new Error(`Expected a mapping under ${key}.`);
     if (key in mappings) throw new Error(`Duplicate ${key} setting.`);
@@ -128,7 +129,11 @@ function parseConfigSection(configText: string): Record<string, unknown> {
   return { ...rest, ...mappings };
 }
 
-export function parseQueryBlock(source: string, language: string, options: ParseQueryBlockOptions = {}): ParsedQuery {
+export function textOptions(options: Record<string, unknown> | undefined): Record<string, string> | undefined {
+  return options && Object.fromEntries(Object.entries(options).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
+export function parseQueryBlock(source: string, language: string, parseYaml: ParseYaml, options: ParseQueryBlockOptions = {}): ParsedQuery {
   const sections = splitQuerySections(source, language);
 
   const result: ParsedQuery = {
@@ -136,7 +141,7 @@ export function parseQueryBlock(source: string, language: string, options: Parse
   };
 
   if (sections.parametersSection) {
-    const parsed: unknown = parseYaml(sections.parametersSection);
+    const parsed = parseYaml(sections.parametersSection);
 
     result.parameters = isRecord(parsed) ? parsed.queryParameters : undefined;
   }
@@ -148,7 +153,7 @@ export function parseQueryBlock(source: string, language: string, options: Parse
     return result;
   }
 
-  const parsedConfig = sections.configSection ? parseConfigSection(sections.configSection) : undefined;
+  const parsedConfig = sections.configSection ? parseConfigSection(sections.configSection, parseYaml) : undefined;
   const outputOptions = parsedConfig && Object.keys(parsedConfig).length > 0 ? parsedConfig : undefined;
 
   if (options.forceOutputKind) {

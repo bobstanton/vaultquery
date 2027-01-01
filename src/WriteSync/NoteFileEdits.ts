@@ -1,12 +1,23 @@
-import type { Vault } from 'obsidian';
+import { normalizePath, type Vault } from 'obsidian';
+import { isIndexablePath } from '../OtherFiles/OtherFileContentSettings';
 import type { ObsidianEditIntent } from './ObsidianEditIntent';
 import { FilePreviewStaleError } from './FileWriteTypes';
 
+function isValidName(name: string): boolean {
+  return !!name && name === name.trim() && !name.startsWith('.') && !name.endsWith('.')
+    && !/[\\/:*?"<>|]/.test(name) && !Array.from(name).some(char => char.charCodeAt(0) < 32);
+}
+
+export function isValidNotePath(path: string): boolean {
+  return isIndexablePath(path) && normalizePath(path) === path && path.split('/').every(isValidName);
+}
+
+export function assertNotePath(path: string): void {
+  if (!isValidNotePath(path)) throw new Error('Enter a vault-relative note path.');
+}
+
 export function renamedNotePath(path: string, title: unknown): string {
-  if (typeof title !== 'string' || !title || title !== title.trim() || title.startsWith('.') || title.endsWith('.')
-    || /[\\/:*?"<>|]/.test(title) || Array.from(title).some(char => char.charCodeAt(0) < 32)) {
-    throw new Error('Invalid note title.');
-  }
+  if (typeof title !== 'string' || !isValidName(title)) throw new Error('Invalid note title.');
 
   const extension = path.slice(path.lastIndexOf('.'));
 

@@ -1,5 +1,3 @@
-import { isOneOf } from '../Database/QueryValues';
-
 export interface CsvFormat {
   readonly kind: 'csv';
   readonly bom: boolean;
@@ -30,8 +28,9 @@ export interface JsonFormat {
 export type TabularFormat = CsvFormat | JsonFormat;
 export type DataFileFormat = TabularFormat['kind'];
 
-export const TABULAR_COLUMN_TYPES = ['TEXT', 'INTEGER', 'REAL', 'BOOLEAN', 'JSON'] as const;
-export type TabularColumnType = typeof TABULAR_COLUMN_TYPES[number];
+export type TabularColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON';
+
+const TABULAR_COLUMN_TYPES: Record<TabularColumnType, true> = { TEXT: true, INTEGER: true, REAL: true, BOOLEAN: true, JSON: true };
 
 export interface TabularColumn {
   readonly name: string;
@@ -41,7 +40,7 @@ export interface TabularColumn {
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export function isTabularColumn(value: unknown): value is TabularColumn {
-  return isObject(value) && typeof value.name === 'string' && isOneOf(TABULAR_COLUMN_TYPES, value.type);
+  return isObject(value) && typeof value.name === 'string' && typeof value.type === 'string' && Object.prototype.hasOwnProperty.call(TABULAR_COLUMN_TYPES, value.type);
 }
 
 export function isTabularFormat(value: unknown): value is TabularFormat {
@@ -76,6 +75,7 @@ export interface TabularParseLimits {
 }
 
 export interface TabularParseOptions {
+  readonly rejectErrorDocument?: boolean;
   readonly rowProperty?: string;
   readonly emptyColumns?: readonly TabularColumn[];
 }

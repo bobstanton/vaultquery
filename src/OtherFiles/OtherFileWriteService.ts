@@ -1,5 +1,6 @@
 import { Notice, TFile, TFolder, normalizePath } from 'obsidian';
 import type { App } from 'obsidian';
+import type { ProviderImage } from '../Providers/ProviderStorage';
 import type { VaultDatabase } from '../Database/DatabaseService';
 import type { VaultQuerySettings } from '../Settings/Settings';
 import type { PreviewResult } from '../Services/PreviewService';
@@ -10,7 +11,7 @@ import { sha256Hex } from '../utils/Sha256';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { logger } from '../utils/logger';
 import { createFileWithFolders, resolveVaultFile } from '../utils/VaultUtils';
-import { processFileContents } from '../WriteSync/FileWriteOperations';
+import { assertFileDeletionAllowed, processFileContents } from '../WriteSync/FileWriteOperations';
 import { PreparedFileWriteRegistry } from '../WriteSync/PreparedFileWriteRegistry';
 import { FilePreviewStaleError, FileWriteApplyError } from '../WriteSync/FileWriteTypes';
 import type { FileWritePhase } from '../WriteSync/FileWriteTypes';
@@ -44,14 +45,14 @@ export class OtherFileWriteService {
     private readonly refresh: (paths: string[]) => Promise<string[]>,
     private readonly images: ImageIndexingService) {}
 
-  async previewImages(sql: string, params: unknown[]): Promise<PreviewResult> {
+  async previewImages(sql: string, params: unknown[], images?: ProviderImage[]): Promise<PreviewResult> {
     const assertAccess = this.plans.captureAccess('other_files');
 
     if (!this.images.enabled) throw new Error('Enable image metadata indexing to edit images.');
     if (!this.settings.enableExifKit) throw new Error('Enable exifkit to edit image metadata.');
     await this.images.waitForIdle();
     const values = toSqlParameters(params);
-    const changes = await this.database.stageImageWrites(sql, values);
+    const changes = await this.database.stageImageWrites(sql, values, images);
     const files: PreparedFile[] = [];
     const limit = Number.MAX_SAFE_INTEGER;
     const { table, statements } = imageWriteStatements(sql);
@@ -94,13 +95,13 @@ export class OtherFileWriteService {
     }
   }
 
-  async preview(sql: string, params: unknown[]): Promise<PreviewResult> {
+  async preview(sql: string, params: unknown[], images?: ProviderImage[]): Promise<PreviewResult> {
     const assertAccess = this.plans.captureAccess('other_files');
     const statements = otherFileWriteStatements(sql);
 
     await this.indexing.waitForIdle();
     const limit = this.settings.maxFileSizeKB * 1024;
-    const staged = await this.database.stageOtherFileWrites(sql, params, { maxFileBytes: limit });
+    const staged = await this.database.stageOtherFileWrites(sql, params, { maxFileBytes: limit }, images);
 
     assertAccess();
     const files: PreparedFile[] = [], operations: PreviewResult[] = [];
@@ -111,6 +112,7 @@ export class OtherFileWriteService {
 
     for (const row of staged) {
       this.assertPath(row.path);
+      if (row.output === null && row.original !== null) assertFileDeletionAllowed(this.settings.allowDeleteNotes);
       const originalHash = row.original === null ? undefined : await sha256Hex(fileContentBytes(row.original));
       const outputBytes = row.output === null ? null : fileContentBytes(row.output);
       const output = outputBytes === null ? null : classifyFileContents(outputBytes);

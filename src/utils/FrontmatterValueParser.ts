@@ -1,4 +1,9 @@
 import type { FrontmatterValue } from '../EditPlanner';
+import type { FrontMatterInfo } from 'obsidian';
+
+export function indexedNoteBody(content: string, info: FrontMatterInfo): string {
+  return info.exists ? content.slice(info.contentStart).trim() : content;
+}
 
 export function frontmatterValueType(value: unknown): string {
   return value == null ? 'null' : typeof value;
@@ -18,9 +23,14 @@ export function parseJsonList(value: string): FrontmatterValue[] | null {
 
 const TYPE_NAMES: Record<string, string> = { array: 'list', tags: 'list', aliases: 'list', date: 'string', datetime: 'string' };
 
-export function convertWrittenValue(value: string, valueType: string | null): FrontmatterValue {
+export function writtenValueType(valueType: string | null): string | null {
   const lowered = valueType?.toLowerCase() ?? null;
-  const currentType = lowered === null ? null : TYPE_NAMES[lowered] ?? lowered;
+
+  return lowered === null ? null : TYPE_NAMES[lowered] ?? lowered;
+}
+
+export function convertWrittenValue(value: string, valueType: string | null): FrontmatterValue {
+  const currentType = writtenValueType(valueType);
   const list = parseJsonList(value);
 
   if (currentType === 'list') return list ?? value.split(',').map(part => part.trim()).filter(part => part.length > 0);

@@ -39,7 +39,7 @@ export abstract class BaseUserDefinedProcessor {
   protected abstract processContent(container: HTMLElement, source: string, ctx: MarkdownPostProcessorContext, renderVersion: number): void | Promise<void>;
 
   protected isCurrentRender(container: HTMLElement, renderVersion: number): boolean {
-    return this.renderGuard.isCurrent(container, renderVersion);
+    return !isBlockUnloaded(container) && this.renderGuard.isCurrent(container, renderVersion);
   }
 
   protected requireApi(): VaultQueryAPI {
@@ -60,6 +60,7 @@ export abstract class BaseUserDefinedProcessor {
   }
 
   private async renderWithRefresh(container: HTMLElement, source: string, ctx: MarkdownPostProcessorContext): Promise<void> {
+    if (isBlockUnloaded(container)) return;
     const renderVersion = this.renderGuard.begin(container);
 
     cleanupRenderedOutput(container);

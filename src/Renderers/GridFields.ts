@@ -1,9 +1,11 @@
-import { formatUnknownValue } from '../utils/ResultFormatUtils';
+import { checkedValue as isChecked, formatUnknownValue } from '../utils/ResultFormatUtils';
 import { isRecord } from '../utils/TypeGuards';
 import { parseJsonList } from '../utils/FrontmatterValueParser';
 import { isValidIsoDate, isValidIsoDateTime } from '../utils/DateDisplay';
 import type { FieldEditor } from '../WriteSync/EditableFields';
 import type { EditRow, RowFields } from './GridEditing';
+
+export { isChecked };
 
 export class GridFieldError extends Error {
   constructor(readonly field: string, message: string) {
@@ -96,8 +98,10 @@ export function checkGridFields(fields: Map<string, GridField>, row: EditRow, wr
   }
 }
 
-export function isChecked(value: unknown): boolean {
-  return value === true || value === 1 || value === 'true' || value === '1';
+export function checkboxText(original: unknown, checked: boolean): string {
+  const numeric = original === 0 || original === 1 || original === '0' || original === '1';
+
+  return String(numeric ? Number(checked) : checked);
 }
 
 export function fieldValue(editing: RowFields, row: EditRow, field: string, value: string, json = false) {

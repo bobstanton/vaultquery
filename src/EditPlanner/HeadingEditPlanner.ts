@@ -21,9 +21,8 @@ export class HeadingEditPlanner {
 
   public emitHeadingLine(row: HeadingRow, existing?: string): string {
     const fence = '#'.repeat(Math.max(1, Math.min(6, row.level || 1)));
-    const stripId = (text: string) => text.replace(/\s+\^[\w-]+\s*$/, '');
-    const suffix = stripId(existing ?? '').match(/(\s+#+)?(\s+\{#.*\})?\s*$/)?.[0] ?? '';
-    const text = stripId(row.heading_text);
+    const suffix = ContentLocationService.stripBlockId(existing ?? '').match(/(\s+#+)?(\s+\{#.*\})?\s*$/)?.[0] ?? '';
+    const text = ContentLocationService.stripBlockId(row.heading_text);
     const blockIdSuffix = getBlockIdSuffix(row.block_id, existing ?? row.heading_text);
 
     return `${fence} ${text}${text.endsWith(suffix) ? '' : suffix}${blockIdSuffix}`.trimEnd();

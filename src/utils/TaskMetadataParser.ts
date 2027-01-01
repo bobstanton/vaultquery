@@ -42,7 +42,22 @@ export interface TaskMetadata {
   tags?: string;
 }
 
-export function extractTaskMetadata(taskText: string): TaskMetadata {
+const protectedText = /\\.|\[\[.*?\]\]|\[[^\]]*\]\((?:[^()]|\([^()]*\))*\)|(`+).*?\1|https?:\/\/\S+/gu;
+
+export function mapTaskText(text: string, transform: (plain: string) => string): string {
+  let start = 0;
+  let result = '';
+
+  for (const match of text.matchAll(protectedText)) {
+    result += transform(text.slice(start, match.index)) + match[0];
+    start = match.index + match[0].length;
+  }
+
+  return result + transform(text.slice(start));
+}
+
+export function extractTaskMetadata(text: string): TaskMetadata {
+  const taskText = text.replace(protectedText, ' # ');
   const priority = TASK_PRIORITY_EMOJIS.find(({ emoji }) => taskText.includes(emoji))?.priority;
 
   const createdDate = taskText.match(TASK_DATE_REGEXES.createdDate)?.[1];

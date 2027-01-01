@@ -43,6 +43,7 @@ export const QUERY_BLOCK_LAYOUTS: Partial<Record<string, QueryBlockLayout>> = {
   'vaultquery-chart': { sqlBody: true, sections: ['config', 'queryParameters'] },
   'vaultquery-markdown': { sqlBody: true, sections: ['config', 'queryParameters'] },
   'vaultquery-calendar': { sqlBody: true, sections: ['config', 'queryParameters'] },
+  'vaultquery-write': { sqlBody: true, sections: ['queryParameters'] },
   'vaultquery-nl': { sqlBody: false, sections: ['config'] },
 };
 

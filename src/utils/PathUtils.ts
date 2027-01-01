@@ -1,3 +1,4 @@
+export const isMarkdownPath = (path: string): boolean => /\.md$/i.test(path);
 export const pathName = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
 export const pathParent = (path: string): string => path.substring(0, path.lastIndexOf('/'));
 

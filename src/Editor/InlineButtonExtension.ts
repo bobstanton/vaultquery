@@ -4,6 +4,7 @@ import { inlineEdit, inlineInsert } from '../Renderers/QueryEditing';
 import { openRowDialog } from '../Modals/GridRowModal';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
 import { logger as rootLogger } from '../utils/logger';
+import { hasPreviewChanges } from '../Services/PreviewService';
 import { classifySqlBatch, extractSqlFunctionCalls } from '../utils/SQLParsingUtils';
 import { copyResults } from '../Renderers/ExportMenu';
 import { processReadingViewInlineCode } from './InlineMarkdownUtils';
@@ -87,12 +88,7 @@ async function executeInlineButtonQuery(plugin: VaultQueryPluginContext, sql: st
 
   const preview = await api.previewQuery(sql, [], sourcePath);
 
-  const hasChanges = preview.sqlToApply.length > 0 ||
-    preview.before.length > 0 ||
-    preview.after.length > 0 ||
-    (preview.multiResults?.some(r => r.sqlToApply.length > 0 || r.before.length > 0 || r.after.length > 0) ?? false);
-
-  if (!hasChanges) {
+  if (!hasPreviewChanges(preview)) {
     if (preview.planId) api.discardPreview(preview.planId);
 
     return { applied: false };
@@ -105,7 +101,7 @@ async function executeInlineButtonQuery(plugin: VaultQueryPluginContext, sql: st
     plugin.indexingStateManager.queueIndexing(path);
   }
 
-  return { applied: true };
+  return { applied: affectedPaths.length > 0 };
 }
 
 function showInlineButtonResult(result: InlineButtonResult): void {
@@ -155,11 +151,11 @@ async function openInlineForm(plugin: VaultQueryPluginContext, text: string, sou
   });
 }
 
-function createInlineButtonElement(owner: Document, plugin: VaultQueryPluginContext, spec: InlineButtonSpec, sourcePath: string, debounce = true): HTMLButtonElement {
+function createInlineButtonElement(owner: Document, plugin: VaultQueryPluginContext, spec: InlineButtonSpec, sourcePath: string): HTMLButtonElement {
   const button = owner.body.createEl('button');
 
   button.detach();
-  let lastClickTime = 0;
+  let lastClickTime = -Infinity;
 
   button.className = getButtonClasses(spec);
   button.textContent = spec.label;
@@ -170,17 +166,10 @@ function createInlineButtonElement(owner: Document, plugin: VaultQueryPluginCont
     e.preventDefault();
     e.stopPropagation();
 
-    if (debounce) {
-      const now = Date.now();
+    const now = Date.now();
 
-      if (now - lastClickTime < plugin.settings.inlineButtonDebounceMs) {
-        return;
-      }
-
-      lastClickTime = now;
-    }
-
-    if (button.disabled) return;
+    if (button.disabled || now - lastClickTime < plugin.settings.inlineButtonDebounceMs) return;
+    lastClickTime = now;
     const form = /^\s*(insert|edit)\s*:/i.exec(spec.sql);
 
     // A form waits for typing rather than running anything, so its button is only disabled
@@ -244,6 +233,6 @@ export function processReadingViewInlineButtons(plugin: VaultQueryPluginContext,
   processReadingViewInlineCode(element, (text) => {
     const spec = parseInlineButtonText(text);
 
-    return spec ? createInlineButtonElement(element.ownerDocument, plugin, spec, sourcePath, false) : null;
+    return spec ? createInlineButtonElement(element.ownerDocument, plugin, spec, sourcePath) : null;
   });
 }

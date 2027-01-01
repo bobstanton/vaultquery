@@ -17,7 +17,7 @@ const CUSTOM_TRIGGER = `
     UNION ALL SELECT name, tbl_name FROM sqlite_temp_schema WHERE type = 'trigger'
   ) WHERE lower(tbl_name) IN ('notes', '${CHILD_TABLES.join("', '")}')
     AND name NOT IN ('trg_notes_auto_derive', 'trg_properties_auto_type', 'trg_links_auto_derive',
-                     'trg_table_cells_auto_type', 'trg_props_mat_note_delete')
+                     'trg_table_cells_auto_type', 'trg_table_cells_sync', 'trg_props_mat_note_delete')
   LIMIT 1`;
 
 export function tryClearIndex(db: Database): boolean {

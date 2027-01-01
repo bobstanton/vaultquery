@@ -827,7 +827,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   item1.appendText(", discard partial results and retry. Indexing, saving or other database changes can interrupt a read.");
   const item2 = list.createEl('li', { cls: 'vaultquery-help-list-item' });
   item2.createEl('code', { cls: 'vaultquery-help-code', text: "snapshot: true" });
-  item2.appendText(" buffers all rows before the first batch so subsequent changes cannot interrupt delivery. ");
+  item2.appendText(" buffers all rows before the first batch. Later changes cannot interrupt delivery. ");
   item2.createEl('code', { cls: 'vaultquery-help-code', text: "onSnapshotRead" });
   item2.appendText(" runs after preparation, before the read.");
   const item3 = list.createEl('li', { cls: 'vaultquery-help-list-item' });
@@ -896,7 +896,9 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   para18.createEl('code', { cls: 'vaultquery-help-code', text: "DELETE" });
   para18.appendText(" on notes, CSV and JSON records, other files and attached databases. ");
   para18.createEl('code', { cls: 'vaultquery-help-code', text: "DELETE FROM notes" });
-  para18.appendText(" also requires ");
+  para18.appendText(" and ");
+  para18.createEl('code', { cls: 'vaultquery-help-code', text: "DELETE FROM other_files" });
+  para18.appendText(" also require ");
   para18.createEl('strong', { cls: 'vaultquery-help-bold', text: "Allow file deletion" });
   para18.appendText(".");
   container.createEl('h3', { cls: 'vaultquery-help-heading vaultquery-help-h3', text: "Preview and apply pattern" });
@@ -1629,7 +1631,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   para36.createEl('a', { cls: 'vaultquery-help-link vaultquery-help-external-link', text: "Wikipedia provider", attr: { href: "https://github.com/bobstanton/places-wikipedia/blob/main/src/WikipediaProvider.ts", target: '_blank', rel: 'noopener' } });
   para36.appendText(" includes ");
   para36.createEl('code', { cls: 'vaultquery-help-code', text: "search_id" });
-  para36.appendText(" in its primary key so a refresh replaces only one search's articles. See ");
+  para36.appendText(" in its primary key. A refresh replaces only one search's articles. See ");
   para36.createEl('a', { cls: 'vaultquery-help-link vaultquery-help-external-link', text: "its registration", attr: { href: "https://github.com/bobstanton/places-wikipedia/blob/main/src/main.ts", target: '_blank', rel: 'noopener' } });
   para36.appendText(" for the plugin lifecycle.");
   const para37 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
@@ -2781,7 +2783,7 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   item6.createEl('code', { cls: 'vaultquery-help-code', text: "context.resolveNoteText" });
   item6.appendText(". Lazy definition tables can read note-scoped values such as ");
   item6.createEl('code', { cls: 'vaultquery-help-code', text: "{parameter.viewWest}" });
-  item6.appendText(". Supply a fallback until the value is available. Changes resolve on the next read.");
+  item6.appendText(". Declared controls supply their coerced values, including defaults, to both remote definitions and SQL. Supply a fallback until the declaration is available. Changes resolve on the next read.");
   const item7 = list2.createEl('li', { cls: 'vaultquery-help-list-item' });
   item7.appendText("VaultQuery resolves top-level ");
   item7.createEl('code', { cls: 'vaultquery-help-code', text: "id" });

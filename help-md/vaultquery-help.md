@@ -101,7 +101,7 @@ ORDER BY path;
 
 ## Read a checklist
 
-`tasks_view` adds `is_complete`, `is_overdue`, `days_until_due`, `status_order` and `priority_order`.
+`tasks_view` adds `is_complete`, `is_overdue`, `days_until_due`, `status_order` and `priority_order`. Overdue status, days until due and the default creation date for inserts through this view use the local calendar day.
 
 ~~~vaultquery
 SELECT task_text, status, priority
@@ -283,7 +283,7 @@ ORDER BY path, line_number
 
 # Markdown tables
 
-VaultQuery indexes tables recognized by Obsidian, including compact tables. It skips fenced examples. Reindexing can change `table_index`.
+VaultQuery indexes tables recognized by Obsidian, including compact tables. It skips fenced examples. Reindexing can change `table_index`. Give every column a unique heading before editing. Table writes and Markdown exports encode line breaks within cells as `<br>`.
 
 > [!important] Requirements
 > **Setting:** **Settings > VaultQuery > Indexing > Content-dependent indexing > Index tables**.
@@ -384,29 +384,29 @@ Placeholders are replaced before SQL runs.
 
 | Placeholder                | Type   | Description                                  | Example                         |
 | -------------------------- | ------ | -------------------------------------------- | ------------------------------- |
-| `{this.path}`              | string | Current note's full path                     | `folder/note.md`                |
-| `{this.folder}`            | string | Current note's folder (trailing slash)       | `folder/`                       |
-| `{this.title}`             | string | Filename without extension                   | `VaultQuery Help`               |
-| `{this.name}`              | string | Filename including extension                 | `note.md`                       |
-| `{this.extension}`         | string | File extension without the dot               | `md`                            |
-| `{this.content}`           | string | Full Markdown content, including frontmatter |                                 |
-| `{this.created}`           | number | Creation timestamp (milliseconds)            | `1127210400000`                 |
-| `{this.modified}`          | number | Modified timestamp (milliseconds)            | `1131444000000`                 |
-| `{this.size}`              | number | File size in bytes                           | `2048`                          |
-| `{this.vault}`             | string |                                              | `Vault`                         |
-| `{this.today}`             | string | UTC date                                     | `2005-12-06`                    |
-| `{this.now}`               | string | UTC date and time                            | `2005-12-06T10:30:00Z`          |
-| `{this.localToday}`        | string | Local date                                   | `2005-12-06`                    |
-| `{this.localNow}`          | string | Local date and time                          | `2005-12-06T05:30:00`           |
-| `{this.year}`              | number | Current year                                 | `2005`                          |
-| `{this.month}`             | number | Current month (1-12)                         | `12`                            |
-| `{this.day}`               | number | Current day of month                         | `6`                             |
-| `{this.outgoingLinks}`     | list   | Resolved paths of linked notes               | `'folder/Note1.md', 'Note2.md'` |
-| `{this.tags}`              | list   | Frontmatter tags only (without #)            | `'project', 'todo'`             |
-| `{this.bodyTags}`          | list   | Body tags only (without #)                   | `'project', 'todo'`             |
-| `{this.headings}`          | list   | Heading text as a SQL list                   | `'Intro', 'Summary'`            |
-| `{this.<key>}`             | varies | Frontmatter property unless built-in         | `{this.status}`                 |
-| `{this.frontmatter.<key>}` | varies | Frontmatter property by original name        | `{this.frontmatter.title}`      |
+| `{this.path}`              | String | Current note's full path                     | `folder/note.md`                |
+| `{this.folder}`            | String | Current note's folder (trailing slash)       | `folder/`                       |
+| `{this.title}`             | String | Filename without extension                   | `VaultQuery Help`               |
+| `{this.name}`              | String | Filename including extension                 | `note.md`                       |
+| `{this.extension}`         | String | File extension without the dot               | `md`                            |
+| `{this.content}`           | String | Full Markdown content, including frontmatter |                                 |
+| `{this.created}`           | Number | Creation timestamp (milliseconds)            | `1127210400000`                 |
+| `{this.modified}`          | Number | Modified timestamp (milliseconds)            | `1131444000000`                 |
+| `{this.size}`              | Number | File size in bytes                           | `2048`                          |
+| `{this.vault}`             | String |                                              | `Vault`                         |
+| `{this.today}`             | String | UTC date                                     | `2005-12-06`                    |
+| `{this.now}`               | String | UTC date and time                            | `2005-12-06T10:30:00Z`          |
+| `{this.localToday}`        | String | Local date                                   | `2005-12-06`                    |
+| `{this.localNow}`          | String | Local date and time                          | `2005-12-06T05:30:00`           |
+| `{this.year}`              | Number | Current year                                 | `2005`                          |
+| `{this.month}`             | Number | Current month (1-12)                         | `12`                            |
+| `{this.day}`               | Number | Current day of month                         | `6`                             |
+| `{this.outgoingLinks}`     | List   | Resolved paths of linked notes               | `'folder/Note1.md', 'Note2.md'` |
+| `{this.tags}`              | List   | Frontmatter tags only (without #)            | `'project', 'todo'`             |
+| `{this.bodyTags}`          | List   | Body tags only (without #)                   | `'project', 'todo'`             |
+| `{this.headings}`          | List   | Heading text as a SQL list                   | `'Intro', 'Summary'`            |
+| `{this.<key>}`             | Varies | Frontmatter property unless built-in         | `{this.status}`                 |
+| `{this.frontmatter.<key>}` | Varies | Frontmatter property by original name        | `{this.frontmatter.title}`      |
 
 ## Quoting placeholders
 
@@ -453,7 +453,7 @@ LIMIT 3
 
 # Query parameters
 
-Declare controls under `queryParameters:` and reference values with `{parameter.name}`. Changes rerun the query. Restarting Obsidian resets the values.
+Declare controls under `queryParameters:` and reference values with `{parameter.name}`. Changes rerun the query. Restarting Obsidian resets the values. Write blocks also accept `queryParameters:`. Changing a referenced parameter replaces the preview. Inline queries, buttons and generated SQL can use note-scoped parameters. An undeclared SQL parameter produces an error before execution.
 
 ~~~vaultquery
 SELECT title, date
@@ -621,7 +621,7 @@ WHERE path = 'Events/Office Olympics.md';
 
 ## Update note content
 
-Updating `content` replaces the note body and preserves frontmatter.
+Updating `content` replaces the note body and preserves frontmatter. For notes with frontmatter, a nonempty replacement without leading or trailing whitespace keeps the original whitespace on that side. An empty replacement clears the body. Backslashes in the SQL result are saved literally. Use `char(10)` for a line break.
 
 ~~~vaultquery-write
 UPDATE notes
@@ -733,7 +733,7 @@ WHERE path = 'Events/Website Launch Party.md'
 
 ## Insert rows into table views
 
-`row_json` maps column names to cell values. Omit `row_index` to append a row, or specify a zero-based insertion position.
+Enable **Index tables** before editing a Markdown table with SQL. If the table differs from its index, wait for indexing and generate a new preview. `row_json` maps column names to cell values. Omit `row_index` to append a row, or specify a zero-based insertion position.
 
 ~~~vaultquery-write
 INSERT INTO table_rows (path, table_index, row_index, row_json)
@@ -788,11 +788,11 @@ editingMode: apply
 
 <!-- site: Sandbox: [22 - Editing grid cells](https://sandbox.vaultquery.md/vaultquery/22%20-%20Editing%20grid%20cells.md) -->
 
-| editingMode | Behavior                                                                         |
-| ----------- | -------------------------------------------------------------------------------- |
-| **`none`**  | Read-only                                                                        |
-| `apply`     | **Apply changes** saves pending edits. Closing the table discards unsaved edits. |
-| `realtime`  | Checkbox changes save immediately. Other edits save when you leave the cell.     |
+| Editing mode | Behavior                                                                         |
+| ------------ | -------------------------------------------------------------------------------- |
+| **`none`**   | Read-only                                                                        |
+| `apply`      | **Apply changes** saves pending edits. Closing the table discards unsaved edits. |
+| `realtime`   | Checkbox changes save immediately. Other edits save when the cell loses focus.   |
 
 Edits save without a preview.
 
@@ -921,7 +921,7 @@ widths: title=200
 | ----------- | ------------------------------------------- | ----------------------------------------------------------------- |
 | `alignment` | `left, right, center`                       | Align headers and cells in displayed column order                 |
 | `group`     | Columns, outermost first                    | A collapsible row per value, in `ORDER BY` order                  |
-| `tree`      | Id column, parent column                    | Each row under its parent; a missing parent makes a top-level row |
+| `tree`      | ID column, parent column                    | Each row under its parent; a missing parent makes a top-level row |
 | `totals`    | `count`, `sum(column)`, `avg`, `min`, `max` | A totals row per group and a footer row                           |
 | `filters`   | `true`                                      | A filter box per column; totals follow the filters                |
 | `pin`       | Columns                                     | Columns stay at the left edge while scrolling                     |
@@ -1182,7 +1182,7 @@ For Markdown tables, use `path` or `blockId` to narrow the search. For CSV, use 
 
 # Copying and exporting
 
-**Copy or export** includes all rows in the displayed sort and column order. Formats include Markdown, CSV and JSON.
+**Copy or export** includes all rows in the displayed sort and column order. Markdown, CSV and JSON exports use the visible columns. Internal comparison flags stay out of write preview exports.
 
 <!-- site: ![A menu with Copy as Markdown, Copy as CSV, Copy as JSON, Save as Markdown, Save as CSV, and Save as JSON.](/images/screenshots/export-menu.svg) -->
 
@@ -2010,7 +2010,7 @@ CLI writes apply immediately without a preview and return JSON.
 }
 ~~~
 
-`SELECT` and `WITH` statements must run separately from `INSERT`, `UPDATE`, and `DELETE`. Deleting notes also requires **Allow file deletion**.
+`SELECT` and `WITH` statements must run separately from `INSERT`, `UPDATE`, and `DELETE`. Deleting notes or files from `other_files` also requires **Allow file deletion**.
 
 ## Debug log
 

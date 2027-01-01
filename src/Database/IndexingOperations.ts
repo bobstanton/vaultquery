@@ -3,11 +3,11 @@
  * Uses adapter pattern to abstract away database access differences.
  */
 
+import { assertTriggerAllowed, USER_TRIGGER_PREFIX } from './TriggerActivation';
 import { INDEXING_SQL, noteToParams, noteToUpdateParams, propertyToParams, userViewToParams, userFunctionToParams, userTriggerToParams } from './IndexingQueries';
 import { parseSQLObjectName, splitSqlStatements } from '../utils/SQLParsingUtils';
 import { sqliteIdentifierKey, quoteIdentifier } from '../utils/SqlIdentifierUtils';
 import type { InputPropertyData } from './IndexingQueries';
-import { hashString } from '../utils/StringUtils';
 import { readRows, textValue } from './QueryValues';
 import { TASKS_ENTITY, HEADINGS_ENTITY, LIST_ITEMS_ENTITY, LINKS_ENTITY, TAGS_ENTITY, TABLE_CELLS_ENTITY, EMBEDS_ENTITY, BLOCKS_ENTITY, UNRESOLVED_LINKS_ENTITY, TABLES_SQL, tableInsertRow, detectEntityChanges, entityInsertRow, entityUpdatePlan, mapEntityRow } from './EntityDescriptors';
 import type { EntityDescriptor, InsertEntityDescriptor, SqlParam, SqlResult } from './EntityDescriptors';
@@ -53,21 +53,12 @@ function execRows<T>(adapter: IndexingDbAdapter, sql: string, params: SqlParam[]
 }
 
 interface IndexingOperationHandlers {
-  insertNote(note: IndexNoteData['note']): void;
-  replaceProperties(path: string, frontmatterData: IndexNoteData['frontmatterData'], skipDeletes: boolean): void;
+  replaceProperties?(path: string, frontmatterData: IndexNoteData['frontmatterData'], skipDeletes: boolean): void;
   propertiesMatRefreshSql(): { statements: string[] } | null;
-  replaceTasks(path: string, tasks: IndexNoteData['tasks'], skipDeletes: boolean): void;
-  replaceHeadings(path: string, headings: IndexNoteData['headings'], skipDeletes: boolean): void;
-  replaceListItems(path: string, listItems: IndexNoteData['listItems'], skipDeletes: boolean): void;
-  replaceUserFunctions(path: string, userFunctions: IndexNoteData['userFunctions'], skipDeletes: boolean): void;
-  replaceUserTriggers(path: string, userTriggers: IndexNoteData['userTriggers'], skipDeletes: boolean): void;
+  registerFunction: RegisterFunctionHook;
+  activateTrigger: ActivateTriggerHook | null;
 }
 
-/**
- * Shared orchestration for applying indexed note data.
- * Main-thread and worker databases provide handlers for operations that need
- * environment-specific behavior, while pure table replacements stay shared here.
- */
 export function insertNoteCore(adapter: IndexingDbAdapter, note: IndexNoteData['note']): void {
   const exists = adapter.exec(INDEXING_SQL.CHECK_NOTE_EXISTS, [note.path]);
 
@@ -83,11 +74,12 @@ export function performIndexingOperationsCore(adapter: IndexingDbAdapter, data: 
 
   const skipDeletes = mode === 'rebuild';
 
-  handlers.insertNote(note);
+  insertNoteCore(adapter, note);
 
   const replacements: Array<[unknown[] | undefined, () => void]> = [
     [frontmatterData, () => {
-      handlers.replaceProperties(note.path, frontmatterData, skipDeletes);
+      if (handlers.replaceProperties) handlers.replaceProperties(note.path, frontmatterData, skipDeletes);
+      else replacePropertiesCore(adapter, note.path, frontmatterData, skipDeletes);
       const matRefresh = mode === 'realtime' ? handlers.propertiesMatRefreshSql() : null;
 
       if (matRefresh) {
@@ -98,13 +90,13 @@ export function performIndexingOperationsCore(adapter: IndexingDbAdapter, data: 
     }],
     [tables, () => replaceTablesCore(adapter, note.path, tables, skipDeletes)],
     [tableCells, () => replaceEntityCore(adapter, TABLE_CELLS_ENTITY, note.path, tableCells, skipDeletes)],
-    [tasks, () => handlers.replaceTasks(note.path, tasks, skipDeletes)],
-    [headings, () => handlers.replaceHeadings(note.path, headings, skipDeletes)],
+    [tasks, () => replaceTasksCore(adapter, note.path, tasks, skipDeletes)],
+    [headings, () => replaceHeadingsCore(adapter, note.path, headings, skipDeletes)],
     [links, () => replaceEntityCore(adapter, LINKS_ENTITY, note.path, links, skipDeletes)],
     [unresolvedLinks, () => replaceInsertEntityCore(adapter, UNRESOLVED_LINKS_ENTITY, note.path, unresolvedLinks, skipDeletes)],
     [embeds, () => replaceInsertEntityCore(adapter, EMBEDS_ENTITY, note.path, embeds, skipDeletes)],
     [tags, () => replaceEntityCore(adapter, TAGS_ENTITY, note.path, tags, skipDeletes)],
-    [listItems, () => handlers.replaceListItems(note.path, listItems, skipDeletes)],
+    [listItems, () => replaceListItemsCore(adapter, note.path, listItems, skipDeletes)],
     [blocks, () => replaceInsertEntityCore(adapter, BLOCKS_ENTITY, note.path, blocks, skipDeletes)],
   ];
 
@@ -113,8 +105,8 @@ export function performIndexingOperationsCore(adapter: IndexingDbAdapter, data: 
   }
 
   replaceUserViewsCore(adapter, note.path, userViews, skipDeletes, logger);
-  handlers.replaceUserFunctions(note.path, userFunctions, skipDeletes);
-  handlers.replaceUserTriggers(note.path, userTriggers, skipDeletes);
+  replaceUserFunctionsCore(adapter, note.path, userFunctions, skipDeletes, handlers.registerFunction, logger);
+  replaceUserTriggersCore(adapter, note.path, userTriggers, skipDeletes, handlers.activateTrigger, logger);
 }
 
 export function replaceEntityCore<TInput, TRow extends Record<string, SqlParam>>(
@@ -339,42 +331,6 @@ export function replacePropertiesCore(adapter: IndexingDbAdapter, path: string, 
   }
 }
 
-interface UserEntityKind<T> {
-  label: string;
-  deleteForPathSql: string;
-  dropStep?: {
-    selectForPathSql: string;
-    dropExisting(name: string): void;
-  };
-  reinsert(items: T[]): void;
-}
-
-function replaceUserEntitiesCore<T>(adapter: IndexingDbAdapter, path: string, items: T[] | undefined, skipDeletes: boolean, kind: UserEntityKind<T>, logger: IndexingLogger): void {
-  if (items === undefined) {
-    return;
-  }
-
-  if (!skipDeletes) {
-    const existingNames = kind.dropStep
-      ? adapter.exec(kind.dropStep.selectForPathSql, [path])[0]?.values?.map(row => textValue(row[0])) ?? []
-      : [];
-
-    adapter.runPrepared(kind.deleteForPathSql, [path]);
-
-    for (const name of existingNames) {
-      try {
-        kind.dropStep?.dropExisting(name);
-      } catch (error) {
-        logger.debug(`Failed to drop ${kind.label} "${name}"`, error);
-      }
-    }
-  }
-
-  if (items.length > 0) {
-    kind.reinsert(items);
-  }
-}
-
 export function installUserView(adapter: IndexingDbAdapter, path: string, view: UserViewData): boolean {
   const { view_name: name, sql } = view;
 
@@ -396,7 +352,7 @@ export function installUserView(adapter: IndexingDbAdapter, path: string, view: 
     adapter.run(`DROP VIEW IF EXISTS ${quoteIdentifier(name)}`, []);
     adapter.run(sql, []);
     adapter.runPrepared('DELETE FROM _user_views WHERE view_name = ? COLLATE NOCASE', [name]);
-    adapter.runPrepared(INDEXING_SQL.INSERT_USER_VIEW, userViewToParams(path, view, hashString(sql)));
+    adapter.runPrepared(INDEXING_SQL.INSERT_USER_VIEW, userViewToParams(path, view));
     adapter.run('RELEASE install_user_view', []);
 
     return true;
@@ -430,54 +386,51 @@ function replaceUserViewsCore(adapter: IndexingDbAdapter, path: string, views: U
   }
 }
 
-type RegisterFunctionHook = (name: string, source: string) => void;
+type RegisterFunctionHook = (name: string, source?: string) => void;
 
-export function replaceUserFunctionsCore(adapter: IndexingDbAdapter, path: string, userFunctions: UserFunctionData[] | undefined, skipDeletes: boolean, registerFunction: RegisterFunctionHook, logger: IndexingLogger): void {
-  replaceUserEntitiesCore(adapter, path, userFunctions, skipDeletes, {
-    label: 'function',
-    deleteForPathSql: INDEXING_SQL.DELETE_USER_FUNCTIONS,
-    reinsert: (functions) => {
-      for (const func of functions) {
-        const sourceHash = hashString(func.source);
+export function replaceUserFunctionsCore(adapter: IndexingDbAdapter, path: string, functions: UserFunctionData[] | undefined, skipDeletes: boolean, registerFunction: RegisterFunctionHook, logger: IndexingLogger): void {
+  if (!functions) return;
 
-        adapter.runPrepared(INDEXING_SQL.INSERT_USER_FUNCTION, userFunctionToParams(path, func, sourceHash));
-      }
+  if (!skipDeletes) {
+    const names = execRows(adapter, INDEXING_SQL.SELECT_USER_FUNCTIONS_FOR_PATH, [path], row => textValue(row[0]));
 
-      for (const { function_name, source } of functions) {
-        try {
-          registerFunction(function_name, source);
-        } catch (error) {
-          logger.error(`Failed to register function "${function_name}"`, error);
-        }
-      }
-    },
-  }, logger);
+    for (const name of names) {
+      if (functions.some(func => func.function_name === name)) continue;
+      registerFunction(name);
+      adapter.runPrepared(INDEXING_SQL.DELETE_USER_FUNCTION, [path, name]);
+    }
+  }
+
+  for (const func of functions) {
+    try {
+      registerFunction(func.function_name, func.source);
+      adapter.runPrepared(INDEXING_SQL.INSERT_USER_FUNCTION, userFunctionToParams(path, func));
+    } catch (error) {
+      logger.error(`Failed to register function "${func.function_name}"`, error);
+    }
+  }
 }
 
 type ActivateTriggerHook = (triggerName: string, activationSql: string) => void;
 
-export function replaceUserTriggersCore(adapter: IndexingDbAdapter, path: string, userTriggers: UserTriggerData[] | undefined, skipDeletes: boolean, activateTrigger: ActivateTriggerHook | null, logger: IndexingLogger): void {
-  replaceUserEntitiesCore(adapter, path, userTriggers, skipDeletes, {
-    label: 'trigger',
-    deleteForPathSql: INDEXING_SQL.DELETE_USER_TRIGGERS,
-    dropStep: {
-      selectForPathSql: INDEXING_SQL.SELECT_USER_TRIGGERS_FOR_PATH,
-      dropExisting: (triggerName) => adapter.run(`DROP TRIGGER IF EXISTS ${quoteIdentifier(`_vq_user_${triggerName}`)}`, []),
-    },
-    reinsert: (triggers) => {
-      for (const trigger of triggers) {
-        const sqlHash = hashString(trigger.trigger_sql);
+export function replaceUserTriggersCore(adapter: IndexingDbAdapter, path: string, triggers: UserTriggerData[] | undefined, skipDeletes: boolean, activateTrigger: ActivateTriggerHook | null, logger: IndexingLogger): void {
+  if (!triggers) return;
 
-        adapter.runPrepared(INDEXING_SQL.INSERT_USER_TRIGGER, userTriggerToParams(path, trigger, sqlHash));
+  if (!skipDeletes) {
+    const names = execRows(adapter, INDEXING_SQL.SELECT_USER_TRIGGERS_FOR_PATH, [path], row => textValue(row[0]));
 
-        if (activateTrigger) {
-          try {
-            activateTrigger(trigger.trigger_name, trigger.activation_sql ?? trigger.trigger_sql);
-          } catch (error) {
-            logger.warn(`Failed to activate trigger "${trigger.trigger_name}" during indexing`, error);
-          }
-        }
-      }
-    },
-  }, logger);
+    for (const name of names) adapter.run(`DROP TRIGGER IF EXISTS ${quoteIdentifier(USER_TRIGGER_PREFIX + name)}`, []);
+    if (names.length) adapter.runPrepared(INDEXING_SQL.DELETE_USER_TRIGGERS, [path]);
+  }
+
+  for (const trigger of triggers) {
+    try {
+      assertTriggerAllowed(trigger.trigger_sql);
+      if (trigger.activation_sql) assertTriggerAllowed(trigger.activation_sql);
+      adapter.runPrepared(INDEXING_SQL.INSERT_USER_TRIGGER, userTriggerToParams(path, trigger));
+      activateTrigger?.(trigger.trigger_name, trigger.activation_sql ?? trigger.trigger_sql);
+    } catch (error) {
+      logger.warn(`Failed to register trigger "${trigger.trigger_name}" during indexing`, error);
+    }
+  }
 }

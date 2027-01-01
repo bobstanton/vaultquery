@@ -196,27 +196,11 @@ CREATE INDEX IF NOT EXISTS idx_user_functions_path ON _user_functions(path);
 CREATE INDEX IF NOT EXISTS idx_user_triggers_path ON _user_triggers(path);
 `;
 
-// Deduplication: remove duplicate rows before creating unique index (keeps row with lowest rowid)
-// Handles stale data from anchor_hash computation changes.
-const TASK_DEDUP = `
-DELETE FROM tasks WHERE rowid NOT IN (
-  SELECT MIN(rowid) FROM tasks WHERE COALESCE(block_id, anchor_hash) IS NOT NULL
-  GROUP BY path, COALESCE(block_id, anchor_hash)
-) AND COALESCE(block_id, anchor_hash) IS NOT NULL;
-`;
-
 const TASK_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_tasks_path ON tasks(path);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_due_date ON tasks(due_date);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_natural ON tasks(path, COALESCE(block_id, anchor_hash)) WHERE COALESCE(block_id, anchor_hash) IS NOT NULL;
-`;
-
-const HEADING_DEDUP = `
-DELETE FROM headings WHERE rowid NOT IN (
-  SELECT MIN(rowid) FROM headings WHERE COALESCE(block_id, anchor_hash) IS NOT NULL
-  GROUP BY path, COALESCE(block_id, anchor_hash)
-) AND COALESCE(block_id, anchor_hash) IS NOT NULL;
 `;
 
 const HEADING_INDEXES = `
@@ -244,14 +228,6 @@ CREATE INDEX IF NOT EXISTS idx_embeds_target_path ON embeds(embed_target_path);
 const TAG_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_tags_path ON tags(path);
 CREATE INDEX IF NOT EXISTS idx_tags_name ON tags(tag_name);
-`;
-
-// Deduplication: remove duplicate rows before creating unique index
-const LIST_ITEM_DEDUP = `
-DELETE FROM list_items WHERE rowid NOT IN (
-  SELECT MIN(rowid) FROM list_items WHERE COALESCE(block_id, anchor_hash) IS NOT NULL
-  GROUP BY path, COALESCE(block_id, anchor_hash)
-) AND COALESCE(block_id, anchor_hash) IS NOT NULL;
 `;
 
 const LIST_ITEM_INDEXES = `
@@ -286,13 +262,13 @@ export interface EnabledFeatures {
 export function getIndexesForFeatures(features: EnabledFeatures): string {
   let sql = CORE_INDEXES;
 
-  if (features.indexTasks) sql += TASK_DEDUP + TASK_INDEXES;
-  if (features.indexHeadings) sql += HEADING_DEDUP + HEADING_INDEXES;
+  if (features.indexTasks) sql += TASK_INDEXES;
+  if (features.indexHeadings) sql += HEADING_INDEXES;
   if (features.indexLinks) sql += LINK_INDEXES;
   if (features.indexUnresolvedLinks) sql += UNRESOLVED_LINK_INDEXES;
   if (features.indexEmbeds) sql += EMBED_INDEXES;
   if (features.indexTags) sql += TAG_INDEXES;
-  if (features.indexListItems) sql += LIST_ITEM_DEDUP + LIST_ITEM_INDEXES;
+  if (features.indexListItems) sql += LIST_ITEM_INDEXES;
   if (features.indexBlocks) sql += BLOCK_INDEXES;
   if (features.indexTables) sql += TABLE_CELL_INDEXES;
 
@@ -405,8 +381,7 @@ BEGIN
   FROM json_each(NEW.row_json), next_row_idx;
 
   -- Sync to file if triggers are enabled (handler registered)
-  -- Pass NULL for unused arg4 to match fixed arity
-  SELECT _vq_sync('add_table_row', NEW.path, COALESCE(NEW.table_index, 0), NEW.row_json, NULL);
+  SELECT _vq_sync('add_table_row', NEW.path, COALESCE(NEW.table_index, 0), NEW.row_json, NEW.row_index);
 
   -- Fire user triggers on _table_row_events (views don't support AFTER triggers)
   -- The cleanup trigger auto-deletes after user triggers fire
@@ -543,8 +518,8 @@ SELECT
     ELSE 6
   END AS priority_order,
   CASE WHEN t.status IN ('DONE', 'CANCELLED') THEN 1 ELSE 0 END AS is_complete,
-  CASE WHEN t.status NOT IN ('DONE', 'CANCELLED') AND t.due_date IS NOT NULL AND t.due_date < date('now') THEN 1 ELSE 0 END AS is_overdue,
-  CAST(julianday(t.due_date) - julianday(date('now')) AS INTEGER) AS days_until_due
+  CASE WHEN t.status NOT IN ('DONE', 'CANCELLED') AND t.due_date IS NOT NULL AND t.due_date < date('now', 'localtime') THEN 1 ELSE 0 END AS is_overdue,
+  CAST(julianday(t.due_date) - julianday(date('now', 'localtime')) AS INTEGER) AS days_until_due
 FROM tasks t;
 
 CREATE TRIGGER IF NOT EXISTS trg_tasks_view_insert
@@ -563,7 +538,7 @@ BEGIN
     NEW.due_date,
     NEW.scheduled_date,
     NEW.start_date,
-    COALESCE(NEW.created_date, date('now')),
+    COALESCE(NEW.created_date, date('now', 'localtime')),
     NEW.done_date,
     NEW.cancelled_date,
     NEW.recurrence,
@@ -719,6 +694,14 @@ BEGIN
       ELSE NEW.link_text
     END
   WHERE id = NEW.id;
+END;
+
+DROP TRIGGER IF EXISTS trg_table_cells_sync;
+CREATE TRIGGER trg_table_cells_sync
+AFTER UPDATE OF cell_value ON table_cells
+WHEN NEW.cell_value IS NOT OLD.cell_value
+BEGIN
+  SELECT _vq_sync('set_table_cell', NEW.path, NEW.table_index, NEW.row_index, json_object(NEW.column_name, NEW.cell_value));
 END;
 
 DROP TRIGGER IF EXISTS trg_table_cells_auto_type;

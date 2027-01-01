@@ -6,17 +6,19 @@ export interface LlmProviderPreset {
 
 export const CUSTOM_PRESET_URL = '';
 
+export const OLLAMA_PRESET = {
+  name: 'Ollama',
+  url: 'http://localhost:11434/v1',
+  model: 'qwen2.5-coder:7b'
+};
+
 const ENDPOINT_PRESETS: LlmProviderPreset[] = [
   {
     name: 'Kilo Free',
     url: 'https://api.kilo.ai/api/gateway/',
     model: 'kilo-auto/free'
   },
-  {
-    name: 'Ollama',
-    url: 'http://localhost:11434/v1',
-    model: 'qwen2.5-coder:7b'
-  }
+  OLLAMA_PRESET
 ];
 
 export function findPresetByUrl(url: string): LlmProviderPreset | undefined {

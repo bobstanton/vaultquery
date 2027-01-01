@@ -1,5 +1,6 @@
 import type { CliData, CliFlags } from 'obsidian';
 import type { VaultQueryPluginContext } from '../types/PluginContext';
+import { hasPreviewChanges } from './PreviewService';
 import { classifySqlBatch } from '../utils/SQLParsingUtils';
 import { formatResults } from '../utils/ResultExport';
 import type { ExportFormat } from '../utils/ResultExport';
@@ -60,6 +61,7 @@ async function runCliQuery(plugin: VaultQueryPluginContext, params: CliData): Pr
   }
 
   await plugin.indexingStateManager.waitForIndexingComplete();
+  await api.waitForInitialQueryReadiness();
 
   const batch = classifySqlBatch(sql);
 
@@ -73,6 +75,12 @@ async function runCliQuery(plugin: VaultQueryPluginContext, params: CliData): Pr
     }
 
     const preview = await api.previewQuery(sql, [], path);
+
+    if (!hasPreviewChanges(preview)) {
+      if (preview.planId) api.discardPreview(preview.planId);
+
+      return JSON.stringify({ applied: false, affectedPaths: [] }, null, 2);
+    }
 
     await plugin.indexingStateManager.waitForIndexingComplete();
     const affectedPaths = await api.applyPreview(preview);

@@ -1,3 +1,13 @@
+export async function openLocalResource(url: string, range?: string): Promise<Response> {
+  const { protocol, hostname, port, pathname, username, password } = new URL(url);
+  const bridge = (protocol === 'http:' || protocol === 'https:' || protocol === 'capacitor:') &&
+    hostname === 'localhost' && !port && pathname.startsWith('/_capacitor_file_/');
+
+  if (username || password || (protocol !== 'app:' && !bridge)) throw new Error('Expected a local file resource.');
+
+  return window.fetch(url, { redirect: 'error', headers: range ? { range } : undefined });
+}
+
 export interface ForwardReader {
   read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<number>;
   cancel(): Promise<void>;

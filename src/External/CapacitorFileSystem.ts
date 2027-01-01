@@ -1,5 +1,5 @@
 import { Platform } from 'obsidian';
-import { forwardReader } from '../utils/ForwardStream';
+import { forwardReader, openLocalResource } from '../utils/ForwardStream';
 import type { ExternalDirent } from './ExternalRootService';
 import type { ExternalFileHandle } from './ExternalRootService';
 import type { ExternalFileSystem } from './ExternalRootService';
@@ -36,8 +36,7 @@ export function capacitorFileSystem(): ExternalFileSystem | undefined {
   const convert = capacitor.convertFileSrc.bind(capacitor);
 
   const request = async (path: string): Promise<Response> => {
-    // Capacitor serves local files through its WebView; requestUrl cannot stream that transport.
-    const response = await window.fetch(convert(fileUrlPath(path)));
+    const response = await openLocalResource(convert(fileUrlPath(path)));
 
     if (!response.ok) throw new Error(`This file could not be read (${response.status}): ${path}`);
 

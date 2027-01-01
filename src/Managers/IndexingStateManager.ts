@@ -1,3 +1,4 @@
+import { isMarkdownPath } from '../utils/PathUtils';
 import { isDataFilePath } from '../Tabular/TabularTableOwnership';
 import { App, TFile, TFolder, Vault, normalizePath } from 'obsidian';
 import type { NoteChange } from '../Services/IndexingService';
@@ -60,7 +61,7 @@ export class IndexingStateManager {
   private invalidateSource(path: string): void {
     this.plugin.api?.invalidateFileSnapshots(path);
     if (isDataFilePath(path)) this.plugin.api?.invalidateDataFile(path, () => this.waitForIndexingComplete());
-    else if (/\.md$/.test(path)) this.plugin.api?.invalidateProviderDefinitions(path);
+    else if (isMarkdownPath(path)) this.plugin.api?.invalidateProviderDefinitions(path);
   }
 
   public queueIndexing(filePath: string): void {
@@ -237,7 +238,7 @@ export class IndexingStateManager {
   }
 
   public shouldProcessFile(file: TFile): boolean {
-    return !!this.plugin.api && (file.extension === 'md' || isDataFilePath(file.path) || this.plugin.api.shouldIndexOtherFile(file.path) || this.plugin.api.shouldIndexImage(file.path));
+    return !!this.plugin.api && (isMarkdownPath(file.path) || isDataFilePath(file.path) || this.plugin.api.shouldIndexOtherFile(file.path) || this.plugin.api.shouldIndexImage(file.path));
   }
 
   public async waitForIndexingComplete(maxWaitMs: number = 5000): Promise<void> {
@@ -301,7 +302,7 @@ export class IndexingStateManager {
     this.plugin.registerEvent(this.app.vault.on('modify', file => {
       if (this.disposed) return;
       this.forgetChange(file.path);
-      if (this.realtime && isVaultFile(file) && file.extension !== 'md' && this.shouldProcessFile(file)) this.queueIndexing(file.path);
+      if (this.realtime && isVaultFile(file) && !isMarkdownPath(file.path) && this.shouldProcessFile(file)) this.queueIndexing(file.path);
       else if (this.realtime) this.invalidateSource(file.path);
       else this.plugin.api?.invalidateFileSnapshots(file.path);
     }));
@@ -337,7 +338,7 @@ export class IndexingStateManager {
 
     this.plugin.registerEvent(this.app.vault.on('create', file => {
       if (!this.realtime || !isVaultFile(file)) return;
-      if (file.extension !== 'md') this.handleFileChanged(file);
+      if (!isMarkdownPath(file.path)) this.handleFileChanged(file);
       else this.markLinkTargetAvailable(file.path);
     }));
   }
@@ -347,7 +348,7 @@ export class IndexingStateManager {
   }
 
   private removeSource(path: string): void {
-    const markdown = /\.md$/.test(path);
+    const markdown = isMarkdownPath(path);
 
     if (markdown || isDataFilePath(path) || this.plugin.api?.hasOtherFileIndexEntry(path) || this.plugin.api?.hasImageIndexEntry(path)) {
       this.queueRemoval(path);
@@ -365,9 +366,9 @@ export class IndexingStateManager {
   private handleFileRename(file: TFile, oldPath: string, relocate = true): void {
     const eligible = this.shouldProcessFile(file);
 
-    if (file.extension === 'md') {
+    if (isMarkdownPath(file.path)) {
       this.markLinkTargetAvailable(file.path);
-      if (!/\.md$/.test(oldPath)) this.queueSourcesLinkingTo(oldPath);
+      if (!isMarkdownPath(oldPath)) this.queueSourcesLinkingTo(oldPath);
       if (relocate && this.plugin.api?.shouldIndexFile(file)) this.plugin.api.renameProviderDefinitions(oldPath, file.path);
     }
 

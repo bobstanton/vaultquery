@@ -1,3 +1,4 @@
+import { resultColumns } from '../utils/ResultFormatUtils';
 import { Menu, Notice } from 'obsidian';
 import type { App } from 'obsidian';
 import { EXPORT_FORMATS, exportChunks, type ResultFormatOptions } from '../utils/ResultExport';
@@ -25,10 +26,14 @@ const TARGET_LABELS: Record<ExportTargetKind, string> = {
   vault: 'Save to the vault as',
 };
 
+function displayOptions(rows: Record<string, unknown>[], options: ResultFormatOptions): ResultFormatOptions {
+  return { ...options, columns: options.columns ?? options.dataFileColumns ?? resultColumns(rows) };
+}
+
 function chunks(source: ExportSource, rows: Record<string, unknown>[], format: 'md' | 'csv' | 'json'): () => Iterable<string> {
   const columns = source.readColumns?.();
 
-  return () => exportChunks(rows, format, { columns, dataFileColumns: source.dataFileColumns });
+  return () => exportChunks(rows, format, displayOptions(rows, { columns, dataFileColumns: source.dataFileColumns }));
 }
 
 function describe(rows: number, format: 'md' | 'csv' | 'json'): string {
@@ -61,7 +66,7 @@ export function showExportMenu(event: MouseEvent, source: ExportSource): void {
 }
 
 export async function copyResults(rows: Record<string, unknown>[], format: 'md' | 'csv' | 'json', options: ResultFormatOptions, limitBytes = exportCapabilities().clipboardLimitBytes): Promise<void> {
-  const body = buildCapped(exportChunks(rows, format, options), limitBytes);
+  const body = buildCapped(exportChunks(rows, format, displayOptions(rows, options)), limitBytes);
 
   if (body === undefined) throw new Error(`Too large to copy (over ${Math.round(limitBytes / 1024).toLocaleString()} KB). Save it to a file instead.`);
 

@@ -162,7 +162,7 @@ for await (const rows of api.iterateQueryBatches(
 
 - Cancel with `controller.abort()`. `AbortError` can arrive after the current read finishes. Unloading VaultQuery cancels active iterations. Call `return()` when ending manual iteration early.
 - On `QueryIterationInvalidatedError`, discard partial results and retry. Indexing, saving or other database changes can interrupt a read.
-- `snapshot: true` buffers all rows before the first batch so subsequent changes cannot interrupt delivery. `onSnapshotRead` runs after preparation, before the read.
+- `snapshot: true` buffers all rows before the first batch. Later changes cannot interrupt delivery. `onSnapshotRead` runs after preparation, before the read.
 - With a snapshot, pass `snapshotTimings` to collect milliseconds in `templateMs`, `prepareMs`, `mirrorSyncMs`, `providerReadyMs`, `databaseMs`, `workerQueueMs` and `workerSqlMs`.
 
 ### Binary values
@@ -180,7 +180,7 @@ for await (const rows of api.iterateQueryBatches(
 > [!important] Requirements
 > Set **Indexing mode** to **Real-time (as notes change)** and turn on **Settings > VaultQuery > Changes and automation > Write permissions > Enable write operations**.
 
-Use `await api.previewQuery(sql, params?, noteSource?)` for `INSERT`, `UPDATE` and `DELETE` on notes, CSV and JSON records, other files and attached databases. `DELETE FROM notes` also requires **Allow file deletion**.
+Use `await api.previewQuery(sql, params?, noteSource?)` for `INSERT`, `UPDATE` and `DELETE` on notes, CSV and JSON records, other files and attached databases. `DELETE FROM notes` and `DELETE FROM other_files` also require **Allow file deletion**.
 
 <!-- site: See [how writes work](https://docs.vaultquery.md/concepts/writing/) for more details. -->
 
@@ -356,7 +356,7 @@ With separate storage, shared definitions must agree on both settings. Their tab
 
 ### Registering shared tables
 
-Use a unique provider ID, block language and table name. The [Wikipedia provider](https://github.com/bobstanton/places-wikipedia/blob/main/src/WikipediaProvider.ts) includes `search_id` in its primary key so a refresh replaces only one search's articles. See [its registration](https://github.com/bobstanton/places-wikipedia/blob/main/src/main.ts) for the plugin lifecycle.
+Use a unique provider ID, block language and table name. The [Wikipedia provider](https://github.com/bobstanton/places-wikipedia/blob/main/src/WikipediaProvider.ts) includes `search_id` in its primary key. A refresh replaces only one search's articles. See [its registration](https://github.com/bobstanton/places-wikipedia/blob/main/src/main.ts) for the plugin lifecycle.
 
 This example uses the same pattern for branch rosters. Each `branch-roster` block starts with a branch ID followed by one name per line.
 
@@ -536,7 +536,7 @@ VaultQuery checks references at the end of the refresh. Return tables in either 
 
 `definitionBlock.parse(source, context)` receives `path`, `blockIndex` and `blockHash`. Return an `id` unique within the provider and a serializable `request` containing every input that affects the rows. Keep IDs, requested tables and inputs stable across restarts to reuse snapshots.
 
-- Set `definitionBlock.noteParameters: true` to use `context.resolveNoteText`. Lazy definition tables can read note-scoped values such as `{parameter.viewWest}`. Supply a fallback until the value is available. Changes resolve on the next read.
+- Set `definitionBlock.noteParameters: true` to use `context.resolveNoteText`. Lazy definition tables can read note-scoped values such as `{parameter.viewWest}`. Declared controls supply their coerced values, including defaults, to both remote definitions and SQL. Supply a fallback until the declaration is available. Changes resolve on the next read.
 - VaultQuery resolves top-level `id` and `storageName` before parsing when note parameters are enabled. Remote CSV and JSON also support placeholders in `table`. Query parameters cannot set identifiers.
 - `id: "{this.title}"` turns `New Hampshire` into `new_hampshire`. A leading digit adds an `n_` prefix. Literal IDs keep their spelling. Use a fixed ID to retain the definition across renames.
 - Use `definitionBlock.completions` for key and value suggestions, `apply` for insertion text and `multiValueKeys` for keys that accept multiple values.

@@ -1,7 +1,7 @@
 import { ContentLocationService } from '../Services/ContentLocationService';
-import type { TaskRow, HeadingRow, ListItemRow, TableCellRow, LocatedRange, Range, InsertionPoint } from '../Services/ContentLocationService';
+import type { TaskRow, HeadingRow, ListItemRow, LocatedRange, Range, InsertionPoint } from '../Services/ContentLocationService';
 
-export type { TaskRow, HeadingRow, ListItemRow, TableCellRow, LocatedRange };
+export type { TaskRow, HeadingRow, ListItemRow, LocatedRange };
 
 export const INSERT_NEW_LINE = -1;
 
@@ -21,6 +21,7 @@ export interface TableRowGroup {
   line_number?: number | null;
   header: string[];
   rows: Array<Record<string, string>>;
+  indexedRows: Array<Record<string, string>>;
 }
 
 export interface EntityPlannerContext {
@@ -40,7 +41,7 @@ export interface LineEntityPlannerOptions<T extends { line_number?: number | nul
   insertNewReason: string;
   updateReason: string;
   deleteReason: string;
-  locate: (row: T) => LocatedRange;
+  locate: (row: T, deleting: boolean) => LocatedRange;
   missingMessage: (row: T, action: string, reason: string) => string;
   emit: (row: T, existing?: string) => string;
   findNewInsertionPoint: () => InsertionPoint;
@@ -94,7 +95,7 @@ export function planLineEntityEdits<T extends { line_number?: number | null; sta
       continue;
     }
 
-    const loc = options.locate(row);
+    const loc = options.locate(row, false);
 
     if (loc.kind === "miss") {
       warnings.push(options.missingMessage(row, '', loc.reason));
@@ -102,7 +103,9 @@ export function planLineEntityEdits<T extends { line_number?: number | null; sta
     }
 
     const existing = ctx.content.slice(loc.range.start, loc.range.end);
-    const next = options.emit(row, existing);
+    const following = row.block_id && ctx.content.slice(loc.range.end).match(/^\r?\n([^\r\n]*)/);
+    const separate = following && ContentLocationService.standaloneBlockId(following[1]) === row.block_id;
+    const next = options.emit(separate ? { ...row, block_id: null } : row, existing);
 
     if (next !== existing) {
       edits.push({ type: "replaceRange", path: ctx.path, range: loc.range, text: next, reason: options.updateReason });
@@ -125,7 +128,7 @@ export function planLineEntityEdits<T extends { line_number?: number | null; sta
   }
 
   for (const row of rowsToDelete) {
-    const loc = options.locate(row);
+    const loc = options.locate(row, true);
 
     if (loc.kind === "miss") {
       warnings.push(options.missingMessage(row, ' to delete', loc.reason));
@@ -147,15 +150,7 @@ export function planLineEntityEdits<T extends { line_number?: number | null; sta
 }
 
 export function getBlockIdSuffix(blockId?: string | null, existing?: string): string {
-  if (blockId) {
-    return ` ^${blockId}`;
-  }
+  const id = blockId ?? (existing && ContentLocationService.extractBlockId([existing], 0));
 
-  const blockIdMatch = existing?.match(/\s+\^([\w-]+)\s*$/);
-
-  if (blockIdMatch) {
-    return ` ^${blockIdMatch[1]}`;
-  }
-
-  return '';
+  return id ? ` ^${id}` : '';
 }

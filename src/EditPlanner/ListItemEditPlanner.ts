@@ -17,7 +17,7 @@ export class ListItemEditPlanner {
       insertNewReason: 'insert new list items',
       updateReason: 'update list item',
       deleteReason: 'delete list item',
-      locate: row => this.contentLocationService.locateListItem(ctx.content, row),
+      locate: (row, deleting) => this.contentLocationService.locateListItem(ctx.content, row, deleting),
       missingMessage: (row, action, reason) => `${ctx.path}: list item "${row.content?.substring(0, 30)}..."${action} - ${reason}`,
       emit: (row, existing) => this.emitListItemLine(row, existing),
       findNewInsertionPoint: () => ContentLocationService.findEndInsertionPoint(ctx.content),

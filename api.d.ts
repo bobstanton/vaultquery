@@ -76,8 +76,7 @@ interface JsonFormat {
 }
 type TabularFormat = CsvFormat | JsonFormat;
 type DataFileFormat = TabularFormat['kind'];
-declare const TABULAR_COLUMN_TYPES: readonly ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"];
-type TabularColumnType = typeof TABULAR_COLUMN_TYPES[number];
+type TabularColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON';
 interface TabularColumn {
     readonly name: string;
     readonly type: TabularColumnType;
@@ -277,54 +276,6 @@ interface IndexedProviderDefinitionBlock {
     blockHash: string;
 }
 
-type Row = Record<string, unknown>;
-type SqlAndParams = {
-    sql: string;
-    params?: SqlParameter[];
-};
-type PreviewResult = {
-    op: "insert" | "update" | "delete" | "multi";
-    table: string;
-    pkCols: string[];
-    ids: unknown[][];
-    rowids?: number[];
-    before: Row[];
-    after: Row[];
-    sqlToApply: SqlAndParams[];
-    multiResults?: PreviewResult[];
-    planId?: string;
-    dataFileColumns?: readonly string[];
-};
-
-declare const DATA_FILE_STATUSES: readonly ["ready", "unvalidated", "unavailable"];
-interface IndexedDataFile {
-    readonly path: string;
-    readonly relationName: string | null;
-    readonly columns: readonly TabularColumn[];
-    readonly revision: string;
-    readonly mtime: number;
-    readonly sourceBytes: number;
-    readonly format: TabularFormat | null;
-    readonly status: typeof DATA_FILE_STATUSES[number];
-    readonly error: string | null;
-}
-
-type ExternalRefreshMode = 'watch' | 'interval' | 'manual';
-interface ExternalRoot {
-    path: string;
-    extensions: string[];
-    refresh?: ExternalRefreshMode;
-    refreshMinutes?: number;
-}
-type ExternalRootState = 'ready' | 'missing' | 'unreadable' | 'inside-vault' | 'unsupported-platform' | 'invalid';
-interface ResolvedExternalRoot extends ExternalRoot {
-    refresh: ExternalRefreshMode;
-    refreshMinutes: number;
-    state: ExternalRootState;
-    error: string | null;
-}
-declare function retainsRows(state: ExternalRootState): boolean;
-
 type NoteSource = string | TFile;
 
 interface IndexingProgress {
@@ -351,6 +302,53 @@ interface IndexingStats {
     details: string;
   }>;
 }
+
+type Row = Record<string, unknown>;
+type SqlAndParams = {
+    sql: string;
+    params?: SqlParameter[];
+};
+type PreviewResult = {
+    op: "insert" | "update" | "delete" | "multi";
+    table: string;
+    pkCols: string[];
+    ids: unknown[][];
+    rowids?: number[];
+    before: Row[];
+    after: Row[];
+    sqlToApply: SqlAndParams[];
+    multiResults?: PreviewResult[];
+    planId?: string;
+    dataFileColumns?: readonly string[];
+};
+
+interface IndexedDataFile {
+    readonly path: string;
+    readonly relationName: string | null;
+    readonly columns: readonly TabularColumn[];
+    readonly revision: string;
+    readonly mtime: number;
+    readonly sourceBytes: number;
+    readonly format: TabularFormat | null;
+    readonly status: 'ready' | 'unvalidated' | 'unavailable';
+    readonly error: string | null;
+}
+
+type ExternalRefreshMode = 'watch' | 'interval' | 'manual';
+interface ExternalRoot {
+    path: string;
+    extensions: string[];
+    refresh?: ExternalRefreshMode;
+    refreshMinutes?: number;
+}
+type ExternalRootState = 'ready' | 'missing' | 'unreadable' | 'inside-vault' | 'unsupported-platform' | 'invalid';
+interface ResolvedExternalRoot extends ExternalRoot {
+    refresh: ExternalRefreshMode;
+    refreshMinutes: number;
+    state: ExternalRootState;
+    error: string | null;
+}
+declare function retainsRows(state: ExternalRootState): boolean;
 
 interface SnapshotTimings {
     templateMs?: number;
@@ -804,13 +802,13 @@ interface IVaultQueryAPI {
 declare const PROVIDER_WAIT_CEILING_MS = 30000;
 declare function isProviderTableArriving(status: TableProviderStatus | undefined, waitedMs: number): boolean;
 declare class ProviderSnapshotUnavailableError extends Error {
-    readonly tableName?: string | undefined;
+    readonly tableName?: string;
     providerWait?: {
         tableName: string;
         timeoutMs: number;
         status: TableProviderStatus;
     };
-    constructor(message: string, tableName?: string | undefined);
+    constructor(message: string, tableName?: string);
 }
 
 /**
@@ -919,9 +917,9 @@ declare class FileWriteApplyError extends Error {
     readonly completedPaths: string[];
     readonly unknownPaths: string[];
     readonly untouchedPaths: string[];
-    readonly failedPath?: string | undefined;
     readonly code = "FILE_WRITE_APPLY_FAILED";
-    constructor(message: string, phase: FileWritePhase, completedPaths: string[], unknownPaths: string[], untouchedPaths: string[], failedPath?: string | undefined);
+    readonly failedPath?: string;
+    constructor(message: string, phase: FileWritePhase, completedPaths: string[], unknownPaths: string[], untouchedPaths: string[], failedPath?: string);
 }
 
 interface VaultQueryPlugin {

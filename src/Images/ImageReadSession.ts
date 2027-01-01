@@ -1,4 +1,4 @@
-import { forwardReader } from '../utils/ForwardStream';
+import { forwardReader, openLocalResource } from '../utils/ForwardStream';
 import type { ForwardReader } from '../utils/ForwardStream';
 import type { ImageReadSource } from './ImageMetadataReader';
 
@@ -110,9 +110,8 @@ function responseReader(url: string, path: string, size: number): ForwardReader 
       if (!reader || position >= end) {
         await cancel();
 
-        // These are local app: URLs. requestUrl does not support that protocol or streaming.
-        const response = await window.fetch(url, position === 0 && length >= size ? undefined
-          : { headers: { range: `bytes=${position}-${position + length - 1}` } });
+        const range = position === 0 && length >= size ? undefined : `bytes=${position}-${position + length - 1}`;
+        const response = await openLocalResource(url, range);
 
         if (!response.ok) {
           await response.body?.cancel();

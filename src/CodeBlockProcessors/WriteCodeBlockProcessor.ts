@@ -1,5 +1,8 @@
+import type { ParameterScope } from '../Parameters/ParameterTypes';
+import { referencesAny, referencesRoot } from '../Parameters/ParameterOptions';
+import { parameterControlsOptions } from '../Parameters/ParameterDefinitions';
 import { processQueryBlock } from './QueryBlockLifecycle';
-import { App, MarkdownPostProcessorContext, MarkdownRenderChild, setIcon } from 'obsidian';
+import { App, MarkdownPostProcessorContext, MarkdownRenderChild, parseYaml, setIcon } from 'obsidian';
 import { getErrorMessage } from '../utils/ErrorMessages';
 import { createLoadingIndicator } from '../utils/IndexingUtils';
 import { parseQueryBlock } from '../utils/QueryParsingUtils';
@@ -24,6 +27,7 @@ interface PreviewLifecycle {
 }
 
 export class WriteCodeBlockProcessor {
+  private readonly scopes = new WeakMap<HTMLElement, Promise<ParameterScope>>();
   private renderGuard = new RenderVersionGuard();
   private previewLifecycles = new WeakMap<HTMLElement, PreviewLifecycle>();
 
@@ -35,7 +39,7 @@ export class WriteCodeBlockProcessor {
       app: this.app,
       plugin: this.plugin,
       prepare: container => {
-        const parsed = parseQueryBlock(source, 'vaultquery-write');
+        const parsed = parseQueryBlock(source, 'vaultquery-write', parseYaml);
 
         if (!parsed.query) {
           container.createDiv({
@@ -85,6 +89,34 @@ export class WriteCodeBlockProcessor {
     BaseRenderer.renderSqlCodeBlock(this.app, queryEl, query);
   }
 
+  private async openScope(container: HTMLElement, parsed: ParsedQuery, ctx: MarkdownPostProcessorContext) {
+    const owner = new MarkdownRenderChild(container);
+
+    ctx.addChild(owner);
+    const scope = await this.plugin.parameters.openScope({
+      sourcePath: ctx.sourcePath, owner, declarations: parsed.parameters, order: ctx.getSectionInfo?.(container)?.lineStart
+    });
+
+    if (parsed.parameters !== undefined && container.parentElement) {
+      const host = createDiv({ cls: 'vaultquery-params-host' });
+
+      container.parentElement.insertBefore(host, container);
+      scope.renderControls(host, parameterControlsOptions(parsed.output?.options?.queryparameterslayout, parsed.output?.options?.queryparameterscollapsed));
+      owner.register(() => host.remove());
+    }
+
+    scope.onChange(change => {
+      if (!referencesAny(parsed.query, 'parameter', change.names)) return;
+      const plan = this.previewLifecycles.get(container);
+
+      if (plan) this.plugin.api?.discardPreview(plan.planId);
+      container.empty();
+      void this.processWriteBlockInContainer(container, parsed, ctx);
+    });
+
+    return scope;
+  }
+
   private async processWriteBlockInContainer(container: HTMLElement, parsed: ParsedQuery, ctx: MarkdownPostProcessorContext, planNotice?: string): Promise<void> {
     const api = this.plugin.api;
 
@@ -114,7 +146,12 @@ export class WriteCodeBlockProcessor {
     const loading = createLoadingIndicator(writeContainer, 'Generating preview...');
 
     try {
-      currentPreviewResult = await api.previewQuery(parsed.query, [], ctx.sourcePath);
+      if (parsed.parameters !== undefined || referencesRoot(parsed.query, 'parameter')) {
+        const scope = this.scopes.get(container) ?? this.openScope(container, parsed, ctx);
+
+        this.scopes.set(container, scope);
+        currentPreviewResult = await api.previewQuery(parsed.query, [], ctx.sourcePath, false, await scope);
+      } else currentPreviewResult = await api.previewQuery(parsed.query, [], ctx.sourcePath);
       const planId = currentPreviewResult.planId;
 
       if (!this.renderGuard.isCurrent(container, renderVersion)) {
@@ -141,6 +178,7 @@ export class WriteCodeBlockProcessor {
         parsed: parsed,
         openFile: createOpenFileHandler(this.app, ctx.sourcePath),
         onApply: async () => {
+          if (!this.renderGuard.isCurrent(container, renderVersion)) return;
           const recoverStale = planId ? async () => {
             if (!this.renderGuard.isCurrent(container, renderVersion)) return;
 

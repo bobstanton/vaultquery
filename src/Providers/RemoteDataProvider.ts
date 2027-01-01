@@ -317,6 +317,7 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
       const limits = dataFileParseLimits(settings.dataFileMaxSizeMiB);
       const maxBytes = limits.maxFileBytes;
       const previous = context.existingSnapshots?.find(snapshot => snapshot.table === table);
+      const parseOptions = { rowProperty: request.rowProperty, emptyColumns: previous?.columns ?? [], rejectErrorDocument: true };
       const customHeaders = request.getHeaders?.();
       const headers = { ...customHeaders };
       const post = request.method === 'POST';
@@ -338,7 +339,7 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
 
             return response.bytes;
           };
-          const document = await downloadRemotePages(url, request.paging, format, table, limits, fetchPage, { rowProperty: request.rowProperty, emptyColumns: previous?.columns ?? [] }, context.signal);
+          const document = await downloadRemotePages(url, request.paging, format, table, limits, fetchPage, parseOptions, context.signal);
           const asOf = Date.now();
           const metadata = { table, asOf, validatedAt: asOf, expiresAt: asOf + cacheDurationMs };
           const revision = await sha256HexOfText(document.source);
@@ -376,11 +377,7 @@ export function createRemoteDataProvider(format: DataFileFormat, settings: Pick<
         if (!hasRemoteDocument(response.status)) throw new Error(`Remote ${label} request returned HTTP ${response.status}.`);
         rejectWrongDocument(response.bytes, format);
 
-        const document = decodeDataFileBytes(response.bytes, table, format, limits, { rowProperty: request.rowProperty, emptyColumns: previous?.columns ?? [] });
-
-        if (document.format.kind === 'json' && document.format.single && !request.rowProperty && document.columns.length === 1 && /^errors?$/.test(document.columns[0].name)) {
-          throw new Error('The endpoint returned a JSON error document.');
-        }
+        const document = decodeDataFileBytes(response.bytes, table, format, limits, parseOptions);
 
         const revision = await sha256Hex(response.bytes);
 

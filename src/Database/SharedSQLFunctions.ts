@@ -14,6 +14,15 @@ function regexText(value: unknown): string | null {
 }
 
 export class SharedSQLFunctions {
+  static registerPortable(db: Database): void {
+    this.registerRegexFunctions(db);
+    this.registerPropertyFunctions(db);
+    this.registerMeasurementFunctions(db);
+    this.registerDateFunctions(db);
+    this.registerPathFunctions(db);
+    this.registerGeoFunctions(db);
+  }
+
   protected static registerMeasurementFunctions(db: Database): void {
     db.create_function('parse_number', (value: unknown) => parseNumber(value));
     db.create_function('convert_distance', (value: unknown, targetUnit: unknown) => convertDistance(value, targetUnit));

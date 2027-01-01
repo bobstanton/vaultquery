@@ -1,3 +1,4 @@
+import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
 import { expandRadiusFilters } from './GeoRadius';
 import type { ProviderImage } from '../Providers/ProviderStorage';
 import { stageAttachedWrite } from './AttachedWrites';
@@ -12,21 +13,21 @@ import { OtherFileDatabaseOperations } from '../OtherFiles/OtherFileDatabaseOper
 import { ImageDatabaseOperations } from '../Images/ImageDatabaseOperations';
 import { DataFileDatabaseOperations } from '../Tabular/TabularDatabaseOperations';
 import { ProviderSnapshotOperations } from '../Providers/ProviderSnapshotOperations';
-import { extractSqlFunctionCalls, extractSqlReferencedTables, sqlUpdatesColumn } from '../utils/SQLParsingUtils';
+import { extractSqlFunctionCalls, extractSqlReferencedTables } from '../utils/SQLParsingUtils';
 import type { Database, QueryExecResult, Statement, SqlJsStatic } from 'sql.js';
 import { App } from 'obsidian';
 import { getDatabasePath } from '../Settings/Settings';
 import type { WasmSettings } from '../Settings/Settings';
 import { PreviewService } from '../Services/PreviewService';
 import type { EnabledFeatures } from './DatabaseSchema';
-import { createSchema as createSchemaCore, createIndexes as createIndexesCore, runPragmaStatements as runPragmaStatementsCore, MatRefreshSqlCache } from './SchemaOperations';
+import { initializeDatabase, createIndexes as createIndexesCore, MatRefreshSqlCache } from './SchemaOperations';
 import type { IndexCreationState } from './SchemaOperations';
 import { StatementCache } from './StatementCache';
 import { DatabaseLock, runBatchIndexing, readUserViews, readUserFunctions, readUserTriggers } from './DatabaseCore';
 import type { UserViewRow, UserFunctionRow, UserTriggerRow } from './DatabaseCore';
-import { INDEXING_SQL, PREPARED_STATEMENT_CACHE_LIMIT, MAX_ROWS_PER_INSERT_BATCH } from './IndexingQueries';
+import { INDEXING_SQL, userTriggerToParams, PREPARED_STATEMENT_CACHE_LIMIT, MAX_ROWS_PER_INSERT_BATCH } from './IndexingQueries';
 import { tryClearIndex, tryInsertRebuildBatch } from './RebuildBatch';
-import { installUserView, insertNoteCore, replaceTasksCore, replaceHeadingsCore, replaceListItemsCore, replacePropertiesCore, replaceUserFunctionsCore, replaceUserTriggersCore, performIndexingOperationsCore } from './IndexingOperations';
+import { installUserView, replacePropertiesCore, performIndexingOperationsCore } from './IndexingOperations';
 import type { IndexBatchMode, IndexingDbAdapter } from './IndexingOperations';
 import { CustomSQLFunctions } from './CustomSQLFunctions';
 import { DatabaseSchemaManager } from './DatabaseSchemaManager';
@@ -37,13 +38,13 @@ import { queryStatementRows, queryStatementValues, runMultiRowInsertBatches, run
 import { batchDeleteRowsByIds } from './BatchDelete';
 import { getErrorMessage, ERROR_MESSAGES } from '../utils/ErrorMessages';
 import { hashString } from '../utils/StringUtils';
-import { createUserSqlFunction } from '../utils/UserFunctionEvaluator';
+import { setUserSqlFunction, type RegisteredSqlFunction } from '../utils/UserFunctionEvaluator';
 import type { TriggerFunctions } from '../Triggers';
-import type { IndexNoteData, NoteRecord } from '../types';
-import type { PreviewResult } from '../Services/PreviewService';
+import type { IndexNoteData } from '../types';
+import type { MarkdownPreview, PreparedDml, PreviewResult } from '../Services/PreviewService';
 import { logger as rootLogger } from '../utils/logger';
 import { elapsedMs } from '../utils/LoadTiming';
-import { activateUserTrigger, dropUserTriggers, USER_TRIGGER_PREFIX } from './TriggerActivation';
+import { activateUserTrigger, assertTriggerAllowed, dropUserTriggers, installIndexUpdateSync, USER_TRIGGER_PREFIX } from './TriggerActivation';
 import { sqlSyntaxError, withReadOnlyQuery } from './ReadOnlyQuery';
 import { QueryBatchCursors, iterateQueryCursor, throwIfQueryAborted, queryChangesDatabase } from './QueryIteration';
 import type { QueryIterationOptions } from './QueryIteration';
@@ -67,7 +68,6 @@ export interface QueryMirrorSnapshot {
 
 type DatabaseWrite =
   | { kind: 'run'; sql: string; params?: SqlParameter[] }
-  | { kind: 'indexNote'; data: IndexNoteData }
   | { kind: 'indexBatch'; data: IndexNoteData[]; mode: IndexBatchMode };
 
 type WriteObserver = <T>(write: DatabaseWrite, execute: () => Promise<T>) => Promise<T>;
@@ -95,8 +95,7 @@ export class VaultDatabase {
   private readonly transferLock = new DatabaseLock();
   private indexState: IndexCreationState = { indexesCreated: false, enabledFeatures: null };
 
-  private registeredFunctionHashes = new Map<string, string>();
-  private registeredFunctionSources = new Map<string, string>();
+  private readonly registeredFunctions = new Map<string, RegisteredSqlFunction>();
   private matRefreshSqlCache = new MatRefreshSqlCache();
   private exportGeneration = 0;
   private readonly queryCursors = new QueryBatchCursors(() => this.db);
@@ -109,7 +108,7 @@ export class VaultDatabase {
     this.fileAdapter = fileAdapter;
     this.databasePath = databasePath;
     this.configDir = configDir;
-    this.previewService = new PreviewService(db);
+    this.previewService = new PreviewService(db, true);
     this.schema = new DatabaseSchemaManager(db, () => this.queryCursors.invalidate());
     this.schema.onPropertiesViewRebuilt = () => this.invalidatePropertiesMatRefreshSql();
     this.triggerFunctions = triggerFunctions;
@@ -130,10 +129,7 @@ export class VaultDatabase {
 
     const instance = new VaultDatabase(app, db, fileAdapter, actualDatabasePath, configDir, triggerFunctions, sqlJs);
 
-    dropUserTriggers(db);
-    instance.runPragmaStatements();
-    CustomSQLFunctions.register(db, app);
-    instance.createSchema();
+    initializeDatabase(db, () => CustomSQLFunctions.register(db, app));
 
     return instance;
   }
@@ -177,10 +173,7 @@ export class VaultDatabase {
     const openedAt = performance.now();
     const instance = new VaultDatabase(app, db, fileAdapter, actualDatabasePath, configDir, triggerFunctions, sqlJs);
 
-    dropUserTriggers(db);
-    instance.runPragmaStatements();
-    CustomSQLFunctions.register(db, app);
-    instance.createSchema();
+    initializeDatabase(db, () => CustomSQLFunctions.register(db, app));
 
     instance.db.run('PRAGMA optimize');
     logger.debug('Database open phases', { wasmReadMs: elapsedMs(startedAt, wasmReadAt), wasmInitMs: elapsedMs(wasmReadAt, wasmInitAt),
@@ -235,12 +228,19 @@ export class VaultDatabase {
     }
   }
 
-  private runPragmaStatements(): void {
-    runPragmaStatementsCore(this.db);
-  }
+  public async acquireDatabaseLock(images?: ProviderImage[]): Promise<() => void> {
+    const release = await this.dbLock.acquire();
 
-  public acquireDatabaseLock(): Promise<() => void> {
-    return this.dbLock.acquire();
+    try {
+      if (images) await this.attachments.prepare(this.db, this.sqlite, images);
+
+      return release;
+    }
+    catch (error) {
+      release();
+
+      throw error;
+    }
   }
 
   private exportWithRuntimeState(): Uint8Array {
@@ -282,12 +282,12 @@ export class VaultDatabase {
     }
   }
 
-  public async withOtherFileIndex<T>(work: (operations: OtherFileDatabaseOperations) => T): Promise<T> {
-    return this.withLockedOperations(() => work(new OtherFileDatabaseOperations(this.db, () => this.cleanupPreparedStatements())));
+  public async withOtherFileIndex<T>(work: (operations: OtherFileDatabaseOperations) => T, images?: ProviderImage[]): Promise<T> {
+    return this.withLockedOperations(() => work(new OtherFileDatabaseOperations(this.db, () => this.cleanupPreparedStatements())), images);
   }
 
-  public async withImageIndex<T>(work: (operations: ImageDatabaseOperations) => T): Promise<T> {
-    return this.withLockedOperations(() => work(new ImageDatabaseOperations(this.db, () => this.cleanupPreparedStatements())));
+  public async withImageIndex<T>(work: (operations: ImageDatabaseOperations) => T, images?: ProviderImage[]): Promise<T> {
+    return this.withLockedOperations(() => work(new ImageDatabaseOperations(this.db, () => this.cleanupPreparedStatements())), images);
   }
 
   public async hasProviderSnapshots(): Promise<boolean> {
@@ -339,16 +339,16 @@ export class VaultDatabase {
     return this.withLockedOperations(() => work(new ProviderSnapshotOperations(this.db, () => this.cleanupPreparedStatements())));
   }
 
-  public async withCsvOperations<T>(work: (operations: DataFileDatabaseOperations) => T): Promise<T> {
+  public async withCsvOperations<T>(work: (operations: DataFileDatabaseOperations) => T, images?: ProviderImage[]): Promise<T> {
     return this.withLockedOperations(() => {
       this.csvOperations ??= new DataFileDatabaseOperations(this.db, () => this.cleanupPreparedStatements());
 
       return work(this.csvOperations);
-    });
+    }, images);
   }
 
-  private async withLockedOperations<T>(work: () => T): Promise<T> {
-    const release = await this.acquireDatabaseLock();
+  private async withLockedOperations<T>(work: () => T, images?: ProviderImage[]): Promise<T> {
+    const release = await this.acquireDatabaseLock(images);
 
     try {
       return work();
@@ -358,7 +358,7 @@ export class VaultDatabase {
     }
   }
 
-  public async stageCsvWrites(path: string, sql: string, params: unknown[] = []): Promise<{ preview: PreviewResult; rows: TabularValue[][] }> {
+  public async stageCsvWrites(path: string, sql: string, params: unknown[] = [], images?: ProviderImage[]): Promise<{ preview: PreviewResult; rows: TabularValue[][] }> {
     return this.withCsvOperations(operations => {
       if (sql.includes('\0') || params.some(value => typeof value === 'string' && value.includes('\0'))) {
         throw new Error('NUL characters are not supported in CSV write SQL or parameter values.');
@@ -368,11 +368,11 @@ export class VaultDatabase {
       const stage = () => operations.stageWrites(path, sql, statement => this.previewService.previewDmlFromSql(statement, params));
 
       return this.triggerFunctions.withReadOnlyExecution(stage);
-    });
+    }, images);
   }
 
   private assertPreparedWriteFunctions(sql: string): void {
-    const userFunctions = new Set(Array.from(this.registeredFunctionSources.keys(), name => name.toLowerCase()));
+    const userFunctions = new Set(Array.from(this.registeredFunctions.keys(), name => name.toLowerCase()));
     const pending = [sql];
     const visited = new Set<string>();
     const views = this.db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = ? COLLATE NOCASE UNION ALL SELECT sql FROM sqlite_temp_schema WHERE type = 'view' AND name = ? COLLATE NOCASE");
@@ -412,21 +412,21 @@ export class VaultDatabase {
     }
   }
 
-  public async stageImageWrites(sql: string, params: import('./QueryValues').SqlParameter[]) {
+  public async stageImageWrites(sql: string, params: import('./QueryValues').SqlParameter[], images?: ProviderImage[]) {
     return this.withImageIndex(operations => {
       this.assertPreparedWriteFunctions(sql);
 
       return this.triggerFunctions.withReadOnlyExecution(() => operations.stageWrites(sql, params));
-    });
+    }, images);
   }
 
-  public async stageOtherFileWrites(sql: string, params: unknown[], limits: import('../OtherFiles/OtherFileWriteStaging').OtherFileStageLimits) {
+  public async stageOtherFileWrites(sql: string, params: unknown[], limits: import('../OtherFiles/OtherFileWriteStaging').OtherFileStageLimits, images?: ProviderImage[]) {
     return this.withOtherFileIndex(operations => {
       this.assertPreparedWriteFunctions(sql);
       const stage = () => operations.stageWrites(sql, params, limits);
 
       return this.triggerFunctions.withReadOnlyExecution(stage);
-    });
+    }, images);
   }
 
   /**
@@ -435,9 +435,9 @@ export class VaultDatabase {
    * Nested calls are NOT supported: `fn` must not call `withTx` again (it would
    * deadlock on the lock).
    */
-  public async withTx<T>(fn: () => T | Promise<T>): Promise<T> {
+  public async withTx<T>(fn: () => T | Promise<T>, images?: ProviderImage[]): Promise<T> {
     return runDatabaseTransaction({
-      acquireLock: () => this.acquireDatabaseLock(),
+      acquireLock: () => this.acquireDatabaseLock(images),
       beforeBegin: () => this.queryCursors.invalidate(),
       execute: sql => { this.db.run(sql); },
       onRollbackError: error => logger.error('Transaction rollback failed - database may be in inconsistent state', error),
@@ -458,58 +458,30 @@ export class VaultDatabase {
     this.statementCache.freeAll();
   }
 
-  private createSchema(): void {
-    createSchemaCore(this.db);
-    this.indexState.indexesCreated = false;
-  }
-
   public createIndexes(features?: EnabledFeatures): void {
     this.queryCursors.invalidate();
     createIndexesCore(this.db, features, this.indexState, (message, error) => logger.error(message, error));
   }
 
   public indexNote(data: IndexNoteData): Promise<void> {
-    return this.observeWrite({ kind: 'indexNote', data }, () => this.indexSingleNote(data));
-  }
-
-  private async indexSingleNote(data: IndexNoteData): Promise<void> {
-    logger.debug(`indexNote called for: ${data.note.path}`);
-    this.createIndexes();
-
-    try {
-      return await this.withTx(() => this.performIndexingOperations(data, 'realtime'));
-    } finally {
-      // Scope vq_defer to this note's indexing pass so a defer key set by one
-      // note's trigger doesn't capture (and potentially discard) actions queued
-      // by later, unrelated triggers.
-      this.triggerFunctions.clearCurrentDeferKey();
-    }
+    return this.indexNotesBatch([data], 'realtime', true);
   }
 
   private performIndexingOperations(data: IndexNoteData, mode: IndexBatchMode): void {
-    const skipAutoSync = mode !== 'realtime';
-    const adapter = this.createIndexingAdapter();
+    const realtime = mode === 'realtime' && this.userTriggersEnabled;
 
-    performIndexingOperationsCore(adapter, data, mode, {
-      insertNote: (note) => this.insertNote(note),
-      replaceProperties: (path, frontmatterData, shouldSkipDeletes) => this.replaceProperties(path, frontmatterData, shouldSkipDeletes, skipAutoSync),
+    performIndexingOperationsCore(this.createIndexingAdapter(), data, mode, {
+      replaceProperties: realtime ? (path, rows, skipDeletes) => this.replaceProperties(path, rows, skipDeletes) : undefined,
       propertiesMatRefreshSql: () => this.getPropertiesMatRefreshSql(),
-      replaceTasks: (path, tasks, shouldSkipDeletes) => this.replaceTasks(path, tasks, shouldSkipDeletes, skipAutoSync),
-      replaceHeadings: (path, headings, shouldSkipDeletes) => this.replaceHeadings(path, headings, shouldSkipDeletes, skipAutoSync),
-      replaceListItems: (path, listItems, shouldSkipDeletes) => this.replaceListItems(path, listItems, shouldSkipDeletes, skipAutoSync),
-      replaceUserFunctions: (path, userFunctions, shouldSkipDeletes) => this.replaceUserFunctions(path, userFunctions, shouldSkipDeletes),
-      replaceUserTriggers: (path, userTriggers, shouldSkipDeletes) => this.replaceUserTriggers(path, userTriggers, shouldSkipDeletes, mode === 'realtime'),
+      registerFunction: (name, source) => this.registerCustomFunction(name, source),
+      activateTrigger: realtime ? (name, sql) => this.activateTrigger(name, sql) : null,
     }, logger);
   }
 
-  private insertNote(note: NoteRecord): void {
-    insertNoteCore(this.createIndexingAdapter(), note);
-  }
-
-  private replaceProperties(path: string, propertiesData?: Array<{key: string; value: string; valueType: string; arrayIndex: number | null}>, skipDeletes: boolean = false, skipAutoSync: boolean = false): void {
+  private replaceProperties(path: string, propertiesData: IndexNoteData['frontmatterData'], skipDeletes: boolean): void {
     const originalPropsInDB = new Set<string>();
 
-    if (!skipAutoSync) {
+    if (!this.triggerFunctions.getIsProcessingTriggers()) {
       const existingResult = this.db.exec(INDEXING_SQL.SELECT_PROPERTIES_FOR_SYNC, [path]);
 
       if (existingResult.length > 0) {
@@ -535,7 +507,7 @@ export class VaultDatabase {
     // Auto-sync: Check if a trigger ADDED new properties BEFORE deleting stale ones
     const propertyKeysFromFile = new Set(propertiesData.map(p => p.key));
 
-    if (this.shouldPerformAutoSync(skipAutoSync, propertiesData.length)) {
+    if (!this.triggerFunctions.getIsProcessingTriggers()) {
       const syncResult = this.db.exec(INDEXING_SQL.SELECT_PROPERTIES_VALUES_FOR_SYNC, [path]);
 
       if (syncResult.length > 0) {
@@ -603,51 +575,38 @@ export class VaultDatabase {
     };
   }
 
-  public registerCustomFunction(name: string, source: string): void {
-    const newHash = hashString(source);
-    const existingHash = this.registeredFunctionHashes.get(name);
-
-    if (existingHash === newHash) {
-      return;
-    }
+  public registerCustomFunction(name: string, source?: string): void {
+    if (!this.functionNeedsRecreation(name, source)) return;
 
     this.queryCursors.invalidate();
-    this.db.create_function(name, createUserSqlFunction(source));
-    this.registeredFunctionHashes.set(name, newHash);
-    this.registeredFunctionSources.set(name, source);
+    if (setUserSqlFunction(this.db, this.registeredFunctions, name, source)) this.exportGeneration++;
+  }
+
+  public getRegisteredFunctions(): ReadonlyMap<string, RegisteredSqlFunction> {
+    return this.registeredFunctions;
   }
 
   public async registerNoteView(path: string, name: string, sql: string): Promise<boolean> {
     return this.withTx(() => installUserView(this.createIndexingAdapter(), path, { view_name: name, sql }));
   }
 
-  public functionNeedsRecreation(functionName: string, newSource: string): boolean {
-    const newHash = hashString(newSource);
-    const cachedHash = this.registeredFunctionHashes.get(functionName);
-
-    if (cachedHash === newHash) {
-      return false;
-    }
-
-    return this.storedHashNeedsUpdate(INDEXING_SQL.SELECT_FUNCTION_HASH, functionName, newSource, newHash);
+  public functionNeedsRecreation(functionName: string, newSource?: string): boolean {
+    return this.registeredFunctions.get(sqliteIdentifierKey(functionName))?.source !== newSource;
   }
 
   public triggerNeedsRecreation(triggerName: string, newSql: string): boolean {
-    return this.storedHashNeedsUpdate(INDEXING_SQL.SELECT_TRIGGER_HASH, triggerName, newSql);
-  }
+    const result = this.db.exec(INDEXING_SQL.SELECT_TRIGGER_HASH, [triggerName]);
 
-  private storedHashNeedsUpdate(selectHashSql: string, name: string, source: string, sourceHash = hashString(source)): boolean {
-    const result = this.db.exec(selectHashSql, [name]);
-    const existingHash = result[0]?.values[0]?.[0];
-
-    return existingHash !== sourceHash;
+    return result[0]?.values[0]?.[0] !== hashString(newSql);
   }
 
   public async syntaxError(sql: string): Promise<string | null> {
     return sqlSyntaxError(await initSqlJs(), sql);
   }
 
-  public all(sql: string, params: SqlParameter[] = []): Promise<QueryRow[]> {
+  public all(sql: string, params: SqlParameter[] = [], images?: ProviderImage[]): Promise<QueryRow[]> {
+    if (images) return this.withLockedOperations(() => this.readRows(sql, params), images);
+
     try {
       return Promise.resolve(this.readRows(sql, params));
     }
@@ -666,17 +625,11 @@ export class VaultDatabase {
   }
 
   public async allReadOnly(sql: string, params: SqlParameter[] = [], images?: ProviderImage[]): Promise<QueryRow[]> {
-    const releaseLock = await this.acquireDatabaseLock();
-
-    try {
-      await this.attachments.prepare(this.db, this.sqlite, images);
+    return this.withLockedOperations(() => {
       const read = () => withReadOnlyQuery(this.db, sql, () => this.readRows(sql, params));
 
       return this.triggerFunctions.withReadOnlyExecution(read);
-    }
-    finally {
-      releaseLock();
-    }
+    }, images ?? []);
   }
 
   public iterateQueryBatches(sql: string, params: SqlParameter[] = [], options: QueryIterationOptions & { images?: ProviderImage[] } = {}): AsyncGenerator<QueryRow[]> {
@@ -750,6 +703,7 @@ export class VaultDatabase {
 
   private async indexBatch(notesData: IndexNoteData[], mode: IndexBatchMode, skipDiskSave: boolean): Promise<void> {
     if (notesData.length === 0) return;
+    if (mode === 'realtime' && !this.indexState.indexesCreated) this.createIndexes();
 
     await runBatchIndexing(
       this.db,
@@ -769,9 +723,12 @@ export class VaultDatabase {
       if (mode === 'rebuild' && tryInsertRebuildBatch(this.createIndexingAdapter(), notesData)) return;
 
       for (const data of notesData) {
+        this.triggerFunctions.indexingNote = { data, realtime: mode === 'realtime' && this.userTriggersEnabled };
+
         try {
           this.performIndexingOperations(data, mode);
         } finally {
+          this.triggerFunctions.indexingNote = undefined;
           this.triggerFunctions.clearCurrentDeferKey();
         }
       }
@@ -783,8 +740,8 @@ export class VaultDatabase {
     }
   }
 
-  public async previewDML(sql: string, params: unknown[]): Promise<PreviewResult> {
-    const releaseLock = await this.acquireDatabaseLock();
+  public async previewDML(sql: string, params: unknown[], images?: ProviderImage[]): Promise<MarkdownPreview> {
+    const releaseLock = await this.acquireDatabaseLock(images);
 
     try {
       this.queryCursors.invalidate();
@@ -800,66 +757,31 @@ export class VaultDatabase {
     }
   }
 
-  public async applyDML(previewResult: PreviewResult): Promise<void> {
-    // Set preview mode to prevent sync handlers from queuing actions
-    // (WriteSyncService handles file sync during apply)
-    this.triggerFunctions.setPreviewMode(true);
-
-    // For INSERT INTO table_rows, set direct apply target to allow cascade
-    // The DIRECT insert is handled by WriteSyncService, but CASCADE inserts
-    // (from triggers like wuphf_broadcast) need to queue
-    const directTargets = this.extractTableRowsTargets(previewResult);
-
-    if (directTargets.length > 0) {
-      this.triggerFunctions.setDirectApplyTargets(directTargets);
-    }
+  public async applyDML(previewResult: PreparedDml, images?: ProviderImage[], directNotePaths?: readonly string[]): Promise<void> {
+    let pendingActionsBefore: number | undefined;
 
     try {
       await this.withTx(() => {
-        this.applyDMLWithoutTransaction(previewResult);
-      });
-    } finally {
-      this.triggerFunctions.setPreviewMode(false);
-      this.triggerFunctions.setDirectApplyTargets(null);
+        pendingActionsBefore = this.triggerFunctions.getPendingActionsCount();
+        this.triggerFunctions.setPreviewMode(true);
+        this.triggerFunctions.setDirectApplyTargets(previewResult.directTableTargets, directNotePaths);
+
+        try {
+          this.applyDMLWithoutTransaction(previewResult);
+        } finally {
+          this.triggerFunctions.clearCurrentDeferKey();
+          this.triggerFunctions.setPreviewMode(false);
+          this.triggerFunctions.setDirectApplyTargets(null);
+        }
+      }, images);
+    } catch (error) {
+      if (pendingActionsBefore !== undefined) this.triggerFunctions.limitPendingActions(pendingActionsBefore);
+
+      throw error;
     }
   }
 
-  /**
-   * Extract the target table for INSERT INTO table_rows operations.
-   * Used to distinguish direct inserts (handled by WriteSyncService) from
-   * cascade inserts (which should queue for trigger processing).
-   */
-  private extractTableRowsTargets(previewResult: PreviewResult): Array<{ path: string; tableIndex: number }> {
-    const targets = new Map<string, { path: string; tableIndex: number }>();
-
-    const addTarget = (path: unknown, tableIndex: unknown) => {
-      if (typeof path !== 'string' || path.length === 0 || typeof tableIndex !== 'number' || !Number.isFinite(tableIndex)) {
-        return;
-      }
-
-      targets.set(`${path}\u0000${tableIndex}`, { path, tableIndex });
-    };
-
-    const collectFromResult = (result: PreviewResult) => {
-      if (result.op === 'multi' && result.multiResults) {
-        result.multiResults.forEach(collectFromResult);
-
-        return;
-      }
-
-      if (result.table === 'table_rows' && result.op === 'insert') {
-        for (const row of result.after) {
-          addTarget(row.path, row.table_index ?? 0);
-        }
-      }
-    };
-
-    collectFromResult(previewResult);
-
-    return Array.from(targets.values());
-  }
-
-  private applyDMLWithoutTransaction(previewResult: PreviewResult): void {
+  private applyDMLWithoutTransaction(previewResult: PreparedDml): void {
     for (const { sql, params } of previewResult.sqlToApply) {
       const stmt = this.db.prepare(sql);
 
@@ -896,135 +818,6 @@ export class VaultDatabase {
 
       return false;
     }
-  }
-
-  private replaceTasks(path: string, tasks: IndexNoteData['tasks'], skipDeletes: boolean = false, skipAutoSync: boolean = false): void {
-    this.replaceWithAutoSync({
-      path,
-      rows: tasks,
-      skipDeletes,
-      skipAutoSync,
-      replace: () => replaceTasksCore(this.createIndexingAdapter(), path, tasks, skipDeletes),
-      selectSql: INDEXING_SQL.SELECT_TASKS_FOR_SYNC,
-      readDbRows: result => readRows(result, { line_number: 'number', status: 'text', task_text: 'text' }),
-      mapFileRow: (task) => ({
-        lineNumber: task.line_number,
-        value: {
-          status: task.status,
-          task_text: task.task_text
-        }
-      }),
-      syncChangedRow: (lineNumber, fileTask, dbRow) => {
-        if (fileTask.status !== dbRow.status || fileTask.task_text !== dbRow.task_text) {
-          this.triggerFunctions.queueUpdateTask(path, lineNumber, dbRow.status, dbRow.task_text);
-        }
-      }
-    });
-  }
-
-  private replaceHeadings(path: string, headings: IndexNoteData['headings'], skipDeletes: boolean = false, skipAutoSync: boolean = false): void {
-    this.replaceWithAutoSync({
-      path,
-      rows: headings,
-      skipDeletes,
-      skipAutoSync,
-      replace: () => replaceHeadingsCore(this.createIndexingAdapter(), path, headings, skipDeletes),
-      selectSql: INDEXING_SQL.SELECT_HEADINGS_FOR_SYNC,
-      readDbRows: result => readRows(result, { line_number: 'number', level: 'number', heading_text: 'text' }),
-      mapFileRow: (heading) => ({
-        lineNumber: heading.line_number,
-        value: {
-          level: heading.level,
-          heading_text: heading.heading_text
-        }
-      }),
-      syncChangedRow: (lineNumber, fileHeading, dbRow) => {
-        if (fileHeading.level !== dbRow.level || fileHeading.heading_text !== dbRow.heading_text) {
-          this.triggerFunctions.queueUpdateHeading(path, lineNumber, dbRow.level, dbRow.heading_text);
-        }
-      }
-    });
-  }
-
-  private replaceListItems(path: string, listItems: IndexNoteData['listItems'], skipDeletes: boolean = false, skipAutoSync: boolean = false): void {
-    this.replaceWithAutoSync({
-      path,
-      rows: listItems,
-      skipDeletes,
-      skipAutoSync,
-      replace: () => replaceListItemsCore(this.createIndexingAdapter(), path, listItems, skipDeletes),
-      selectSql: INDEXING_SQL.SELECT_LIST_ITEMS_FOR_SYNC,
-      readDbRows: result => readRows(result, { line_number: 'number', content: 'text' }),
-      mapFileRow: (item) => ({
-        lineNumber: item.line_number,
-        value: {
-          content: item.content
-        }
-      }),
-      syncChangedRow: (lineNumber, fileItem, dbRow) => {
-        if (fileItem.content !== dbRow.content) {
-          this.triggerFunctions.queueUpdateListItem(path, lineNumber, dbRow.content);
-        }
-      }
-    });
-  }
-
-  private replaceWithAutoSync<TRow, TFileValue, TDbRow extends { line_number: number }>(options: {
-    path: string;
-    rows: TRow[] | undefined;
-    skipDeletes: boolean;
-    skipAutoSync: boolean;
-    replace: () => void;
-    selectSql: string;
-    readDbRows: (result: QueryExecResult | undefined) => TDbRow[];
-    mapFileRow: (row: TRow) => { lineNumber: number; value: TFileValue };
-    syncChangedRow: (lineNumber: number, fileValue: TFileValue, dbRow: TDbRow) => void;
-  }): void {
-    const fileRows = new Map<number, TFileValue>();
-    const shouldSync = options.rows ? this.shouldPerformAutoSync(options.skipAutoSync, options.rows.length) : false;
-
-    if (options.rows && shouldSync) {
-      for (const row of options.rows) {
-        const mapped = options.mapFileRow(row);
-
-        fileRows.set(mapped.lineNumber, mapped.value);
-      }
-    }
-
-    options.replace();
-
-    if (!shouldSync || fileRows.size === 0) {
-      return;
-    }
-
-    try {
-      const syncResult = this.db.exec(options.selectSql, [options.path]);
-
-      for (const row of options.readDbRows(syncResult[0])) {
-        const fileValue = fileRows.get(row.line_number);
-
-        if (fileValue) {
-          options.syncChangedRow(row.line_number, fileValue, row);
-        }
-      }
-    } catch (error) {
-      logger.warn('Error during auto-sync comparison', error);
-    }
-  }
-
-  private replaceUserFunctions(path: string, userFunctions?: IndexNoteData['userFunctions'], skipDeletes: boolean = false): void {
-    replaceUserFunctionsCore(this.createIndexingAdapter(), path, userFunctions, skipDeletes, (name, source) => this.registerCustomFunction(name, source), logger);
-  }
-
-  /**
-   * Triggers are both stored in _user_triggers table AND activated in SQLite.
-   *
-   * IMPORTANT: If userTriggers is undefined (not extracted during this indexing pass),
-   * we preserve existing triggers. Only when userTriggers is explicitly provided
-   * (even if empty) do we delete/replace.
-   */
-  private replaceUserTriggers(path: string, userTriggers: IndexNoteData['userTriggers'], skipDeletes: boolean, realtime: boolean): void {
-    replaceUserTriggersCore(this.createIndexingAdapter(), path, userTriggers, skipDeletes, realtime && this.userTriggersEnabled ? (name, sql) => this.activateTrigger(name, sql) : null, logger);
   }
 
   private queryCatalogRows<T>(sql: string, read: (result: QueryExecResult | undefined) => T[]): T[] {
@@ -1082,24 +875,20 @@ export class VaultDatabase {
     }
   }
 
-  public registerTrigger(triggerName: string, triggerSql: string, sourcePath: string | undefined, activationSql: string): void {
+  public registerTrigger(triggerName: string, triggerSql: string, sourcePath: string | undefined, activationSql: string): boolean {
     if (!this.userTriggersEnabled) throw new Error('Triggers are disabled.');
 
-    if (sqlUpdatesColumn(triggerSql, 'notes', 'content')) {
-      throw new Error('UPDATE notes SET content is not auto-synced. Use vq_replace_content() or vq_set_content() instead.');
-    }
+    assertTriggerAllowed(triggerSql);
 
-    if (!this.triggerNeedsRecreation(triggerName, triggerSql) && this.activeTriggerSql.get(triggerName) === activationSql) {
-      return;
-    }
-
-    const newHash = hashString(triggerSql);
-
-    if (sourcePath) {
-      this.runWithPreparedStatement(INDEXING_SQL.INSERT_USER_TRIGGER, [triggerName, sourcePath, triggerSql, newHash]);
-    }
+    if (!this.triggerNeedsRecreation(triggerName, triggerSql) && this.activeTriggerSql.get(triggerName) === activationSql) return false;
 
     this.activateTrigger(triggerName, activationSql);
+
+    if (sourcePath) {
+      this.runWithPreparedStatement(INDEXING_SQL.INSERT_USER_TRIGGER, userTriggerToParams(sourcePath, { trigger_name: triggerName, trigger_sql: triggerSql }));
+    }
+
+    return true;
   }
 
   private activateTrigger(triggerName: string, activationSql: string): void {
@@ -1107,6 +896,7 @@ export class VaultDatabase {
     this.queryCursors.invalidate();
     logger.debug(`Activating trigger ${USER_TRIGGER_PREFIX}${triggerName}`);
     activateUserTrigger(this.db, triggerName, activationSql);
+    installIndexUpdateSync(this.db, activationSql);
     this.activeTriggerSql.set(triggerName, activationSql);
   }
 
@@ -1116,11 +906,5 @@ export class VaultDatabase {
 
   public getAllUserFunctions(): UserFunctionRow[] {
     return this.queryCatalogRows(INDEXING_SQL.SELECT_ALL_USER_FUNCTIONS, readUserFunctions);
-  }
-
-  private shouldPerformAutoSync(skipAutoSync: boolean, dataLength: number | undefined): boolean {
-    return !skipAutoSync &&
-           !!dataLength &&
-           !this.triggerFunctions.getIsProcessingTriggers();
   }
 }

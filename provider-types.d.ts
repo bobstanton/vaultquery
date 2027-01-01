@@ -32,8 +32,7 @@ interface JsonFormat {
     readonly unsafeIntegers: boolean;
 }
 type TabularFormat = CsvFormat | JsonFormat;
-declare const TABULAR_COLUMN_TYPES: readonly ["TEXT", "INTEGER", "REAL", "BOOLEAN", "JSON"];
-type TabularColumnType = typeof TABULAR_COLUMN_TYPES[number];
+type TabularColumnType = 'TEXT' | 'INTEGER' | 'REAL' | 'BOOLEAN' | 'JSON';
 interface TabularColumn {
     readonly name: string;
     readonly type: TabularColumnType;

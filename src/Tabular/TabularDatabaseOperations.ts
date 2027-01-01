@@ -1,5 +1,5 @@
 import { withSavepoint, readRows } from '../Database/SqlScopes';
-import { isOneOf, readRows as readSchemaRows } from '../Database/QueryValues';
+import { readRows as readSchemaRows } from '../Database/QueryValues';
 import type { RowOf } from '../Database/QueryValues';
 import { quoteIdentifier, sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
 import type { Database } from 'sql.js';
@@ -26,8 +26,6 @@ export const DATA_FILE_REGISTRY_SQL = `CREATE TABLE "_vq_data_files" (
   CHECK (relation_name IS NULL OR relation_name = path COLLATE BINARY)
 )`;
 
-const DATA_FILE_STATUSES = ['ready', 'unvalidated', 'unavailable'] as const;
-
 export interface IndexedDataFile {
   readonly path: string;
   readonly relationName: string | null;
@@ -36,7 +34,7 @@ export interface IndexedDataFile {
   readonly mtime: number;
   readonly sourceBytes: number;
   readonly format: TabularFormat | null;
-  readonly status: typeof DATA_FILE_STATUSES[number];
+  readonly status: 'ready' | 'unvalidated' | 'unavailable';
   readonly error: string | null;
 }
 
@@ -64,6 +62,12 @@ export const DATA_FILE_UNAVAILABLE_SQL = `INSERT INTO main._vq_data_files
 const sourceColumns = 'path, relation_name, columns_json, revision, mtime, source_bytes, format_json, status, error';
 const sourceSchema = { path: 'text', relation_name: 'nullableText', columns_json: 'text', revision: 'text', mtime: 'number', source_bytes: 'number', format_json: 'nullableText', status: 'text', error: 'nullableText' } as const;
 
+const DATA_FILE_STATUSES: Record<IndexedDataFile['status'], true> = { ready: true, unvalidated: true, unavailable: true };
+
+function isDataFileStatus(value: string): value is IndexedDataFile['status'] {
+  return Object.prototype.hasOwnProperty.call(DATA_FILE_STATUSES, value);
+}
+
 function indexedSource(row: RowOf<typeof sourceSchema>): IndexedDataFile {
   const columns: unknown = JSON.parse(row.columns_json);
   const format: unknown = row.format_json === null ? null : JSON.parse(row.format_json);
@@ -73,7 +77,7 @@ function indexedSource(row: RowOf<typeof sourceSchema>): IndexedDataFile {
     columns: Array.isArray(columns) ? columns.filter(isTabularColumn) : [], revision: row.revision,
     mtime: row.mtime, sourceBytes: row.source_bytes,
     format: isTabularFormat(format) ? format : null,
-    status: isOneOf(DATA_FILE_STATUSES, row.status) ? row.status : 'unavailable', error: row.error,
+    status: isDataFileStatus(row.status) ? row.status : 'unavailable', error: row.error,
   };
 }
 

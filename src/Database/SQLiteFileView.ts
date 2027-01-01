@@ -4,6 +4,7 @@ import { FileView, Notice, type TFile, type WorkspaceLeaf } from 'obsidian';
 import { getPluginDir, type VaultQuerySettings } from '../Settings/Settings';
 import { BaseRenderer } from '../Renderers/BaseRenderer';
 import { SlickGridRenderer } from '../Renderers/SlickGridRenderer';
+import { copyToClipboard } from '../Export/ExportTargets';
 import { FilePreview } from '../Tabular/FilePreview';
 import { createOpenFileHandler } from '../CodeBlockProcessors/ProcessorUtils';
 import { getErrorMessage } from '../utils/ErrorMessages';
@@ -156,7 +157,7 @@ export class SQLiteFileView extends FileView {
   private copy(group: HTMLElement, label: string, value: (table: BrowserTable) => string): void {
     group.createEl('button', { text: label, attr: { type: 'button' } }).onclick = () => {
       if (!this.selected) return;
-      void navigator.clipboard.writeText(value(this.selected)).then(() => new Notice('Copied to clipboard.')).catch(() => new Notice('Clipboard unavailable.'));
+      void copyToClipboard(value(this.selected)).then(() => new Notice('Copied to clipboard.')).catch(() => new Notice('Clipboard unavailable.'));
     };
   }
 

@@ -107,7 +107,7 @@ export class TableProviderService {
   private duplicateDefinitionKeys = new Set<string>();
   private tableStatus = new Map<string, RuntimeTableStatus>();
   private recentRefreshes = new Map<string, { refreshedAt: number; blockHash: string }>();
-  private pendingLazyLoads = new Map<string, Promise<string[]>>();
+  private pendingLoads = new Map<string, Promise<string[]>>();
   private refreshBackoff = new Map<string, { providerId: string; definitionId: string; attempts: number; nextAttemptAt: number }>();
   private renderedBlocks = new Map<HTMLElement, RenderedProviderBlock>();
   private registerBlockLanguage?: (language: string) => void;
@@ -182,6 +182,7 @@ export class TableProviderService {
 
   public setOnProviderTablesChanged(callback: (event: ProviderTablesChangedEvent) => void): void {
     this.onProviderTablesChanged = callback;
+    this.snapshots.setOnProviderTablesChanged(callback);
   }
 
   public async setDatabase(database: ProviderDatabase): Promise<void> {
@@ -739,7 +740,6 @@ export class TableProviderService {
 
         runtime.error = undefined;
         await this.rerenderProviderBlocks(providerId, definitionId);
-        if (changedTables.length) this.onProviderTablesChanged?.({ providerId, definitionId, tables: changedTables });
 
         return changedTables;
       }
@@ -754,18 +754,17 @@ export class TableProviderService {
     await this.restoreShared(provider);
     const key = this.runtimeKey(runtime);
 
-    if (!this.isLazy(provider, runtime.definition)) return this.refreshStaticDefinition(provider, runtime, key, 'eager');
-    const pending = this.pendingLazyLoads.get(key);
+    const pending = this.pendingLoads.get(key);
 
     if (pending) return pending;
-    const load = this.refreshStaticDefinition(provider, runtime, key, 'lazy');
+    const load = this.refreshStaticDefinition(provider, runtime, key, this.isLazy(provider, runtime.definition) ? 'lazy' : 'eager');
 
-    this.pendingLazyLoads.set(key, load);
+    this.pendingLoads.set(key, load);
 
     try {
       return await load;
     } finally {
-      if (this.pendingLazyLoads.get(key) === load) this.pendingLazyLoads.delete(key);
+      if (this.pendingLoads.get(key) === load) this.pendingLoads.delete(key);
     }
   }
 
@@ -773,9 +772,8 @@ export class TableProviderService {
     const providerId = provider.id;
     const definitionId = runtime.definition.id;
     const lazy = loadMode === 'lazy';
-    const replaceable = Boolean(runtime.storageKey) || lazy || Boolean(provider.definitionBlock.noteParameters);
 
-    const superseded = (): boolean => replaceable && !(this.providers.get(providerId) === provider && this.isProviderEnabled(providerId)
+    const superseded = (): boolean => !(this.providers.get(providerId) === provider && this.isProviderEnabled(providerId)
       && this.definitions.get(key)?.definition.id === definitionId && !this.isDuplicateRuntimeDefinition(runtime));
 
     try {
@@ -794,7 +792,7 @@ export class TableProviderService {
       const materializeStartedAt = performance.now();
 
       if (superseded()) throw new Error(`Provider definition changed while loading: ${definitionId}`);
-      await this.materializeRefreshResult(provider, runtime, result);
+      await this.materializeRefreshResult(provider, runtime, result, superseded);
       const materializeMs = performance.now() - materializeStartedAt;
 
       logger.debug(`Provider refresh phases: provider=${providerId}, definition=${definitionId}, fetchMs=${Math.round(fetchMs)}, materializeMs=${Math.round(materializeMs)}, tables=${Object.entries(result.tables).map(([tableName, tableRows]) => `${tableName}:${tableRows.rows.length}`).join(',')}`);
@@ -1057,7 +1055,7 @@ export class TableProviderService {
     }
   }
 
-  private async materializeRefreshResult(provider: VaultQueryTableProvider, runtime: RuntimeRefreshDefinition, result: ProviderRefreshResult): Promise<void> {
+  private async materializeRefreshResult(provider: VaultQueryTableProvider, runtime: RuntimeRefreshDefinition, result: ProviderRefreshResult, superseded: () => boolean): Promise<void> {
     if (result.snapshots?.length || result.unchangedSnapshots?.length) throw new Error('Provider did not opt into definition snapshots.');
     const tableByName = new Map(provider.tables.map(table => [table.name, table]));
     const refreshedAt = Date.now();
@@ -1102,6 +1100,7 @@ export class TableProviderService {
     } else {
       await this.database.withTx(async () => {
         await write(this.database);
+        if (superseded()) throw new Error(`Provider definition changed while loading: ${runtime.definition.id}`);
         if (provider.tables.some(table => table.foreignKeys?.length)
           && !(await this.database.all('PRAGMA foreign_keys'))[0]?.foreign_keys) await this.checkProviderKeys(provider);
       });
@@ -1525,7 +1524,7 @@ export class TableProviderService {
 
     for (const [name, status] of rows) {
       const asOf = status?.dataAsOf ?? status?.lastRefreshAt;
-      const busy = status?.snapshotState === 'refreshing' || (!status && this.pendingLazyLoads.has(this.runtimeKey(runtime)));
+      const busy = status?.snapshotState === 'refreshing' || (!status && this.pendingLoads.has(this.runtimeKey(runtime)));
       const badge = addRow([
         name, status ? String(status.rowCount) : EMPTY_STATUS_CELL,
         ...(storage ? [
@@ -1713,7 +1712,7 @@ export class TableProviderService {
 
       if (provider.definitionTables && matches.every(table => this.snapshots.ready(table))) continue;
 
-      const pending = this.pendingLazyLoads.get(key);
+      const pending = this.pendingLoads.get(key);
 
       if (pending || this.shouldRefreshRuntimeDefinition(provider, runtime, Date.now())) {
         waited = true;

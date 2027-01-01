@@ -1,10 +1,11 @@
 import type { Database } from 'sql.js';
 import { textValue } from '../Database/QueryValues';
-import { registerSyncHandler } from '../Database/SyncHandlers';
 import { logger as rootLogger } from '../utils/logger';
 import { formatUnknownValue } from '../utils/ResultFormatUtils';
 import { createTableKey } from '../utils/StringUtils';
 import type { PendingAction } from './PendingAction';
+import type { IndexNoteData } from '../types';
+import { isRecord } from '../utils/TypeGuards';
 export type * from './PendingAction';
 export { TRIGGER_FUNCTION_NAMES } from '../Constants/TriggerFunctionNames';
 interface DeferTimer {
@@ -40,6 +41,7 @@ interface QueueOptions {
 }
 
 export class TriggerFunctions {
+  public indexingNote?: { data: IndexNoteData; realtime: boolean };
   private pendingActions: PendingAction[] = [];
   private isProcessingTriggers = false;
   private isPreviewMode = false;
@@ -55,6 +57,7 @@ export class TriggerFunctions {
   // Track direct apply targets to distinguish them from cascades.
   // During applyDML, only block sync for DIRECT targets; allow cascades to queue.
   private directApplyTargets: Set<string> | null = null;
+  private directNotePaths?: ReadonlySet<string>;
 
   private static readonly AUTO_SYNC_QUEUE_OPTIONS: QueueOptions = { duringPreview: 'allow', deferWindow: 'bypass' };
 
@@ -251,6 +254,8 @@ export class TriggerFunctions {
         return 0;
       }
 
+      if (this.isPreviewMode && !this.directApplyTargets) return 1;
+
       const existingTimer = this.deferTimers.get(key);
 
       if (existingTimer) {
@@ -385,10 +390,10 @@ export class TriggerFunctions {
 
     db.create_function('vq_add_table_row', (path: unknown, tableIndex: unknown, valuesJson: unknown) =>
       this.guarded(() => this.actionFromArgs('vq_add_table_row', [path, tableIndex, valuesJson], [{ name: 'path', type: 'string' }, { name: 'tableIndex', type: 'number' }, { name: 'valuesJson', type: 'string' }], values => {
-        const parsedValues = parseStringRecord(values.valuesJson);
+        const parsedValues = parseTableValues(values.valuesJson);
 
         if (!parsedValues) {
-          logger.warn('vq_add_table_row: JSON must be an object with string values', { valuesJson });
+          logger.warn('vq_add_table_row: JSON must be an object', { valuesJson });
 
           return null;
         }
@@ -418,73 +423,91 @@ export class TriggerFunctions {
       })))
     );
 
-    this.registerSyncHandlers();
+    this.registerSyncHandlers(db);
   }
 
-  /**
-   * Register sync handlers that allow schema triggers to queue file modifications.
-   * Used by INSERT INTO table_rows (etc.) to sync changes to markdown files.
-   *
-   */
-  private registerSyncHandlers(): void {
-    registerSyncHandler('add_table_row', (path: unknown, tableIndex: unknown, valuesJson: unknown) => {
-      // - During previewDML: Block all (WriteSyncService handles sync)
-      // - During applyDML: Block only DIRECT target (handled by WriteSyncService),
-      //   but ALLOW cascade (different table indices) to queue
+  private registerSyncHandlers(db: Database): void {
+    const handlers = new Map<string, (path: unknown, key: unknown, first: unknown, second: unknown) => number>();
 
-      if (typeof path !== 'string' || typeof tableIndex !== 'number' || typeof valuesJson !== 'string') {
-        return 0;
-      }
+    db.create_function('_vq_sync', (type: string, path: unknown, key: unknown, first: unknown, second: unknown) =>
+      handlers.get(type)?.(path, key, first, second) ?? 0);
 
-      if (this.isPreviewMode && !this.directApplyTargets) {
-        return 0;
-      }
+    const onIndexUpdate = (type: string, action: (path: string, line: number | string, first: unknown, second: unknown, incoming?: IndexNoteData) => PendingAction | null) => {
+      handlers.set(type, (path, line, first, second) => {
+        if (typeof path !== 'string' || (typeof line !== 'number' && typeof line !== 'string')) return 0;
+        if (!this.indexingNote?.realtime && (!this.directNotePaths || this.directNotePaths.has(path))) return 0;
+        const incoming = this.indexingNote?.data;
+        const pending = action(path, line, first, second, path === incoming?.note.path ? incoming : undefined);
 
-      if (this.directApplyTargets) {
-        if (this.isDirectApplyTarget(path, tableIndex)) {
-          return 0;
-        }
-      }
+        return pending && this.queueAction(pending, TriggerFunctions.AUTO_SYNC_QUEUE_OPTIONS) ? 1 : 0;
+      });
+    };
 
-      const values = parseStringRecord(valuesJson);
+    onIndexUpdate('update_task', (path, lineNumber, status, taskText, incoming) => {
+      if (typeof lineNumber !== 'number') return null;
+      const file = incoming?.tasks?.find(row => row.line_number === lineNumber);
+      const nextStatus = typeof status === 'string' && status !== file?.status ? status : null;
+      const nextText = typeof taskText === 'string' && taskText !== file?.task_text ? taskText : null;
 
-      if (!values) {
-        return 0;
-      }
+      return nextStatus === null && nextText === null ? null : { type: 'update_task', params: { path, lineNumber, status: nextStatus, taskText: nextText } };
+    });
+    onIndexUpdate('update_heading', (path, lineNumber, level, headingText, incoming) => {
+      if (typeof lineNumber !== 'number') return null;
+      const file = incoming?.headings?.find(row => row.line_number === lineNumber);
+      const nextLevel = typeof level === 'number' && level !== file?.level ? level : null;
+      const nextText = typeof headingText === 'string' && headingText !== file?.heading_text ? headingText : null;
 
-      return this.queueAction({
-        type: 'add_table_row',
-        params: { path, tableIndex, values }
-      }, { duringProcessing: 'allow', duringPreview: 'allow' }) ? 1 : 0;
+      return nextLevel === null && nextText === null ? null : { type: 'update_heading', params: { path, lineNumber, level: nextLevel, headingText: nextText } };
+    });
+    onIndexUpdate('update_list_item', (path, lineNumber, itemText, _unused, incoming) => {
+      if (typeof lineNumber !== 'number' || typeof itemText !== 'string' || incoming?.listItems?.some(row => row.line_number === lineNumber && row.content === itemText)) return null;
+
+      return { type: 'update_list_item', params: { path, lineNumber, itemText } };
+    });
+    onIndexUpdate('set_property', (path, key, value, _unused, incoming) => {
+      if (typeof key !== 'string' || typeof value !== 'string' || incoming?.frontmatterData?.some(row => row.key === key && row.value === value)) return null;
+
+      return { type: 'set_property', params: { path, key, value } };
     });
 
-    registerSyncHandler('update_table_row', (path: unknown, tableIndex: unknown, rowIndex: unknown, valuesJson: unknown) => {
-      if (typeof path !== 'string' || typeof tableIndex !== 'number' || typeof rowIndex !== 'number' || typeof valuesJson !== 'string') {
-        return 0;
-      }
+    const onTableChange = (name: string, action: (path: string, tableIndex: number, arg3: unknown, arg4: unknown) => PendingAction | null) => {
+      handlers.set(name, (path, tableIndex, arg3, arg4) => {
+        if (typeof path !== 'string' || typeof tableIndex !== 'number') return 0;
+        if (this.isPreviewMode && (!this.directApplyTargets || this.isDirectApplyTarget(path, tableIndex))) return 0;
+        const pending = action(path, tableIndex, arg3, arg4);
 
-      const values = parseStringRecord(valuesJson);
+        return pending && this.queueAction(pending, { duringProcessing: 'allow', duringPreview: 'allow' }) ? 1 : 0;
+      });
+    };
 
-      if (!values) {
-        return 0;
-      }
+    onTableChange('add_table_row', (path, tableIndex, json, position) => {
+      const values = parseTableValues(json);
+      const rowIndex = typeof position === 'number' ? position : undefined;
 
-      return this.queueAction({
-        type: 'update_table_row',
-        params: { path, tableIndex, rowIndex, values }
-      }, { duringProcessing: 'allow' }) ? 1 : 0;
+      return values && { type: 'add_table_row', params: { path, tableIndex, rowIndex, values } };
     });
 
-    registerSyncHandler('delete_table_row', (path: unknown, tableIndex: unknown, rowIndex: unknown) => {
-      if (typeof path !== 'string' || typeof tableIndex !== 'number' || typeof rowIndex !== 'number') {
-        return 0;
-      }
+    onTableChange('update_table_row', (path, tableIndex, rowIndex, json) => {
+      const values = parseTableValues(json);
 
-      return this.queueAction({
-        type: 'delete_table_row',
-        params: { path, tableIndex, rowIndex }
-      }, { duringProcessing: 'allow' }) ? 1 : 0;
+      return values && typeof rowIndex === 'number' ? { type: 'update_table_row', params: { path, tableIndex, rowIndex, values } } : null;
     });
+
+    onTableChange('set_table_cell', (path, tableIndex, rowIndex, json) => {
+      const values = parseTableValues(json);
+
+      if (!values || typeof rowIndex !== 'number') return null;
+      const [columnName] = Object.keys(values);
+      const value = values[columnName];
+
+      if (this.indexingNote?.data.note.path === path && this.indexingNote.data.tableCells?.some(cell =>
+        cell.tableIndex === tableIndex && cell.rowIndex === rowIndex && cell.columnName === columnName && cell.cellValue === value)) return null;
+
+      return { type: 'set_table_cell', params: { path, tableIndex, rowIndex, columnName, value } };
+    });
+
+    onTableChange('delete_table_row', (path, tableIndex, rowIndex) =>
+      typeof rowIndex === 'number' ? { type: 'delete_table_row', params: { path, tableIndex, rowIndex } } : null);
   }
 
   private getActionPriority(action: PendingAction): number {
@@ -636,7 +659,8 @@ export class TriggerFunctions {
     this.isPreviewMode = value;
   }
 
-  public setDirectApplyTargets(targets: Array<{ path: string; tableIndex: number }> | null): void {
+  public setDirectApplyTargets(targets: Array<{ path: string; tableIndex: number }> | null, notePaths?: readonly string[]): void {
+    this.directNotePaths = notePaths && new Set(notePaths);
     this.directApplyTargets = targets
       ? new Set(targets.map(target => createTableKey(target.path, target.tableIndex)))
       : null;
@@ -669,27 +693,6 @@ export class TriggerFunctions {
     return keys;
   }
 
-  public queueUpdateTask(path: string, lineNumber: number, status: string, taskText: string): void {
-    this.queueAction({
-      type: 'update_task',
-      params: { path, lineNumber, status, taskText }
-    }, TriggerFunctions.AUTO_SYNC_QUEUE_OPTIONS);
-  }
-
-  public queueUpdateHeading(path: string, lineNumber: number, level: number, headingText: string): void {
-    this.queueAction({
-      type: 'update_heading',
-      params: { path, lineNumber, level, headingText }
-    }, TriggerFunctions.AUTO_SYNC_QUEUE_OPTIONS);
-  }
-
-  public queueUpdateListItem(path: string, lineNumber: number, itemText: string): void {
-    this.queueAction({
-      type: 'update_list_item',
-      params: { path, lineNumber, itemText }
-    }, TriggerFunctions.AUTO_SYNC_QUEUE_OPTIONS);
-  }
-
   public setOnDeferredReady(callback: () => void): void {
     this.onDeferredReady = callback;
   }
@@ -708,19 +711,15 @@ export class TriggerFunctions {
   }
 }
 
-function isStringRecord(value: unknown): value is Record<string, string> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
+function parseTableValues(json: unknown): Record<string, string> | null {
+  if (typeof json !== 'string') return null;
 
-  return Object.values(value).every(entry => typeof entry === 'string');
-}
-
-function parseStringRecord(json: string): Record<string, string> | null {
   try {
     const parsed: unknown = JSON.parse(json);
 
-    return isStringRecord(parsed) ? parsed : null;
+    return isRecord(parsed)
+      ? Object.fromEntries(Object.entries(parsed).map(([key, value]) => [key, formatUnknownValue(value)]))
+      : null;
   } catch {
     return null;
   }

@@ -22,7 +22,7 @@ WHERE level = 2
 LIMIT 10
 ~~~
 
-## resolve_link(wikilink[, sourcePath])
+## `resolve_link(wikilink[, sourcePath])`
 
 Returns the vault path for a note name or wikilink, or `NULL` for an unresolved target. Ignores aliases and fragments. Pass the source note's path for relative links.
 
@@ -43,7 +43,7 @@ WHERE resolve_link(link_text, path) IS NULL
 
 `path_parent` returns an empty string for files in the vault root.
 
-## parse_date(text)
+## `parse_date(text)`
 
 Extracts a date from text as `YYYY-MM-DD`. Returns `NULL` if no valid date matches.
 
@@ -54,7 +54,7 @@ Extracts a date from text as `YYYY-MM-DD`. Returns `NULL` if no valid date match
 | Day first     | `20.09.2005`                                               |
 | English month | `September 20, 2005`, `20 September 2005`, `20th Sep 2005` |
 
-## format_date(date, format)
+## `format_date(date, format)`
 
 Accepts `YYYY-MM-DD` or `YYYYMMDD` text. Invalid dates return `NULL`. Examples use `2005-09-20`.
 
@@ -77,7 +77,7 @@ Accepts `YYYY-MM-DD` or `YYYYMMDD` text. Invalid dates return `NULL`. Examples u
 SELECT format_date(parse_date('Meeting on 20th Sep 2005'), '%A, %B %e')
 ~~~
 
-## parse_number(value)
+## `parse_number(value)`
 
 Reads one signed number with optional decimals, thousands separators, exponent or unit. Units do not change the scale. Invalid values, ranges and compound measurements return `NULL`.
 
@@ -85,7 +85,7 @@ Reads one signed number with optional decimals, thousands separators, exponent o
 SELECT parse_number('1,046 ft') AS feet, parse_number('25%') AS percent
 ~~~
 
-## convert_distance(value, target_unit[, bare_unit])
+## `convert_distance(value, target_unit[, bare_unit])`
 
 Accepts `mm`, `cm`, `m`, `km`, `in`, `ft`, `yd`, `mi` and full names such as `feet` or `meters`. A suffix overrides `bare_unit`. Missing or unknown units and invalid values return `NULL`.
 
@@ -94,13 +94,13 @@ SELECT convert_distance('1,000 ft', 'm') AS meters,
        convert_distance(5280, 'mi', 'ft') AS miles
 ~~~
 
-## regexp(pattern, text)
+## `regexp(pattern, text)`
 
 `text REGEXP pattern` uses JavaScript regular expressions. Returns 1 for a match and 0 for a mismatch or invalid pattern.
 
 Both regex functions treat numbers as text and return `NULL` for `NULL` or binary arguments.
 
-## regexp_replace(text, pattern, replacement)
+## `regexp_replace(text, pattern, replacement)`
 
 Replaces every match. An invalid pattern leaves the text unchanged. Replacement text accepts `\n`, `\t`, `\r` and `\\`.
 

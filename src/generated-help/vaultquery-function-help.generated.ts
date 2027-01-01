@@ -96,7 +96,8 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   code.appendText(" ");
   code.createSpan({ cls: "token number", text: "10" });
   codeBlock.createSpan({ cls: 'vaultquery-help-fence cm-formatting', text: "\n```" });
-  container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2', text: "resolve_link(wikilink[, sourcePath])" });
+  const heading = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
+  heading.createEl('code', { cls: 'vaultquery-help-code', text: "resolve_link(wikilink[, sourcePath])" });
   const para1 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para1.appendText("Returns the vault path for a note name or wikilink, or ");
   para1.createEl('code', { cls: 'vaultquery-help-code', text: "NULL" });
@@ -157,7 +158,8 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   const para2 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para2.createEl('code', { cls: 'vaultquery-help-code', text: "path_parent" });
   para2.appendText(" returns an empty string for files in the vault root.");
-  container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2', text: "parse_date(text)" });
+  const heading1 = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
+  heading1.createEl('code', { cls: 'vaultquery-help-code', text: "parse_date(text)" });
   const para3 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para3.appendText("Extracts a date from text as ");
   para3.createEl('code', { cls: 'vaultquery-help-code', text: "YYYY-MM-DD" });
@@ -197,7 +199,8 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   td15.createEl('code', { cls: 'vaultquery-help-code', text: "20 September 2005" });
   td15.appendText(", ");
   td15.createEl('code', { cls: 'vaultquery-help-code', text: "20th Sep 2005" });
-  container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2', text: "format_date(date, format)" });
+  const heading2 = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
+  heading2.createEl('code', { cls: 'vaultquery-help-code', text: "format_date(date, format)" });
   const para4 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para4.appendText("Accepts ");
   para4.createEl('code', { cls: 'vaultquery-help-code', text: "YYYY-MM-DD" });
@@ -303,7 +306,8 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   code2.createSpan({ cls: "token string", text: "'%A, %B %e'" });
   code2.createSpan({ cls: "token punctuation", text: ")" });
   codeBlock2.createSpan({ cls: 'vaultquery-help-fence cm-formatting', text: "\n```" });
-  container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2', text: "parse_number(value)" });
+  const heading3 = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
+  heading3.createEl('code', { cls: 'vaultquery-help-code', text: "parse_number(value)" });
   const para5 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para5.appendText("Reads one signed number with optional decimals, thousands separators, exponent or unit. Units do not change the scale. Invalid values, ranges and compound measurements return ");
   para5.createEl('code', { cls: 'vaultquery-help-code', text: "NULL" });
@@ -329,14 +333,8 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   code3.appendText(" ");
   code3.createSpan({ cls: "token keyword", text: "percent" });
   codeBlock3.createSpan({ cls: 'vaultquery-help-fence cm-formatting', text: "\n```" });
-  const heading = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
-  heading.appendText("convert");
-  heading.createEl('em', { cls: 'vaultquery-help-italic', text: "distance(value, target" });
-  heading.appendText("unit");
-  heading.appendText("[");
-  heading.appendText(", bare");
-  heading.appendText("_");
-  heading.appendText("unit])");
+  const heading4 = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
+  heading4.createEl('code', { cls: 'vaultquery-help-code', text: "convert_distance(value, target_unit[, bare_unit])" });
   const para6 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para6.appendText("Accepts ");
   para6.createEl('code', { cls: 'vaultquery-help-code', text: "mm" });
@@ -392,7 +390,8 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   code4.createSpan({ cls: "token keyword", text: "AS" });
   code4.appendText(" miles");
   codeBlock4.createSpan({ cls: 'vaultquery-help-fence cm-formatting', text: "\n```" });
-  container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2', text: "regexp(pattern, text)" });
+  const heading5 = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
+  heading5.createEl('code', { cls: 'vaultquery-help-code', text: "regexp(pattern, text)" });
   const para7 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para7.createEl('code', { cls: 'vaultquery-help-code', text: "text REGEXP pattern" });
   para7.appendText(" uses JavaScript regular expressions. Returns 1 for a match and 0 for a mismatch or invalid pattern.");
@@ -402,7 +401,8 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   para8.appendText(" for ");
   para8.createEl('code', { cls: 'vaultquery-help-code', text: "NULL" });
   para8.appendText(" or binary arguments.");
-  container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2', text: "regexp_replace(text, pattern, replacement)" });
+  const heading6 = container.createEl('h2', { cls: 'vaultquery-help-heading vaultquery-help-h2' });
+  heading6.createEl('code', { cls: 'vaultquery-help-code', text: "regexp_replace(text, pattern, replacement)" });
   const para9 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
   para9.appendText("Replaces every match. An invalid pattern leaves the text unchanged. Replacement text accepts ");
   para9.createEl('code', { cls: 'vaultquery-help-code', text: "\\n" });

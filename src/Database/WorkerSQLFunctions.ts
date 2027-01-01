@@ -6,12 +6,7 @@ import { SharedSQLFunctions } from './SharedSQLFunctions';
  */
 export class WorkerSQLFunctions extends SharedSQLFunctions {
   static register(db: Database): void {
-    this.registerRegexFunctions(db);
-    this.registerPropertyFunctions(db);
-    this.registerMeasurementFunctions(db);
-    this.registerDateFunctions(db);
-    this.registerPathFunctions(db);
-    this.registerGeoFunctions(db);
+    this.registerPortable(db);
 
     db.create_function('_vq_sync', (_type: unknown, _arg1: unknown, _arg2: unknown, _arg3: unknown, _arg4: unknown) => 0);
   }

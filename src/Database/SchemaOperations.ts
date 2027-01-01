@@ -5,6 +5,7 @@ import type { Database } from 'sql.js';
 import { getTablesOnlySQL, getIndexesForFeatures, generatePropertiesMatRefreshSql, PROPERTIES_MAT_TABLE, PROPERTIES_TABLE_SQL } from './DatabaseSchema';
 import { withSavepoint } from './SqlScopes';
 import type { EnabledFeatures } from './DatabaseSchema';
+import { dropUserTriggers } from './TriggerActivation';
 import { PRAGMA_STATEMENTS } from './SchemaQueries';
 
 export const DEFAULT_ENABLED_FEATURES: EnabledFeatures = {
@@ -33,6 +34,13 @@ export function execSchemaBundle(db: Database, sql: string): void {
 
     throw e;
   }
+}
+
+export function initializeDatabase(db: Database, registerFunctions: () => void, keepLiveTriggers = false): void {
+  if (!keepLiveTriggers) dropUserTriggers(db);
+  runPragmaStatements(db);
+  registerFunctions();
+  createSchema(db);
 }
 
 export function createSchema(db: Database): void {

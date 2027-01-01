@@ -10,12 +10,46 @@ import { formatUnknownValue } from '../utils/ResultFormatUtils';
 import { expandListItemViewDeletesSync } from '../WriteSync/ListItemDescendants';
 import { toSqlParameter, toSqlParameters } from '../utils/TypeGuards';
 import type { SqlParameter } from '../Database/QueryValues';
+import { readRecord } from '../Database/QueryValues';
+import { createTableKey } from '../utils/StringUtils';
+import type { TableRowGroup } from '../EditPlanner/types';
 
 const logger = rootLogger.scope('Preview');
 
 type Row = Record<string, unknown>;
 type SqlAndParams = { sql: string; params?: SqlParameter[] };
 type ValidatedStatement = { sql: string; op: DmlOperation; table: string; pkCols: string[] };
+
+type TableTarget = { path: string; tableIndex: number };
+type TableWrite = { table: string; rows: Row[] };
+
+export function isMarkdownTableTarget(table: string): boolean {
+  return table === 'table_rows' || table === 'table_cells' || table.endsWith('_table');
+}
+
+function tableWrites(result: PreviewResult): TableWrite[] {
+  return (result.multiResults ?? [result]).map(r => ({ table: r.table, rows: r.op === 'delete' ? r.before : r.after }));
+}
+
+function tableTargets(writes: TableWrite[]): TableTarget[] {
+  const targets = new Map<string, TableTarget>();
+
+  for (const { table, rows } of writes) {
+    if (!isMarkdownTableTarget(table)) continue;
+
+    for (const { path, table_index } of rows) {
+      const tableIndex = Number(table_index ?? 0);
+
+      if (typeof path !== 'string' || !path || !Number.isInteger(tableIndex) || tableIndex < 0) {
+        throw new Error('Expected a note path and a zero-based table index.');
+      }
+
+      targets.set(createTableKey(path, tableIndex), { path, tableIndex });
+    }
+  }
+
+  return [...targets.values()];
+}
 
 export type PreviewResult = {
   op: "insert" | "update" | "delete" | "multi";
@@ -31,6 +65,9 @@ export type PreviewResult = {
   dataFileColumns?: readonly string[];
 };
 
+export type MarkdownPreview = PreviewResult & { markdownTables?: TableRowGroup[] };
+export type PreparedDml = { sqlToApply: SqlAndParams[]; directTableTargets: TableTarget[] };
+
 export function previewRowCount(result: Pick<PreviewResult, 'before' | 'after'>): number {
   return Math.max(result.before.length, result.after.length);
 }
@@ -39,40 +76,85 @@ export function previewTotalRowCount(results: readonly Pick<PreviewResult, 'befo
   return results.reduce((sum, result) => sum + previewRowCount(result), 0);
 }
 
-export function copyPreviewForApply(result: PreviewResult): PreviewResult {
+export function hasPreviewChanges(result: PreviewResult): boolean {
+  if (result.multiResults) return result.multiResults.some(hasPreviewChanges);
+  if (!previewRowCount(result)) return false;
+  if (result.op !== 'update' || result.before.length !== result.after.length) return true;
+
+  return result.after.some((row, index) => Object.keys(row).some(key => {
+    const before = result.before[index][key], after = row[key];
+
+    if (before instanceof Uint8Array && after instanceof Uint8Array) {
+      return before.length !== after.length || before.some((byte, i) => byte !== after[i]);
+    }
+
+    return before !== after;
+  }));
+}
+
+export function copyPreviewForApply(result: PreviewResult): PreparedDml {
   return {
-    op: result.op, table: result.table, pkCols: [], ids: [], before: [],
-    after: result.op === 'insert' && result.table === 'table_rows'
-      ? result.after.map(row => ({ path: row.path, table_index: row.table_index })) : [],
     sqlToApply: structuredClone(result.sqlToApply),
-    multiResults: result.multiResults?.map(copyPreviewForApply),
+    directTableTargets: tableTargets(tableWrites(result)),
   };
 }
 
 export class PreviewService {
-  public constructor(private db: Database) {}
+  public constructor(private db: Database, private captureMarkdownTables = false) {}
 
-  public previewDmlFromSql(sql: string, values: readonly unknown[]): PreviewResult {
+  public previewDmlFromSql(sql: string, values: readonly unknown[]): MarkdownPreview {
     const params = toSqlParameters(values);
     const statements = splitSqlStatements(sql);
-
-    if (statements.length > 1) {
-      return this.previewMultiStatementDml(statements, params);
-    }
-
-    const cleanedSql = statements.length === 1 ? statements[0] : sql;
 
     this.db.exec('PRAGMA defer_foreign_keys = ON');
 
     try {
-      return this.previewSingleStatementDml(cleanedSql, params);
+      const result = statements.length > 1
+        ? this.previewMultiStatementDml(statements, params)
+        : this.previewSingleStatementDml(statements[0] ?? sql, params);
+
+      for (const table of result.markdownTables ?? []) {
+        table.indexedRows = this.readTable(table.path, table.table_index).rows;
+      }
+
+      return result;
     }
     finally {
       this.resetDeferredForeignKeys();
     }
   }
 
-  private previewSingleStatementDml(sql: string, params: SqlParameter[] = []): PreviewResult {
+  private readTable(path: string, tableIndex: number): Omit<TableRowGroup, 'indexedRows'> {
+    const cells = selectRows(this.db, `SELECT c.row_index, c.column_name, c.cell_value, COALESCE(t.line_number, c.line_number) AS line_number
+      FROM table_cells c LEFT JOIN tables t ON t.path = c.path AND t.table_index = c.table_index
+      WHERE c.path = ? AND c.table_index = ? ORDER BY c.row_index, c.id`, [path, tableIndex]);
+    const header = new Set<string>();
+    const rows = new Map<number, Map<string, string>>();
+    let lineNumber: number | null = null;
+
+    for (const raw of cells) {
+      const cell = readRecord(raw, { row_index: 'number', column_name: 'text', cell_value: 'text', line_number: 'nullableNumber' });
+      const row = rows.get(cell.row_index) ?? new Map<string, string>();
+
+      if (row.has(cell.column_name)) throw new Error(`Duplicate cell in ${path} at row ${cell.row_index}, column ${cell.column_name}.`);
+      row.set(cell.column_name, cell.cell_value);
+      rows.set(cell.row_index, row);
+      header.add(cell.column_name);
+      lineNumber ??= cell.line_number;
+    }
+
+    return { path, table_index: tableIndex, line_number: lineNumber, header: [...header], rows: Array.from(rows.values(), row => Object.fromEntries(row)) };
+  }
+
+  private captureTables(writes: TableWrite[]): TableRowGroup[] | undefined {
+    if (!this.captureMarkdownTables) return;
+
+    return tableTargets(writes).map(({ path, tableIndex }) => ({
+      ...this.readTable(path, tableIndex), indexedRows: []
+    }));
+  }
+
+  private previewSingleStatementDml(sql: string, params: SqlParameter[] = []): MarkdownPreview {
     const op = detectDmlOperation(sql);
 
     if (!op) throw new Error(ERROR_MESSAGES.DML_UNSUPPORTED_OPERATION);
@@ -86,7 +168,7 @@ export class PreviewService {
     return this.previewStatementReadOnly({ sql, op, table, pkCols }, params);
   }
 
-  private previewMultiStatementDml(statements: string[], params: SqlParameter[] = []): PreviewResult {
+  private previewMultiStatementDml(statements: string[], params: SqlParameter[] = []): MarkdownPreview {
     const validatedStatements: ValidatedStatement[] = [];
 
     for (const stmt of statements) {
@@ -109,7 +191,6 @@ export class PreviewService {
     const savepoint = "multi_preview";
 
     this.db.exec(`SAVEPOINT ${savepoint}`);
-    this.db.exec('PRAGMA defer_foreign_keys = ON');
     let activeStatement = validatedStatements[0];
 
     try {
@@ -120,22 +201,21 @@ export class PreviewService {
         multiResults.push(result);
       }
 
-      this.db.exec(`ROLLBACK TO ${savepoint}`);
-      this.db.exec(`RELEASE ${savepoint}`);
-      this.resetDeferredForeignKeys();
-
-      const allSqlToApply = multiResults.flatMap(r => r.sqlToApply);
-
-      return {
+      const result: MarkdownPreview = {
         op: "multi",
         table: `${validatedStatements.length} tables`,
         pkCols: [],
         ids: [],
         before: [],
         after: [],
-        sqlToApply: allSqlToApply,
+        sqlToApply: multiResults.flatMap(r => r.sqlToApply),
         multiResults
       };
+
+      result.markdownTables = this.captureTables(tableWrites(result));
+      this.db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+
+      return result;
     }
     catch (e) {
       try {
@@ -146,21 +226,19 @@ export class PreviewService {
         logger.info('Savepoint rollback failed during preview cleanup', rollbackError);
       }
 
-      this.resetDeferredForeignKeys();
-
       throw new Error(friendlySqliteError(e, { table: activeStatement.table }));
     }
   }
 
-  private previewStatementReadOnly(statement: ValidatedStatement, params: SqlParameter[]): PreviewResult {
+  private previewStatementReadOnly(statement: ValidatedStatement, params: SqlParameter[]): MarkdownPreview {
     return this.previewStatementWithSavepoint(statement, params, 'read-only');
   }
 
-  private previewStatementAndApplyToTransaction(statement: ValidatedStatement, params: SqlParameter[]): PreviewResult {
+  private previewStatementAndApplyToTransaction(statement: ValidatedStatement, params: SqlParameter[]): MarkdownPreview {
     return this.previewStatementWithSavepoint(statement, params, 'apply-to-transaction');
   }
 
-  private previewStatementWithSavepoint(statement: ValidatedStatement, params: SqlParameter[], mode: 'read-only' | 'apply-to-transaction'): PreviewResult {
+  private previewStatementWithSavepoint(statement: ValidatedStatement, params: SqlParameter[], mode: 'read-only' | 'apply-to-transaction'): MarkdownPreview {
     const applyChanges = mode === 'apply-to-transaction';
     const savepoint = applyChanges ? 'statement_preview' : 'preview';
     const { sql, op, table, pkCols } = statement;
@@ -168,52 +246,15 @@ export class PreviewService {
     this.db.exec(`SAVEPOINT ${savepoint}`);
 
     try {
-      if (op === "delete") {
-        const affected = executeDeleteAndCaptureRows(this.db, table, sql, params);
-        const rowids = tryCollectRowids(affected);
-        const ids = affected.map(r => pkCols.map(c => r[c]));
-
-        this.db.exec(`ROLLBACK TO ${savepoint}`);
-        const { before, after } = this.buildPreviewRows(op, table, pkCols, affected, ids, rowids);
-
-        this.db.exec(`RELEASE ${savepoint}`);
-
-        if (applyChanges) {
-          this.db.run(stripReturningClause(sql), params);
-        }
-
-        return {
-          op, table, pkCols, ids,
-          rowids: rowids.length ? rowids : undefined,
-          before, after,
-          sqlToApply: [{ sql: stripReturningClause(sql), params }]
-        };
-      }
-
-      const returning = [...pkCols.map(quoteIdentifier), '*'].join(', ');
-      let prepared: Statement;
-
-      try {
-        prepared = this.db.prepare(appendOrReplaceReturning(sql, `rowid, ${returning}`));
-      }
-      catch (error) {
-        if (getErrorMessage(error) !== 'no such column: rowid') throw error;
-        prepared = this.db.prepare(appendOrReplaceReturning(sql, returning));
-      }
-
-      const affected = readRowsAndFree(prepared, params);
+      const affected = op === 'delete'
+        ? executeDeleteAndCaptureRows(this.db, table, sql, params)
+        : executeReturning(this.db, sql, params, pkCols);
       const rowids = tryCollectRowids(affected);
       const ids = affected.map(r => pkCols.map(c => r[c]));
+      const markdownTables = applyChanges ? undefined : this.captureTables([{ table, rows: affected }]);
 
-      if (op === "update") {
-        this.db.exec(`ROLLBACK TO ${savepoint}`);
-      }
-
+      this.db.exec(`ROLLBACK TO ${savepoint}`);
       const { before, after } = this.buildPreviewRows(op, table, pkCols, affected, ids, rowids);
-
-      if (op !== "update") {
-        this.db.exec(`ROLLBACK TO ${savepoint}`);
-      }
 
       this.db.exec(`RELEASE ${savepoint}`);
 
@@ -224,7 +265,7 @@ export class PreviewService {
       return {
         op, table, pkCols, ids,
         rowids: rowids.length ? rowids : undefined,
-        before, after,
+        before, after, ...(markdownTables?.length && { markdownTables }),
         sqlToApply: [{ sql: stripReturningClause(sql), params }]
       };
     }
@@ -339,6 +380,21 @@ function readRowsAndFree(stmt: Statement, params: SqlParameter[]): Row[] {
   } finally {
     stmt.free();
   }
+}
+
+function executeReturning(db: Database, sql: string, params: SqlParameter[], pkCols: string[]): Row[] {
+  const returning = [...pkCols.map(quoteIdentifier), '*'].join(', ');
+  let prepared: Statement;
+
+  try {
+    prepared = db.prepare(appendOrReplaceReturning(sql, `rowid, ${returning}`));
+  }
+  catch (error) {
+    if (getErrorMessage(error) !== 'no such column: rowid') throw error;
+    prepared = db.prepare(appendOrReplaceReturning(sql, returning));
+  }
+
+  return readRowsAndFree(prepared, params);
 }
 
 function executeDeleteAndCaptureRows(db: Database, table: string, sql: string, params: SqlParameter[]): Row[] {

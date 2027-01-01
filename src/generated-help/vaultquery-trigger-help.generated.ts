@@ -727,7 +727,11 @@ export function render(container: HTMLElement, ctx: RenderContext): void {
   td23.createEl('code', { cls: 'vaultquery-help-code', text: "vq_delete_task(path, line_number)" });
   row20.createEl('td', { text: "Delete the task line" });
   const para11 = container.createEl('p', { cls: 'vaultquery-help-paragraph' });
-  para11.appendText("Status changes affect only the checkbox. Completion dates stay unchanged.");
+  para11.appendText("Changing status preserves the task text, links and metadata. Leaving ");
+  para11.createEl('code', { cls: 'vaultquery-help-code', text: "DONE" });
+  para11.appendText(" removes the completion date. Leaving ");
+  para11.createEl('code', { cls: 'vaultquery-help-code', text: "CANCELLED" });
+  para11.appendText(" removes the cancellation date.");
   container.createEl('h3', { cls: 'vaultquery-help-heading vaultquery-help-h3', text: "Heading functions" });
   const tableWrapper3 = container.createDiv({ cls: 'vaultquery-help-table-wrapper' });
   const table3 = tableWrapper3.createEl('table', { cls: 'vaultquery-help-table' });

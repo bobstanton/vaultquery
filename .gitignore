@@ -7,7 +7,8 @@ node_modules/
 
 # Build outputs
 main.js
-api.js
+/dist/
+/core.mjs
 *.js.map
 /styles.css
 /main.css

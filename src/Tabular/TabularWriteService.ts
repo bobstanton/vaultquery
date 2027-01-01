@@ -5,6 +5,7 @@ import { sqliteIdentifierKey } from '../utils/SqlIdentifierUtils';
 import { sha256HexOfText } from '../utils/Sha256';
 import { TFile } from 'obsidian';
 import type { App } from 'obsidian';
+import type { ProviderImage } from '../Providers/ProviderStorage';
 import type { VaultDatabase } from '../Database/DatabaseService';
 import type { PreviewResult } from '../Services/PreviewService';
 import type { VaultQuerySettings } from '../Settings/Settings';
@@ -73,7 +74,7 @@ export class CsvWriteService {
     private readonly refresh: (paths: string[]) => Promise<string[]>,
   ) {}
 
-  public preview(path: string, sql: string, params: unknown[]): Promise<PreviewResult> {
+  public preview(path: string, sql: string, params: unknown[], images?: ProviderImage[]): Promise<PreviewResult> {
     const assertAccess = this.plans.captureAccess('data-file');
 
     assertVaultDataFilePath(path);
@@ -99,7 +100,7 @@ export class CsvWriteService {
         throw new DataFileError(path, 'source-changed', 'The file changed since indexing. Reindex it and generate a fresh preview.');
       }
 
-      const staged = await this.database.stageCsvWrites(path, sql, params);
+      const staged = await this.database.stageCsvWrites(path, sql, params, images);
 
       assertAccess();
       const origins = stagedRowOrigins(staged.preview, document.rows.length, staged.rows.length);

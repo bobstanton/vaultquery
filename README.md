@@ -155,13 +155,13 @@ Inspect columns, keys, and indexes without attaching the database.
 
 ## Network use
 
-| Service                                                                | When                                                                                                | Purpose and data sent                                                                                                             |
-| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| jsDelivr (`cdn.jsdelivr.net`)                                          | Database startup when a download is needed                                                          | Downloads the sql.js WebAssembly runtime. **Local only** prevents downloads.                                                      |
-| GitHub Releases (`github.com`, `release-assets.githubusercontent.com`) | First CR3 read or image edit with exifkit enabled                                                   | Downloads and verifies exifkit WASM. **Local only** prevents downloads.                                                           |
-| GitHub (`api.github.com`)                                              | Startup                                                                                             | Checks for a newer release. **Check for new releases** turns this request off.                                                    |
-| The configured model server, such as Kilo or a local Ollama            | Natural language requests, off by default                                                           | Sends the request, database schema, property names, and any configured API key. Retries include the failed SQL and error message. |
-| The URL in a `vaultquery-remote-csv` or `vaultquery-remote-json` block | Remote CSV and JSON, off by default                                                                 | Downloads the data as a read-only table. Sends the URL, headers, and body defined in the block.                                   |
+| Service                                                                | When                                              | Purpose and data sent                                                                                                             |
+| ---------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| jsDelivr (`cdn.jsdelivr.net`)                                          | Database startup when a download is needed        | Downloads sql.js WebAssembly and verifies it against the build. **Local only** prevents downloads.                                                      |
+| GitHub Releases (`github.com`, `release-assets.githubusercontent.com`) | First CR3 read or image edit with exifkit enabled | Downloads and verifies exifkit WASM. **Local only** prevents downloads.                                                           |
+| GitHub (`api.github.com`)                                              | Startup                                           | Checks for a newer release. **Check for new releases** turns this request off.                                                    |
+| The configured model server, such as Kilo or a local Ollama            | Natural language requests, off by default         | Sends the request, database schema, property names, and any configured API key. Retries include the failed SQL and error message. |
+| The URL in a `vaultquery-remote-csv` or `vaultquery-remote-json` block | Remote CSV and JSON, off by default               | Downloads the data as a read-only table. Sends the URL, headers, and body defined in the block.                                   |
 
 ## Files outside the vault
 

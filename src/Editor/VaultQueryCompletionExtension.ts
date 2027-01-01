@@ -353,6 +353,8 @@ export class VaultQueryCompletionSource {
       return keys.map(item => toSuggestionItem(item, 'key'));
     }
 
+    if (parentKey && /^(fields|defaults)$/i.test(parentKey)) return [];
+
     return getConfigKeys(language).map((definition) => ({
       label: definition.key,
       apply: `${definition.key}: `,
@@ -680,7 +682,7 @@ function getYamlCompletionContext(state: EditorState, fence: ActiveFence, pos: n
       return null;
     }
 
-    const parentKey = indent && PROVIDER_DEFINITION_LANGUAGES.has(fence.language) ? getEnclosingYamlKey(state, fence, line.number, indent.length) ?? undefined : undefined;
+    const parentKey = indent ? getEnclosingYamlKey(state, fence, line.number, indent.length) ?? undefined : undefined;
 
     return {
       mode: 'yamlKey',

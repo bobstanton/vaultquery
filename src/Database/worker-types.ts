@@ -17,10 +17,9 @@ export type WorkerRequest =
   | { type: 'queryClose'; id: number; cursor: number }
   | { type: 'run'; id: number; sql: string; params: SqlParameter[]; reuseStatement?: boolean }
   | { type: 'runBatch'; id: number; statements: SqlStatement[] }
-  | { type: 'indexNote'; id: number; data: IndexNoteData }
   | { type: 'indexNotesBatch'; id: number; notesData: IndexNoteData[]; mode: IndexBatchMode }
   | { type: 'createIndexes'; id: number; features?: EnabledFeatures }
-  | { type: 'registerFunction'; id: number; name: string; source: string }
+  | { type: 'registerFunction'; id: number; name: string; source?: string }
   | { type: 'close'; id: number }
   | { type: 'export'; id: number }
   | { type: 'import'; id: number; data: ArrayBuffer; fromDisk?: boolean }
@@ -33,7 +32,6 @@ export type WorkerRequest =
   | { type: 'getAllUserFunctions'; id: number }
   | { type: 'getAllUserTriggers'; id: number }
   | { type: 'registerNoteView'; id: number; path: string; name: string; sql: string }
-  | { type: 'registerTrigger'; id: number; triggerName: string; triggerSql: string; sourcePath?: string }
   | { type: 'health'; id: number };
 
 type WithoutId<T> = T extends { id: number } ? Omit<T, 'id'> : never;
@@ -53,7 +51,6 @@ export interface WorkerResults {
   queryClose: undefined;
   run: number;
   runBatch: undefined;
-  indexNote: undefined;
   indexNotesBatch: undefined;
   createIndexes: undefined;
   registerFunction: undefined;
@@ -69,7 +66,6 @@ export interface WorkerResults {
   getAllUserFunctions: UserFunctionRow[];
   getAllUserTriggers: UserTriggerRow[];
   registerNoteView: boolean;
-  registerTrigger: undefined;
   health: DatabaseHealth;
 }
 
@@ -80,7 +76,9 @@ export interface WorkerQueryTimings {
   workerSqlMs: number;
 }
 
-export type WorkerEvent = WorkerResponse | { type: 'readProviderImage'; id: number; imageId: string; port: MessagePort };
+export type WorkerEvent = WorkerResponse
+  | { type: 'queryRows'; id: number; rows: QueryRow[] }
+  | { type: 'readProviderImage'; id: number; imageId: string; port: MessagePort };
 
 export interface WorkerSuccess<T extends WorkerRequestType = WorkerRequestType> {
   type: 'success';

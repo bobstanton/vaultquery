@@ -1,13 +1,13 @@
 import { AbstractInputSuggest, type App, Modal, Notice, Setting, ToggleComponent } from 'obsidian';
 import { modalButtons } from './ModalButtons';
-import { GridFieldError, isChecked } from '../Renderers/GridFields';
+import { GridFieldError, checkboxText, isChecked } from '../Renderers/GridFields';
 import { formattedDate } from '../utils/DateDisplay';
 import { getErrorMessage } from '../utils/ErrorMessages';
+import type { FieldEditor } from '../WriteSync/EditableFields';
 import type { GridInsert } from '../Renderers/GridInsert';
-import { localDateTime } from 'placeholder-resolver/core';
-import { fieldControl } from '../Renderers/FieldControl';
+import { fieldControl, fieldSuggestions } from '../Renderers/FieldControl';
 import type { EditRow, GridChange, RowFields } from '../Renderers/GridEditing';
-import { formatUnknownValue } from '../utils/ResultFormatUtils';
+import { formatTimestampValue, formatUnknownValue } from '../utils/ResultFormatUtils';
 
 export function multilineField(field: string, value: unknown): boolean {
   return field === 'content' || /[\r\n]/.test(formatUnknownValue(value));
@@ -17,20 +17,21 @@ export function editorText(value: string, original: unknown): string {
   return typeof original === 'string' && original.includes('\r\n') ? value.replace(/\n/g, '\r\n') : value;
 }
 
-function suggestValues(app: App, input: HTMLInputElement, multiple: boolean, load: () => Promise<string[]>) {
+function suggestValues(app: App, input: HTMLInputElement, field: string, kind: FieldEditor, load: () => Promise<string[]>) {
   const initial = input.value;
   let options: Promise<string[]> | undefined;
-  let prefix = '';
+  let selected = (value: string) => value;
 
   class FieldSuggest extends AbstractInputSuggest<string> {
     protected async getSuggestions(query: string) {
       const values = await (options ??= load().catch(() => []));
 
       if (!input.isConnected || input.ownerDocument.activeElement !== input || input.hasAttribute('aria-invalid') || input.value !== query) return [];
-      prefix = multiple ? query.match(/^.*[\s,]/)?.[0] ?? '' : '';
-      const needle = !multiple && query === initial ? '' : query.slice(prefix.length).toLowerCase().replace(/^#/, '');
+      const matches = fieldSuggestions(values, query, initial, field, kind);
 
-      return values.filter(value => value.toLowerCase().includes(needle)).slice(0, 50);
+      selected = matches.selected;
+
+      return matches.options;
     }
 
     renderSuggestion(value: string, el: HTMLElement) {
@@ -44,7 +45,7 @@ function suggestValues(app: App, input: HTMLInputElement, multiple: boolean, loa
     if (!input.hasAttribute('aria-invalid')) input.trigger('input');
   });
   suggest.onSelect(value => {
-    input.value = prefix + value;
+    input.value = selected(value);
     input.trigger('change');
     suggest.close();
   });
@@ -140,7 +141,7 @@ export function gridRowModal(app: App, row: EditRow, fields: string[], writable:
       let text = formatUnknownValue(value);
 
       if (editing.timestamps && (field === 'created' || field === 'modified') && typeof value === 'number' && Number.isFinite(new Date(value).getTime())) {
-        text = formattedDate(localDateTime(new Date(value), 'second'), setting.controlEl) || new Date(value).toLocaleString();
+        text = formatTimestampValue(value, 'milliseconds');
       }
 
       setting.controlEl.createSpan({ cls: 'vaultquery-row-value', text });
@@ -154,7 +155,7 @@ export function gridRowModal(app: App, row: EditRow, fields: string[], writable:
       const toggle = new ToggleComponent(setting.controlEl).setValue(initial);
 
       toggle.toggleEl.setAttribute('aria-label', field);
-      inputs.set(field, { setting, element: toggle.toggleEl, read: () => String(toggle.getValue()), changed: () => toggle.getValue() !== initial, error: () => '' });
+      inputs.set(field, { setting, element: toggle.toggleEl, read: () => checkboxText(value, toggle.getValue()), changed: () => toggle.getValue() !== initial, error: () => '' });
       continue;
     }
 
@@ -163,7 +164,7 @@ export function gridRowModal(app: App, row: EditRow, fields: string[], writable:
     const load = editing.suggestions;
 
     if (load && 'checked' in input && input.type === 'text') {
-      menus.push(suggestValues(app, input, kind === 'tag-list' || kind === 'tags' && field === 'tags', () => load(field, kind, row)));
+      menus.push(suggestValues(app, input, field, kind, () => load(field, kind, row)));
     }
 
     if (typeof kind !== 'string') input.addClass('dropdown');

@@ -1,4 +1,5 @@
-import { App, Notice } from 'obsidian';
+import { showPluginNotice } from '../utils/PluginNotice';
+import { App } from 'obsidian';
 import { VaultQueryAPI } from '../VaultQueryAPI';
 import type { VaultQuerySettings } from '../Settings/Settings';
 import type { ParameterService } from '../Parameters/ParameterService';
@@ -61,7 +62,7 @@ export class DatabaseRecoveryManager {
       });
 
       api.emitDatabaseLost(health.error || 'Database connection was lost after the app returned from the background.');
-      new Notice('VaultQuery: Database was lost while app was in background. Reindexing...', 5000);
+      showPluginNotice('Lost the database connection while the app was in the background. Reindexing…', 5000);
 
       await this.recover();
     }
@@ -139,11 +140,11 @@ export class DatabaseRecoveryManager {
 
       this.lastHealthCheck = { timestamp: Date.now(), healthy: true };
       api.emitDatabaseRestored();
-      new Notice('VaultQuery: Reindexing complete', 3000);
+      showPluginNotice('Reindexing complete', 3000);
     }
     catch (error) {
       logger.recovery.error('Failed to recover from database loss', error);
-      new Notice('VaultQuery: Failed to recover database.', 10000);
+      showPluginNotice('Failed to recover the database.', 10000);
     }
   }
 }

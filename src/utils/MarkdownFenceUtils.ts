@@ -11,7 +11,7 @@ export interface FenceLine {
   language: string;
 }
 
-const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)/m;
+const FENCE_LINE = /^((?:[ \t]*>[ \t]?)*)[ \t]*(`{3,}|~{3,})([^\r\n]*)/m;
 
 function fenceLanguage(info: string): string {
   return info.trim().split(/\s+/, 1)[0];
@@ -20,12 +20,13 @@ function fenceLanguage(info: string): string {
 export function parseFenceLine(line: string): FenceLine | undefined {
   const match = FENCE_LINE.exec(line);
 
-  return match ? { marker: match[1], language: fenceLanguage(match[2]) } : undefined;
+  return match ? { marker: match[2], language: fenceLanguage(match[3]) } : undefined;
 }
 
 interface OpeningFence extends FenceLine {
   start: number;
   bodyStart: number;
+  depth: number;
 }
 
 export function* markdownFences(content: string, includeUnclosed = false) {
@@ -34,14 +35,17 @@ export function* markdownFences(content: string, includeUnclosed = false) {
   let match: RegExpExecArray | null;
 
   while ((match = regex.exec(content)) !== null) {
-    const [, marker, info] = match;
+    const [, prefix, marker, info] = match;
+    const depth = prefix.split('>').length - 1;
+
+    if (opening && depth < opening.depth) opening = undefined;
 
     if (!opening) {
-      opening = { marker, language: fenceLanguage(info), start: match.index, bodyStart: regex.lastIndex };
+      opening = { depth, marker, language: fenceLanguage(info), start: match.index, bodyStart: regex.lastIndex };
       continue;
     }
 
-    if (marker[0] !== opening.marker[0] || marker.length < opening.marker.length || info.trim()) continue;
+    if (depth !== opening.depth || marker[0] !== opening.marker[0] || marker.length < opening.marker.length || info.trim()) continue;
 
     yield { ...opening, bodyEnd: match.index, end: regex.lastIndex };
     opening = undefined;
@@ -53,9 +57,19 @@ export function* markdownFences(content: string, includeUnclosed = false) {
 export function scanMarkdownCodeFences(content: string): MarkdownCodeFence[] {
   const blocks: MarkdownCodeFence[] = [];
 
-  for (const { language, start, bodyStart, bodyEnd, end } of markdownFences(content)) {
+  for (const { language, start, bodyStart, bodyEnd, end, depth } of markdownFences(content)) {
     if (end === undefined) continue;
-    blocks.push({ language, source: content.slice(bodyStart, bodyEnd).trim(), blockIndex: blocks.length, start, end });
+    let source = content.slice(bodyStart, bodyEnd);
+
+    if (depth) {
+      const quote = new RegExp('^(?:[ \\t]*>[ \\t]?){' + depth + '}');
+      const lines = source.split(/\r?\n/);
+
+      if (lines.some(line => line.trim() && !quote.test(line))) continue;
+      source = lines.map(line => line.replace(quote, '')).join('\n');
+    }
+
+    blocks.push({ language, source: source.trim(), blockIndex: blocks.length, start, end });
   }
 
   return blocks;

@@ -8,7 +8,7 @@ export class FunctionCodeBlockProcessor extends BaseUserDefinedProcessor {
     return 'vaultquery-container vaultquery-function';
   }
 
-  protected async processContent(container: HTMLElement, source: string, _ctx: MarkdownPostProcessorContext): Promise<void> {
+  protected async processContent(container: HTMLElement, source: string, ctx: MarkdownPostProcessorContext): Promise<void> {
     if (!this.plugin.settings.enableJavaScriptFunctions) {
       this.renderError(container, 'JavaScript SQL functions are disabled. Enable them in VaultQuery settings before using vaultquery-function blocks.');
 
@@ -28,7 +28,7 @@ export class FunctionCodeBlockProcessor extends BaseUserDefinedProcessor {
       const api = this.requireApi();
 
       if (api.functionNeedsRecreation(functionName, trimmedSource)) {
-        await api.registerCustomFunction(functionName, trimmedSource);
+        await api.registerCustomFunction(functionName, trimmedSource, ctx.sourcePath);
       }
 
       this.renderSuccess(container, functionName, trimmedSource);
